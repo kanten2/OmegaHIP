@@ -19,7 +19,7 @@ The built-in chat keeps your conversation when you switch models. On Windows x64
 
 |Already loaded · 128 output tokens|Speed|TTFT|E2E|
 |---|---:|---:|---:|
-|Qwen4-35B-A3B · greedy, 2,048 context, 39 of 40 input positions reused|**110.46 tok/s**|**38.5 ms**|**1.188 s**|
+|Qwen4-35B-A3B · greedy sampling without speculative decoding, 2,048 context, 39 of 40 input positions reused|**110.46 tok/s**|**38.5 ms**|**1.188 s**|
 |Qwen3.8-27B + DFlash 2 · number sequence, no reuse|**72.72 tok/s**|192.4 ms|1.970 s|
 
 ### Model switching in the built-in Web UI
