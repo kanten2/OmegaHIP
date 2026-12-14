@@ -61,6 +61,17 @@ def notices(packages):
     return "\n\n".join(parts).encode()
 
 
+def zip_readme(data):
+    """Keep the offline guide's overview expanded in place of the repository banner."""
+    public, marker, _ = data.partition(b"<!-- source-only -->")
+    if not marker or not public.strip():
+        raise ValueError("Missing public README section")
+    public, count = re.subn(rb"(?m)^!\[[^\r\n]*\]\(docs/images/OmegaHIP-social\.jpg\)\r?\n\r?\n", b"", public)
+    if count:
+        public = public.replace(b"<details>", b"<details open>", 1)
+    return public
+
+
 def package(meta):
     exe = Path(meta["target_directory"]) / "release/omega-hip.exe"
     sysroot = Path(subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip())
@@ -72,10 +83,7 @@ def package(meta):
     for name in ("LICENSE-MIT", "LICENSE-APACHE", *IMAGES, *NOTES):
         files[name] = (ROOT / name).read_bytes()
     for name in ("README.md", "README.ja.md"):
-        public, marker, _ = (ROOT / name).read_bytes().partition(b"<!-- source-only -->")
-        if not marker or not public.strip():
-            raise ValueError(f"Missing public README section in {name}")
-        files[name] = public
+        files[name] = zip_readme((ROOT / name).read_bytes())
     for name in ["start-webui.bat", "start-webui.ps1", "router.example.json", "NOTICE.ja.txt"]:
         files[name] = (ASSETS / name).read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
     out = ROOT / "dist/omega-hip-v0.1.0-windows-x64.zip"

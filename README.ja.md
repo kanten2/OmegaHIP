@@ -1,12 +1,14 @@
 # OmegaHIP v0.1.0｜Radeon でローカルチャット
 
+![OmegaHIP Windows x64 版 — Radeon RX 7900 XTX で Qwen4-35B-A3B が 110 tok/s 超（キャッシュ再利用時）](docs/images/OmegaHIP-social.jpg)
+
 Windows x64 用の Rust / HIP 推論エンジンです。内蔵チャットと OpenAI 互換 API を使えます。配布版の起動に Rust・Python・環境変数の設定は不要です。
 
 [English](README.md) · [エージェント向け手順](docs/AGENT_SETUP.md)
 
 ![OmegaHIP 内蔵 Web UI の初期画面。左上にモデル選択欄、右上に言語切り替えボタンがあります。](docs/images/chat-ja.png)
 
-<details open>
+<details>
 <summary>図で見る OmegaHIP v0.1.0｜導入手順・応答性能・モデル切り替え</summary>
 
 ![図で見る OmegaHIP v0.1.0｜導入手順・応答性能・モデル切り替え](docs/images/overview-ja.png)

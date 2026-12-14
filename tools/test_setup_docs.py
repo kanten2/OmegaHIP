@@ -7,7 +7,7 @@ import re
 import subprocess
 import tempfile
 import zipfile
-from package_release import check_paths
+from package_release import check_paths, zip_readme
 
 ROOT = Path(__file__).resolve().parents[1]
 ZIP = ROOT / "dist/omega-hip-v0.1.0-windows-x64.zip"
@@ -42,7 +42,8 @@ def verify():
         snippets = []
         for name in ("README.md", "README.ja.md", "docs/AGENT_SETUP.md"):
             raw = archive.read(name)
-            assert raw == (ROOT / name).read_bytes().split(b"<!-- source-only -->")[0]
+            source = (ROOT / name).read_bytes()
+            assert raw == (zip_readme(source) if name.startswith("README") else source)
             doc = raw.decode("utf-8")
             for href in re.findall(r"\]\(([^)]+)\)", doc):
                 if not href.startswith(("https://", "http://", "#")):

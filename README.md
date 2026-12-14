@@ -1,12 +1,14 @@
 # OmegaHIP v0.1.0 · Local chat on AMD Radeon
 
+![OmegaHIP for Windows x64 — Qwen4-35B-A3B at 110+ tok/s on a Radeon RX 7900 XTX with a warm cache](docs/images/OmegaHIP-social.jpg)
+
 A Windows x64 Rust/HIP engine with a built-in chat page and an OpenAI-compatible chat API. You can start with one model. No Rust toolchain, Python or environment variables are needed for the packaged app.
 
 [日本語](README.ja.md) · [Agent setup checklist](docs/AGENT_SETUP.md) · [Open WebUI](#using-with-open-webui) · [Verify your setup](#verification-commands)
 
 ![OmegaHIP built-in chat with the model picker at the top left and language switch at the top right.](docs/images/chat-en.png)
 
-<details open>
+<details>
 <summary>OmegaHIP v0.1.0 at a glance · setup, response times and model switching</summary>
 
 ![OmegaHIP v0.1.0 at a glance · setup, response times and model switching](docs/images/overview-en.png)
