@@ -94,7 +94,15 @@ RX 7900 XTX で開発段階の実装を比較した記録です。図ごとに�
 - ここで紹介する `llama.dll`、`nvfp4_hip.dll` などの外部 DLL は `gfx1100` でのみ実機確認しています。別の GPU では、必要な DLL と依存ファイルが使用する GPU・ドライバー・HIP ランタイムに適合するか、導入前に確認してください。全モデルに適合する HIP ランタイムが必要です。掲載の Qwen3.6・Qwen3.8・Inkling には `llama.dll` と依存 DLL、Inkling にはさらに `nvfp4_hip.dll`（ABI 1）が必要です。
 - API キーは検証されません。ループバック接続のまま使用してください。
 
+**本体 GGUF** · [Qwen4-35B-A3B](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-IQ3_XXS) · [Qwen3.8-27B](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/tree/main) · [Qwen3.6-35B-A3B](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF/tree/main) · [Inkling-2-Mini](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/main)
+
+**任意のドラフト** · [Qwen3.8-27B DFlash 2](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2-GGUF/tree/main) · [Inkling-2-Mini DFlash 2](https://huggingface.co/maternion/Inkling-2-Mini-DFlash2-GGUF/tree/main)
+
+README のファイル名と量子化形式を確認し、各配布元の利用条件に従ってください。Qwen4 は分割ファイルが2つとも必要です。
+
 ## ZIP の検証と起動
+
+**署名と検証**　この版の `omega-hip.exe` は未署名です。Windows が警告を表示する場合があります。[公式リリース](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.0) から ZIP と同名の `.sha256` を入手し、展開前に下記の手順で照合してください。入手元を確認できない場合やハッシュが一致しない場合は実行しないでください。
 
 このリリースから `omega-hip-v0.1.0-windows-x64.zip` と `omega-hip-v0.1.0-windows-x64.zip.sha256` をダウンロードします。展開前に保存先で PowerShell を開き、次を実行します。
 

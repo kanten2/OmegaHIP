@@ -94,7 +94,15 @@ These charts track experimental builds on the RX 7900 XTX. Each chart has its ow
 - The external DLLs described here, including `llama.dll` and `nvfp4_hip.dll`, were tested on `gfx1100` only. For another GPU, verify the required DLLs and their dependencies against your GPU, driver and HIP runtime before using them. Use a matching HIP runtime for all models. The listed Qwen3.6, Qwen3.8 and Inkling models require `llama.dll` and its dependencies. Inkling also needs `nvfp4_hip.dll` (ABI 1).
 - Keep the API on loopback. It does not authenticate API keys.
 
+**Base GGUF files** · [Qwen4-35B-A3B](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-IQ3_XXS) · [Qwen3.8-27B](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/tree/main) · [Qwen3.6-35B-A3B](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF/tree/main) · [Inkling-2-Mini](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/main)
+
+**Optional drafts** · [Qwen3.8-27B DFlash 2](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2-GGUF/tree/main) · [Inkling-2-Mini DFlash 2](https://huggingface.co/maternion/Inkling-2-Mini-DFlash2-GGUF/tree/main)
+
+Match the filenames and quantizations in the README and check each provider’s terms. For Qwen4, download both shards.
+
 ## Verify and launch
+
+**Signature and verification.** This release of `omega-hip.exe` is unsigned. Windows may display a warning. Download the ZIP and its matching `.sha256` from the [official release](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.0). Verify the hash before extraction using the steps below. Do not run the program if you cannot confirm the source or the hash differs.
 
 Download `omega-hip-v0.1.0-windows-x64.zip` and `omega-hip-v0.1.0-windows-x64.zip.sha256` from this release. Open PowerShell in the download folder and run the following before extracting.
 

@@ -69,6 +69,8 @@ Qwen4 と Qwen3.6 は 35B-A3B、Qwen3.8 は 27B、Inkling は 2 Mini です。Qw
 
 ## 1. 内蔵 Web UI で始める
 
+**署名と検証**　この版の `omega-hip.exe` は未署名です。Windows が警告を表示する場合があります。[公式リリース](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.0) から ZIP と同名の `.sha256` を入手し、展開前にリリースページの手順で照合してください。入手元を確認できない場合やハッシュが一致しない場合は実行しないでください。
+
 1. **ZIP を展開します。** GitHub Releases の `omega-hip-v0.1.0-windows-x64.zip` と同名の `.sha256` を取得し、SHA-256 を照合してから新しい書き込み可能なフォルダーに全展開します。ソース ZIP に実行ファイルはありません。対応する AMD ドライバーと Microsoft Visual C++ x64 ランタイムを用意します。
 2. **DLL を `runtime/bin/` 直下に置きます。** 第3節の表で、使いたいモデルに必要なものを確認します。外部 DLL とモデルは同梱していません。
 3. **本体 GGUF を `models/` に置きます。** 最初は1機種で十分です。Qwen4 は2分割の両方が必要です。任意のドラフトは対応する本体と同じ場所に置きます。
@@ -120,6 +122,12 @@ Qwen4 と Qwen3.6 は 35B-A3B、Qwen3.8 は 27B、Inkling は 2 Mini です。Qw
   runtime/bin/    ← DLL を配置
   models/         ← GGUF を配置
 ~~~
+
+**本体 GGUF** · [Qwen4-35B-A3B](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-IQ3_XXS) · [Qwen3.8-27B](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/tree/main) · [Qwen3.6-35B-A3B](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF/tree/main) · [Inkling-2-Mini](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/main)
+
+**任意のドラフト** · [Qwen3.8-27B DFlash 2](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2-GGUF/tree/main) · [Inkling-2-Mini DFlash 2](https://huggingface.co/maternion/Inkling-2-Mini-DFlash2-GGUF/tree/main)
+
+下記のファイル名と量子化形式を確認し、各配布元の利用条件に従ってください。Qwen4 は分割ファイルが2つとも必要です。
 
 [Unsloth](https://huggingface.co/unsloth) の量子化版を基準にした検証済みファイル名です。機種・サイズ・量子化形式を合わせてください。一覧登録はファイル名による判定で、形式や空き VRAM の適合はロード時に確認します。
 

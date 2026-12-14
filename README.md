@@ -69,6 +69,8 @@ On another GPU or with less than 24 GiB of VRAM, check available memory and DLL 
 
 ## Quick Start (Built-in Web UI)
 
+**Signature and verification.** This release of `omega-hip.exe` is unsigned. Windows may display a warning. Download the ZIP and its matching `.sha256` from the [official release](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.0). Verify the hash before extraction using the instructions on the release page. Do not run the program if you cannot confirm the source or the hash differs.
+
 1. **Extract the release.** From the repository’s Releases page, get `omega-hip-v0.1.0-windows-x64.zip` and its `.sha256` sidecar. Compare the ZIP’s SHA-256 before extracting the entire archive into a new writable folder. GitHub’s source archive has no ready-to-run executable. Install a compatible AMD driver and the Microsoft Visual C++ x64 runtime.
 2. **Add DLLs** to `runtime/bin/` using the [matrix below](#directory-layout-runtime-dlls--model-rules). The ZIP contains no external DLLs or model weights.
 3. **Add the base GGUF** to `models/`. For Qwen4, put both shards together. Drafts are optional and go beside the base file.
@@ -120,6 +122,12 @@ On the same Windows host, create an OpenAI-compatible connection using **`http:/
   runtime/bin/    ← add DLLs here
   models/         ← add GGUF files here
 ~~~
+
+**Base GGUF files** · [Qwen4-35B-A3B](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-IQ3_XXS) · [Qwen3.8-27B](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/tree/main) · [Qwen3.6-35B-A3B](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF/tree/main) · [Inkling-2-Mini](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/main)
+
+**Optional drafts** · [Qwen3.8-27B DFlash 2](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2-GGUF/tree/main) · [Inkling-2-Mini DFlash 2](https://huggingface.co/maternion/Inkling-2-Mini-DFlash2-GGUF/tree/main)
+
+Match the filenames and quantizations in the README and check each provider’s terms. For Qwen4, download both shards.
 
 Use the tested [Unsloth](https://huggingface.co/unsloth) quantizations below. Match the exact family, size and quantization. Keep the base names shown. A model listing is a filename check, not proof of compatibility or available memory.
 
