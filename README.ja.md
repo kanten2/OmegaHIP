@@ -6,7 +6,7 @@ Windows x64 用の Rust / HIP 推論エンジンです。内蔵チャットと O
 
 ![OmegaHIP 内蔵 Web UI の初期画面。左上にモデル選択欄、右上に言語切り替えボタンがあります。](docs/images/chat-ja.png)
 
-<details>
+<details open>
 <summary>図で見る OmegaHIP v0.1.0｜導入手順・応答性能・モデル切り替え</summary>
 
 ![図で見る OmegaHIP v0.1.0｜導入手順・応答性能・モデル切り替え](docs/images/overview-ja.png)
@@ -39,7 +39,7 @@ Qwen4 と Qwen3.6 は 35B-A3B、Qwen3.8 は 27B、Inkling は 2 Mini です。Qw
 
 ヘッドレス Chrome と同一ルーターを使い、OS キャッシュを維持しました。初回ロードとウォームアップを除き、全12方向を順序を変えて5周し、計60回を集計しました。GPU 監視で使用者を特定できなかった1回は除外して再測定しました。各回の時間には幅があり、Qwen4 から Qwen3.8 への切り替えは 5.767～10.871 秒でした。
 
-<details>
+<details open>
 <summary>切り替え時間の分布｜全12方向の中央値・範囲・実測60回</summary>
 
 ![切り替え時間の分布｜全12方向の中央値・範囲・実測60回](docs/images/switch-ja.png)

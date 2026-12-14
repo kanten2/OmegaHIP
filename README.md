@@ -6,7 +6,7 @@ A Windows x64 Rust/HIP engine with a built-in chat page and an OpenAI-compatible
 
 ![OmegaHIP built-in chat with the model picker at the top left and language switch at the top right.](docs/images/chat-en.png)
 
-<details>
+<details open>
 <summary>OmegaHIP v0.1.0 at a glance · setup, response times and model switching</summary>
 
 ![OmegaHIP v0.1.0 at a glance · setup, response times and model switching](docs/images/overview-en.png)
@@ -39,7 +39,7 @@ Qwen4 and Qwen3.6 are the 35B-A3B models. Qwen3.8 is the 27B model and Inkling d
 
 We used headless Chrome and one router with OS caches retained. After the initial load and warm-up, we varied the order over five rounds of all 12 directions, for 60 measured switches. We discarded and repeated one switch when the GPU monitor could not identify a process. Individual times varied. For example, Qwen4 to Qwen3.8 took 5.767–10.871 seconds.
 
-<details>
+<details open>
 <summary>Switching times · medians, ranges and all 60 measurements</summary>
 
 ![Switching times · medians, ranges and all 60 measurements](docs/images/switch-en.png)

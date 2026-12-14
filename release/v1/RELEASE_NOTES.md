@@ -8,7 +8,7 @@ Run GGUF models locally with a built-in chat page, an automatic model router and
 
 Only the manual language choice is saved in `localStorage`. It takes precedence on later visits in the same browser profile at the same origin (including host and port). If storage is blocked, the selection lasts for the current page only.
 
-<details>
+<details open>
 <summary>OmegaHIP v0.1.0 at a glance · setup, response times and model switching</summary>
 
 ![OmegaHIP v0.1.0 at a glance · setup, response times and model switching](../../docs/images/overview-en.png)
