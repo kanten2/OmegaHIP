@@ -1,0 +1,25 @@
+{
+  "listen": "127.0.0.1:19486",
+  "models": [
+    {
+      "id": "inkling-rust-ud-q4km",
+      "upstream_model": "inkling-rust-ud-q4km",
+      "base_url": "http://127.0.0.1:19488/v1",
+      "capabilities": {
+        "builtin_tools": false,
+        "usage": true
+      },
+      "management": {
+        "kind": "local_server",
+        "args": [
+          "serve",
+          "models/Inkling-2-Mini-UD-Q4_K_M.gguf",
+          "--model-id",
+          "inkling-rust-ud-q4km",
+          "--runtime-bin",
+          "runtime/bin"
+        ]
+      }
+    }
+  ]
+}

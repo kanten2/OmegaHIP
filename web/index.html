@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#101114">
+  <title>OmegaHIP</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/assets/chat.css">
+  <script defer src="/assets/chat.js"></script>
+</head>
+<body>
+<svg class="symbols" aria-hidden="true">
+  <symbol id="brand" viewBox="0 0 36 32" stroke="none">
+    <path fill="#ff754e" d="M0 29 15.8 2h8.4L8.4 29z"/>
+    <path fill="#ffab76" d="M12.6 29 26.3 5.6l4.2 7.2L21 29z"/>
+    <path fill="#ff593c" d="m25.2 29 7.4-12.6L36 29z"/>
+  </symbol>
+  <symbol id="plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="x" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+  <symbol id="sliders" viewBox="0 0 24 24"><path d="M3 7h3m5 0h10M3 17h10m5 0h3"/><circle cx="8.5" cy="7" r="2.5"/><circle cx="15.5" cy="17" r="2.5"/></symbol>
+  <symbol id="chip" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="3"/><path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3M19 9h3m-3 6h3M9 9h6v6H9z"/></symbol>
+  <symbol id="chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+  <symbol id="pen" viewBox="0 0 24 24"><path d="m4 16 12-12a2.83 2.83 0 0 1 4 4L8 20l-5 1zM14 6l4 4"/></symbol>
+  <symbol id="code" viewBox="0 0 24 24"><path d="m6 7-5 5 5 5m12-10 5 5-5 5M14.5 4l-5 16"/></symbol>
+  <symbol id="bulb" viewBox="0 0 24 24"><path d="M9 17c0-4-4-4-4-9a7 7 0 0 1 14 0c0 5-4 5-4 9H9zm1 4h4"/></symbol>
+  <symbol id="diagonal" viewBox="0 0 24 24"><path d="M6 18 18 6M7 6h11v11"/></symbol>
+  <symbol id="brain" viewBox="0 0 24 24"><path d="M12 5a3 3 0 0 0-6 0 4 4 0 0 0-2.6 6.6A4.5 4.5 0 0 0 6 19a3.1 3.1 0 0 0 6-.9zM12 5a3 3 0 0 1 6 0 4 4 0 0 1 2.6 6.6A4.5 4.5 0 0 1 18 19a3.1 3.1 0 0 1-6-.9M6 5q0 2 2 3m10-3q0 2-2 3M6 19q0-3 2-4m10 4q0-3-2-4M9 11q3 0 3-3"/></symbol>
+  <symbol id="send" viewBox="0 0 24 24"><path stroke-width="2.3" d="M12 20V4M5 11l7-7 7 7"/></symbol>
+  <symbol id="square" viewBox="0 0 24 24"><rect fill="currentColor" x="6" y="6" width="12" height="12" rx="2"/></symbol>
+  <symbol id="lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/></symbol>
+  <symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2"/></symbol>
+  <symbol id="redo" viewBox="0 0 24 24"><path d="M4 10a8 8 0 1 1 1.5 7M4 4v6h6"/></symbol>
+  <symbol id="speed" viewBox="0 0 24 24"><path d="M3 18a10 10 0 1 1 18 0H3zm9-5 5-6"/><circle cx="12" cy="13" r="1"/></symbol>
+</svg>
+
+<header>
+  <div class="identity"><svg><use href="#brand"/></svg>OmegaHIP</div>
+  <label class="picker">
+    <svg><use href="#chip"/></svg>
+    <select id="model" aria-label="モデルを選択" disabled><option value="">接続中…</option></select>
+    <svg><use href="#chevron"/></svg>
+  </label>
+  <nav>
+    <button id="language" type="button" lang="en">English</button>
+    <button id="newChat" title="新規チャット" aria-label="新規チャット"><svg><use href="#plus"/></svg><span>新規チャット</span></button>
+    <button id="settings" title="生成設定" aria-label="生成設定" aria-haspopup="dialog"><svg><use href="#sliders"/></svg></button>
+  </nav>
+</header>
+<main id="scroll" tabindex="0" aria-label="チャット">
+  <section id="welcome">
+    <svg id="wave" viewBox="0 0 760 180" aria-hidden="true" preserveAspectRatio="xMidYMid meet">
+      <defs>
+        <linearGradient id="silk" x1="0" x2="1">
+          <stop stop-color="#ff5938" stop-opacity="0"/>
+          <stop offset=".2" stop-color="#ff5333" stop-opacity=".75"/>
+          <stop offset=".46" stop-color="#ff9963"/>
+          <stop offset=".62" stop-color="#ffc391"/>
+          <stop offset=".79" stop-color="#ff6244" stop-opacity=".9"/>
+          <stop offset="1" stop-color="#ff5938" stop-opacity="0"/>
+        </linearGradient>
+      </defs>
+      <g stroke="url(#silk)" id="threads"></g>
+    </svg>
+    <h1>何をお手伝いしましょうか？</h1>
+    <div class="suggestions">
+      <button data-prompt="次の文章を、読みやすく自然な日本語に整えてください。"><svg><use href="#pen"/></svg>文章を整える<svg><use href="#diagonal"/></svg></button>
+      <button data-prompt="Python で CSV ファイルを読み込んで集計するコードを書いてください。"><svg><use href="#code"/></svg>コードを書く<svg><use href="#diagonal"/></svg></button>
+      <button data-prompt="週末に気軽に始められる、新しい趣味のアイデアを5つ提案してください。"><svg><use href="#bulb"/></svg>アイデアを出す<svg><use href="#diagonal"/></svg></button>
+    </div>
+  </section>
+  <section id="history" aria-label="会話履歴" hidden></section>
+</main>
+
+<footer>
+  <button id="latest" title="最新のメッセージへ" aria-label="最新のメッセージへ" hidden><svg><use href="#send"/></svg></button>
+  <div id="notice" role="alert" hidden><span></span><button id="retry">再接続</button></div>
+  <div id="loadState" role="status" hidden></div>
+  <form id="composer">
+    <textarea id="input" rows="1" placeholder="メッセージを入力…" aria-label="メッセージ" required></textarea>
+    <div class="tools">
+      <button type="button" id="think" aria-pressed="false" title="対応モデルの思考モードを切り替え"><svg><use href="#brain"/></svg>思考モード</button>
+      <button type="button" id="parameters" title="生成設定を開く" aria-haspopup="dialog"></button>
+      <button id="submit" type="submit" aria-label="送信" title="送信" disabled><svg><use href="#send"/></svg></button>
+    </div>
+  </form>
+  <div class="caption">
+    <span><i id="status"></i><span id="connection">接続中</span></span>
+    <span><svg><use href="#lock"/></svg>履歴はこのページ内でのみ保持</span>
+    <span>Enter で送信 · Shift + Enter で改行</span>
+  </div>
+</footer>
+
+<dialog id="drawer" aria-labelledby="settingsTitle">
+  <form id="options" method="dialog">
+    <div class="row"><h2 id="settingsTitle">生成設定</h2><button type="button" id="close" aria-label="閉じる"><svg><use href="#x"/></svg></button></div>
+    <div class="row"><strong>サンプリング</strong><button id="greedy" type="button">Greedy · 温度 0</button></div>
+    <label class="row" for="temperature">温度 <input id="temperature" type="number" required min="0" max="2" step="any" value="0.7"></label>
+    <input id="tempRange" aria-label="温度スライダー" type="range" min="0" max="2" step=".01" value="0.7">
+    <label class="row" for="topP">Top P <input id="topP" type="number" required min="0" max="1" step="any" value="0.9"></label>
+    <input id="pRange" aria-label="Top P スライダー" type="range" min="0" max="1" step=".01" value=".9">
+    <div class="pair">
+      <label>最大生成トークン<input id="limit" type="number" min="1" step="1" max="9007199254740991" placeholder="自動（残り上限まで）"></label>
+      <label>シード<input id="seed" type="text" inputmode="numeric" placeholder="ランダム" pattern="-?[0-9]+" maxlength="20"></label>
+    </div>
+    <label>システムプロンプト<textarea id="system" rows="5" placeholder="モデルへの指示を入力"></textarea></label>
+    <label>停止文字列<textarea id="stops" rows="3" placeholder="1行に1つずつ入力"></textarea></label>
+    <div class="row actions"><button type="reset">初期値に戻す</button><button class="primary" type="submit">適用</button></div>
+  </form>
+</dialog>
+<dialog id="editor" aria-labelledby="editTitle">
+  <form id="editForm" method="dialog">
+    <h2 id="editTitle">メッセージを編集</h2>
+    <textarea id="revision" rows="7" required aria-label="編集内容"></textarea>
+    <div class="row"><button type="button" id="cancelEdit">キャンセル</button><button class="primary" type="submit" id="saveEdit">編集して送信</button></div>
+  </form>
+</dialog>
+<template id="icon"><svg aria-hidden="true"><use/></svg></template>
+</body>
+</html>

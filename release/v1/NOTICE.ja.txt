@@ -1,0 +1,9 @@
+OmegaHIP v0.1.0
+
+Copyright (c) 2026 kanten2
+OmegaHIP 本体は MIT OR Apache-2.0 です。LICENSE-MIT または LICENSE-APACHE のいずれかを選択できます。
+第三者のライセンスは当該部分に適用されます。第三者のコードの条件を本体全体に適用するものではありません。
+
+ggml-common.h を利用した HIP モジュールの帰属は licenses/ggml-MIT.txt、
+Rust 標準ライブラリは licenses/Rust.html、Cargo 依存関係は licenses/crates.txt を参照してください。
+AMD HIP、llama.cpp の外部 DLL、nvfp4_hip.dll、モデルは別途入手し、各提供元の条件を確認してください。

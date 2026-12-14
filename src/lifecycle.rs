@@ -1,0 +1,209 @@
+use crate::{App, Model};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{collections::BTreeMap, io, path::PathBuf, process::{Child, Command, Stdio}, time::Duration};
+use tokio::time::{sleep, timeout};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+const PROBE: Duration = Duration::from_secs(4);
+const TRANSITION: Duration = Duration::from_secs(240);
+const POLL: Duration = Duration::from_millis(300);
+const LOCAL_POLL: Duration = Duration::from_millis(25);
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Management {
+    Strata { startup_task: Option<String> },
+    #[serde(alias = "llama")]
+    LocalServer { executable: Option<PathBuf>, args: Vec<String>, #[serde(default)] env: BTreeMap<String,String> },
+}
+
+#[derive(Default)]
+pub struct Manager {
+    local: Option<OwnedServer>,
+}
+
+struct OwnedServer {
+    model: String,
+    child: Child,
+    base: String,
+    #[cfg(windows)]
+    _job: std::os::windows::io::OwnedHandle,
+}
+
+fn hidden(command: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    command.creation_flags(0x08000000);
+    command
+}
+
+impl Drop for OwnedServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(windows)]
+fn lifetime_job(child: &Child) -> io::Result<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::JobObjects::*;
+    // Own the job handle until the server is released. Windows closes it on router exit.
+    unsafe {
+        let raw = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if raw.is_null() { return Err(io::Error::last_os_error()); }
+        let job = OwnedHandle::from_raw_handle(raw);
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if SetInformationJobObject(raw, JobObjectExtendedLimitInformation, std::ptr::from_ref(&limits).cast(), std::mem::size_of_val(&limits) as u32) == 0
+            || AssignProcessToJobObject(raw, child.as_raw_handle()) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(job)
+    }
+}
+
+fn root(model: &Model) -> &str {
+    model.base_url.trim_end_matches('/').trim_end_matches("/v1")
+}
+
+async fn read(app: &App, url: String) -> Result<Value, reqwest::Error> {
+    app.client.get(url).timeout(PROBE).send().await?.error_for_status()?.json().await
+}
+
+async fn strata(app: &App, model: &Model, load: bool, task: Option<&str>) -> Result<(), String> {
+    let base = root(model);
+    let health = format!("{base}/health");
+    let mut started = false;
+    let mut requested = false;
+    loop {
+        let state = match read(app, health.clone()).await {
+            Ok(value) => value,
+            Err(e) if e.is_connect() => {
+                if !load { return Ok(()); }
+                if !started {
+                    let name = task.ok_or_else(|| format!("Strata controller unavailable: {e}"))?;
+                    let status = hidden(Command::new("schtasks.exe").args(["/Run", "/TN", name])).status().map_err(|e| e.to_string())?;
+                    if !status.success() { return Err(format!("Strata startup task failed: {status}")); }
+                    started = true;
+                }
+                sleep(POLL).await;
+                continue;
+            }
+            Err(e) => return Err(format!("Strata health: {e}")),
+        };
+        let loaded = state["loaded"].as_bool().ok_or("Invalid Strata health response")?;
+        if state["service"] != "strata" || (loaded && state["model"] != model.upstream_model) {
+            return Err(format!("Unexpected service or model at {base}"));
+        }
+        if loaded == load { return Ok(()); }
+        if !requested {
+            if !load {
+                let metrics = read(app, format!("{base}/metrics")).await.map_err(|e| e.to_string())?;
+                if metrics["live"]["state"] != "idle" || metrics["live"]["queued"].as_u64() != Some(0) {
+                    sleep(POLL).await;
+                    continue;
+                }
+            }
+            let action = if load { "load" } else { "unload" };
+            eprintln!("model={} action={action}", model.id);
+            app.client.post(format!("{base}/{action}")).header("Origin", base).json(&json!({})).timeout(TRANSITION)
+                .send().await.and_then(|r| r.error_for_status()).map_err(|e| format!("Strata {action}: {e}"))?;
+            requested = true;
+        }
+        sleep(POLL).await;
+    }
+}
+
+impl Manager {
+    pub async fn prepare(&mut self, app: &App, id: &str) -> Result<String, String> {
+        let result = timeout(TRANSITION, self.switch(app, id)).await
+            .unwrap_or_else(|_| Err(format!("Timed out preparing {id}")));
+        if result.is_err() && self.local.as_ref().is_some_and(|s| s.model == id) {
+            self.local.take();
+        }
+        result
+    }
+
+    async fn switch(&mut self, app: &App, id: &str) -> Result<String, String> {
+        let model = app.models.iter().find(|m| m.id == id).ok_or("Unknown model")?;
+        if let Some(server) = &mut self.local {
+            if server.model != id || server.child.try_wait().map_err(|e| e.to_string())?.is_some() {
+                eprintln!("model={} action=release pid={}", server.model, server.child.id());
+                self.local.take();
+            }
+        }
+        let mut base = model.base_url.clone();
+        match model.management.as_ref().ok_or("Missing management settings")? {
+            Management::Strata { startup_task } => {
+                strata(app, model, true, startup_task.as_deref()).await?;
+            }
+            Management::LocalServer { executable, args, env } => {
+                if self.local.is_none() {
+                    let url = reqwest::Url::parse(&model.base_url).map_err(|e| e.to_string())?;
+                    let address = (url.host_str().ok_or("Missing server host")?, url.port_or_known_default().ok_or("Missing port")?);
+                    if !model.automatic && timeout(PROBE, tokio::net::TcpStream::connect(address)).await.map_err(|_| "Port probe timed out")?.is_ok() {
+                        return Err(format!("Port {} is occupied by an unmanaged server", address.1));
+                    }
+                    let executable = match executable {
+                        Some(path) => path.canonicalize().map_err(|e| format!("Missing executable {}: {e}", path.display()))?,
+                        None if args.first().is_some_and(|arg| arg == "serve-inkling" || arg == "serve") => std::env::current_exe().map_err(|e| format!("Finding router executable: {e}"))?,
+                        None => return Err("Missing executable for local model server".into()),
+                    };
+                    if !executable.is_file() { return Err(format!("Missing executable {}", executable.display())); }
+                    for other in &app.models {
+                        if matches!(other.management, Some(Management::Strata { .. })) {
+                            strata(app, other, false, None).await?;
+                        }
+                    }
+                    let mut command = Command::new(&executable);
+                    command.args(args).envs(env).current_dir(executable.parent().ok_or("Missing executable directory")?)
+                        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::inherit());
+                    if model.automatic {
+                        command.stdout(Stdio::piped()).env("ROCM_ROUTER_REPORT_PORT", "1")
+                            .env_remove("INKLING_SPEC_DRAFT_GGUF");
+                    }
+                    let mut child = hidden(&mut command).spawn().map_err(|e| format!("Starting model server: {e}"))?;
+                    #[cfg(windows)]
+                    let job = lifetime_job(&child).map_err(|e| {
+                        let _ = child.kill(); let _ = child.wait(); e.to_string()
+                    })?;
+                    eprintln!("model={id} action=start pid={}", child.id());
+                    self.local = Some(OwnedServer { base: base.clone(), model: id.to_owned(), child, #[cfg(windows)] _job: job });
+                    if model.automatic {
+                        // The OS reserves the port in the child itself. Keep ownership in
+                        // self.local while awaiting the pipe so timeout also kills the child.
+                        let server = self.local.as_mut().unwrap();
+                        let pipe = server.child.stdout.take().ok_or("Missing child pipe")?;
+                        let port = tokio::task::spawn_blocking(move || {
+                            use std::io::{BufRead, BufReader};
+                            let mut line = String::new();
+                            BufReader::new(pipe).read_line(&mut line).map_err(|e|e.to_string())?;
+                            line.trim().parse::<std::num::NonZeroU16>()
+                                .map_err(|_| "Child did not report a listening port".to_string())
+                        }).await.map_err(|e|e.to_string())??;
+                        server.base = format!("http://127.0.0.1:{port}/v1");
+                    }
+                }
+                let server = self.local.as_mut().unwrap();
+                base.clone_from(&server.base);
+                let child = &mut server.child;
+                loop {
+                    if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+                        return Err(format!("Model server exited with {status}"));
+                    }
+                    if let Ok(value) = read(app, format!("{}/health", base.trim_end_matches('/').trim_end_matches("/v1"))).await {
+                        if value["status"] == "ok" { break; }
+                    }
+                    sleep(LOCAL_POLL).await;
+                }
+            }
+        }
+        let models = read(app, format!("{}/models", base.trim_end_matches('/'))).await.map_err(|e| e.to_string())?;
+        if !models["data"].as_array().is_some_and(|rows| rows.iter().any(|r| r["id"] == model.upstream_model)) {
+            return Err(format!("Upstream did not advertise {}", model.upstream_model));
+        }
+        Ok(base)
+    }
+}

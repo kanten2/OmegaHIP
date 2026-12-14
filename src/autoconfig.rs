@@ -1,0 +1,564 @@
+//! Zero-environment-variable Auto-Config for RDNA3/RDNA4 GGUF inference.
+use crate::{gguf::Model as GgufModel, hip_core::DeviceInfo};
+use std::{
+    error::Error,
+    path::{Path, PathBuf},
+};
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+const MIB: usize = 1024 * 1024;
+const WDDM_SAFETY_MARGIN_BYTES: usize = 1024 * MIB;
+const INKLING_WORKSPACE_OVERHEAD_BYTES: usize = 1100 * MIB;
+const INKLING_DRAFT_OVERHEAD_BYTES: usize = 750 * MIB;
+const INKLING_KV_BYTES_PER_1K: usize = 780 * MIB;
+
+#[derive(Clone, Debug)]
+pub(crate) struct ServeOptions {
+    pub model_path: PathBuf,
+    pub runtime_bin: Option<PathBuf>,
+    pub draft_path: Option<PathBuf>,
+    pub context_override: Option<usize>,
+    pub model_id: Option<String>,
+    pub cpu_only: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RuntimeProfile {
+    pub architecture: String,
+    pub model_id: String,
+    pub context_length: usize,
+    pub prompt_cache_slots: usize,
+    pub fast_preload: bool,
+    pub prefill_width: usize,
+    pub use_wmma_prefill: bool,
+    pub use_hip_graph: bool,
+    pub use_gpu_sample: bool,
+    pub draft_path: Option<PathBuf>,
+    pub use_speculative: bool,
+}
+
+pub(crate) fn autoconfig_enabled() -> bool {
+    std::env::var("INKLING_AUTOCONFIG").as_deref() != Ok("0")
+}
+
+// Include a WDDM reserve even when hipMemGetInfo reports the whole board free.
+// Qwen4 has a minimum 2048-row allocation; PLE is host mapped. Dense reserves
+// space for the live and checkpoint DeltaNet states plus the DFlash journal.
+fn required_bytes(arch:&str, weight:usize, ctx:usize, draft:bool) -> usize {
+    let (workspace,kv,draft_bytes)=match arch {
+        "inkling2_loop" => (INKLING_WORKSPACE_OVERHEAD_BYTES,
+            ctx.div_ceil(1024).saturating_mul(INKLING_KV_BYTES_PER_1K),INKLING_DRAFT_OVERHEAD_BYTES),
+        "qwen4exp" => (512*MIB,ctx.max(2048).saturating_mul(96*1024),0),
+        _ => (768*MIB,ctx.saturating_mul(128*1024),1536*MIB),
+    };
+    weight.saturating_add(workspace).saturating_add(kv)
+        .saturating_add(if draft {draft_bytes} else {0})
+        .saturating_add(WDDM_SAFETY_MARGIN_BYTES)
+}
+
+pub(crate) fn budget(arch:&str, free:usize, weight:usize, cap:usize, fixed:bool, draft:bool)
+    -> Result<(usize,bool)> {
+    let min=if arch=="qwen4exp" {2048} else {512};
+    for ctx in [cap,8192,4096,2048,512] {
+        if ctx>cap || (ctx!=cap && (fixed || ctx<min)) {continue;}
+        if required_bytes(arch,weight,ctx,false)<=free {
+            return Ok((ctx,draft && required_bytes(arch,weight,ctx,true)<=free));
+        }
+    }
+    let ctx=if fixed {cap} else {min.min(cap)};
+    let needed=required_bytes(arch,weight,ctx,false);
+    Err(format!("Insufficient free VRAM for {arch}: {} MiB available, estimated {} MiB required \
+        (weights {} MiB + KV/context {ctx}, workspace and 1024 MiB WDDM reserve, draft off). \
+        Free VRAM, reduce --ctx or choose a smaller model.",
+        free/MIB,needed.div_ceil(MIB),weight.div_ceil(MIB)).into())
+}
+
+const WMMA_FLAGS:[&str;5]=["INKLING_PREFILL_NVFP4_GATE_WMMA","INKLING_PREFILL_NVFP4_DOWN_WMMA",
+    "INKLING_PREFILL_Q_GATE_WMMA","INKLING_PREFILL_O_WMMA","QWEN35_DENSE_WMMA"];
+
+fn disabled_wmma(device:&DeviceInfo)->&'static [&'static str] {
+    if device.has_wmma { &[] } else { &WMMA_FLAGS }
+}
+
+// Called during Windows server startup. Kernel loaders also enforce this
+// independently of environment variables, including on the CLI.
+pub(crate) fn apply_safety(device:&DeviceInfo) {
+    for key in disabled_wmma(device) {
+        unsafe { std::env::set_var(key,"0"); }
+    }
+}
+
+/// Choose the largest safe Inkling 2 context length within the available VRAM budget.
+pub(crate) fn choose_inkling2_context(
+    vram_free_bytes: usize,
+    weight_bytes: usize,
+    has_draft: bool,
+) -> usize {
+    if vram_free_bytes == 0 {
+        return 4096;
+    }
+    let usable = vram_free_bytes.saturating_sub(WDDM_SAFETY_MARGIN_BYTES);
+    let fixed = weight_bytes
+        .saturating_add(INKLING_WORKSPACE_OVERHEAD_BYTES)
+        .saturating_add(if has_draft { INKLING_DRAFT_OVERHEAD_BYTES } else { 0 });
+    let kv_budget = usable.saturating_sub(fixed);
+    for &ctx in &[4096usize, 2048, 512] {
+        let needed = (ctx / 1024).max(1) * INKLING_KV_BYTES_PER_1K;
+        if kv_budget >= needed {
+            return ctx;
+        }
+    }
+    512
+}
+
+/// Choose a safe context length for standard and hybrid (Gated DeltaNet + GQA) Transformer GGUFs.
+pub(crate) fn choose_generic_context(
+    vram_free_bytes: usize,
+    weight_bytes: usize,
+    gguf: &GgufModel,
+) -> usize {
+    let model_max = gguf.meta_u64("context_length").unwrap_or(8192) as usize;
+    // Cap default auto-selected context at 8192 for >=18 GiB models on 24 GiB cards
+    // (leaves >2 GiB WDDM headroom and keeps RAM park/unpark < 10 ms); --ctx overrides freely.
+    let default_cap = if weight_bytes >= 18 * 1024 * MIB { 8192 } else { 16384 };
+    let target_cap = model_max.min(default_cap);
+    if vram_free_bytes == 0 {
+        return target_cap.min(4096);
+    }
+    let total_blocks = gguf.meta_u64("block_count").unwrap_or(32) as usize;
+    let nextn = gguf.meta_u64("nextn_predict_layers").unwrap_or(0) as usize;
+    let active_layers = total_blocks.saturating_sub(nextn).max(1);
+    let interval = gguf.meta_u64("full_attention_interval").unwrap_or(1) as usize;
+    let gqa_layers = if interval > 1 {
+        (0..active_layers).filter(|&il| (il + 1) % interval == 0).count().max(1)
+    } else {
+        active_layers
+    };
+    let rec_layers = active_layers.saturating_sub(gqa_layers);
+    let ssm_state = gguf.meta_u64("ssm.state_size").unwrap_or(0) as usize;
+    let ssm_h_v = gguf.meta_u64("ssm.time_step_rank").unwrap_or(0) as usize;
+    let ssm_fixed_bytes = rec_layers * ssm_h_v * ssm_state * ssm_state * 4 + rec_layers * 96 * 1024;
+
+    let kv_heads = gguf.meta_u64("attention.head_count_kv").unwrap_or(8) as usize;
+    let head_dim = gguf.meta_u64("attention.key_length").unwrap_or(128) as usize;
+    // FP16 K + FP16 V = 4 bytes per element per full-attention layer.
+    let bytes_per_token = (gqa_layers * kv_heads * head_dim * 4).max(1);
+    let usable = vram_free_bytes.saturating_sub(WDDM_SAFETY_MARGIN_BYTES);
+    let fixed_overhead = weight_bytes
+        .saturating_add(ssm_fixed_bytes)
+        .saturating_add(256 * MIB);
+    let kv_budget = usable.saturating_sub(fixed_overhead);
+    let max_fit = kv_budget / bytes_per_token;
+    for &ctx in &[16384usize, 8192, 4096, 2048, 512] {
+        if ctx <= target_cap && ctx <= max_fit {
+            return ctx;
+        }
+    }
+    512
+}
+
+fn find_sibling_dflash_draft(model_path: &Path) -> Option<PathBuf> {
+    let dir = model_path.parent()?;
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
+        if name.ends_with(".gguf") && name.contains("dflash") && name.contains("draft") {
+            return Some(path);
+        }
+    }
+    None
+}
+
+impl RuntimeProfile {
+    pub(crate) fn detect(
+        device: Option<&DeviceInfo>,
+        gguf: &GgufModel,
+        opts: &ServeOptions,
+    ) -> Result<Self> {
+        let architecture = gguf.architecture().to_owned();
+        let model_id = opts
+            .model_id
+            .clone()
+            .or_else(|| {
+                opts.model_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| architecture.clone());
+
+        let mut draft_path = opts
+            .draft_path
+            .clone()
+            .or_else(|| (architecture=="inkling2_loop").then(||std::env::var_os("INKLING_SPEC_DRAFT_GGUF")).flatten().map(PathBuf::from))
+            .or_else(|| {
+                if architecture == "inkling2_loop" && std::env::var("INKLING_SPEC_DFLASH2").as_deref() != Ok("0") {
+                    find_sibling_dflash_draft(&opts.model_path)
+                } else {
+                    None
+                }
+            });
+
+        let total_blocks = gguf.meta_u64("block_count").unwrap_or(0) as usize;
+        let nextn = gguf.meta_u64("nextn_predict_layers").unwrap_or(0) as usize;
+        let active = total_blocks.saturating_sub(nextn);
+        let weight_bytes = match architecture.as_str() {
+            // Match the regions actually uploaded. Do not charge the mapped PLE table.
+            "qwen4exp" => crate::qwen4::iq3::segments(gguf, active)?
+                .iter().try_fold(0usize, |n, s| n.checked_add(s.1)).ok_or("weight size overflow")?,
+            "qwen35" | "qwen35moe" => gguf.trunk_region_source(active)?.2,
+            _ if nextn > 0 && active > 0 => usize::try_from(gguf.trunk_tensor_bytes(active))?,
+            _ => usize::try_from(gguf.total_tensor_bytes())?,
+        };
+        let vram_free = device.map_or(0, |d| d.vram_free_bytes);
+        let env_ctx = std::env::var("INKLING_CONTEXT_LENGTH")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok());
+        let requested = if architecture == "inkling2_loop" {
+            env_ctx.or(opts.context_override)
+        } else {
+            opts.context_override
+        };
+        let mut context_length = requested.unwrap_or_else(|| {
+            if architecture=="qwen4exp" {return 4096;}
+            if architecture=="qwen35" {return 2048;}
+            if architecture == "inkling2_loop" {
+                choose_inkling2_context(vram_free, weight_bytes, draft_path.is_some())
+            } else {
+                choose_generic_context(vram_free, weight_bytes, gguf)
+            }
+        });
+
+        if let Some(dev)=device {
+            let draft=draft_path.is_some() && (architecture=="qwen35" ||
+                (architecture=="inkling2_loop" && std::env::var("INKLING_SPEC_DFLASH2").as_deref()!=Ok("0")));
+            let (ctx,keep)=budget(&architecture,vram_free.min(dev.vram_total_bytes),weight_bytes,
+                context_length,requested.is_some(),draft)?;
+            context_length=ctx;
+            if draft && !keep {
+                eprintln!("AUTOCONFIG insufficient VRAM for {architecture} draft at ctx={ctx}, using normal generation");
+                draft_path=None;
+            }
+            eprintln!("HIP gcnArchName={} free_mib={} weights_mib={} ctx={} wmma_supported={}",
+                dev.gcn_arch_name,vram_free/MIB,weight_bytes.div_ceil(MIB),ctx,dev.has_wmma);
+        }
+        let has_wmma = device.is_some_and(|d| d.has_wmma);
+        let supports_graph = device.is_some_and(|d| d.supports_graph);
+        let env_prefill_width = std::env::var("INKLING_PREFILL_MODE")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok());
+        let prefill_width = env_prefill_width.unwrap_or_else(|| {
+            if !opts.cpu_only && has_wmma && context_length >= 2048 {
+                512
+            } else if !opts.cpu_only {
+                32
+            } else {
+                8
+            }
+        });
+        let use_speculative = !opts.cpu_only
+            && architecture == "inkling2_loop"
+            && draft_path.is_some()
+            && std::env::var("INKLING_SPEC_DFLASH2").as_deref() != Ok("0");
+
+        Ok(Self {
+            architecture,
+            model_id,
+            context_length,
+            prompt_cache_slots: 4,
+            fast_preload: true,
+            prefill_width,
+            use_wmma_prefill: !opts.cpu_only && has_wmma && prefill_width >= 128,
+            use_hip_graph: !opts.cpu_only && supports_graph,
+            use_gpu_sample: !opts.cpu_only && device.is_some(),
+            draft_path,
+            use_speculative,
+        })
+    }
+
+    /// Optimal verified Inkling 2 Mini flag set (equivalent to the tuned router.json preset).
+    /// Any explicitly set `INKLING_*` environment variable always overrides these defaults.
+    pub(crate) fn inkling2_env_defaults(&self, device: &DeviceInfo) -> Vec<(&'static str, String)> {
+        let mut vars: Vec<(&'static str, String)> = vec![
+            ("INKLING_CONTEXT_LENGTH", self.context_length.to_string()),
+            ("INKLING_PROMPT_CACHE_SLOTS", self.prompt_cache_slots.to_string()),
+            ("INKLING_FAST_PRELOAD", if self.fast_preload { "1" } else { "0" }.into()),
+            ("INKLING_RESIDENT_WEIGHTS", "1".into()),
+            ("INKLING_PREFILL_MODE", self.prefill_width.to_string()),
+            ("INKLING_GPU_ROUTE", "1".into()),
+            ("INKLING_PREFILL_WORKSPACE", "1".into()),
+            ("INKLING_PREFILL_GPU_KV_PREFIX", "1".into()),
+            ("INKLING_PREFILL_GPU_KV", "1".into()),
+            ("INKLING_PREFILL_GPU_QK", "batch".into()),
+            ("INKLING_PREFILL_GPU_VALUE", "1".into()),
+            ("INKLING_PREFILL_RESIDENT_QK", "1".into()),
+            ("INKLING_PREFILL_RESIDENT_V", "1".into()),
+            ("INKLING_PREFILL_POST_O", "1".into()),
+            ("INKLING_PREFILL_FFN_MIX", "1".into()),
+            ("INKLING_PREFILL_NEXT_ATTENTION", "1".into()),
+            ("INKLING_PREFILL_LOOP_ATTENTION", "1".into()),
+            ("INKLING_PREFILL_BATCH_CONTROL", "1".into()),
+            ("INKLING_PREFILL_BATCH_CONTROL_DOWN", "1".into()),
+            ("INKLING_PREFILL_SHARE_EXPERT_INPUT", "1".into()),
+            ("INKLING_PREFILL_GAIN_TILE8", "1".into()),
+            ("INKLING_PREFILL_EXPERT_MIX", "1".into()),
+            ("INKLING_PREFILL_VOCAB", "1".into()),
+            ("INKLING_PREFILL_PARALLEL_FFN_RMS", "1".into()),
+            ("INKLING_EXPERT_SITU_HANDOFF", "1".into()),
+            ("INKLING_EXPERT_GATE_TILE4", "1".into()),
+            ("INKLING_CONTROL_PROJECTION_HANDOFF", "1".into()),
+            ("INKLING_CONTROL_INPUT_NORM", "1".into()),
+            ("INKLING_CONTROL_QKV_UPLOAD", "1".into()),
+            ("INKLING_CONTROL_QKV_READBACK", "1".into()),
+            ("INKLING_VALUE_O_HANDOFF", "1".into()),
+            ("INKLING_DEVICE_ONLY_Q_GATE", "1".into()),
+            ("INKLING_Q_GATE_TILE4", "1".into()),
+            ("INKLING_GPU_Q5_GATE", "1".into()),
+            ("INKLING_GPU_Q8_DOWN", "1".into()),
+            ("INKLING_GPU_FFN_CONTROL", "1".into()),
+            ("INKLING_FFN_DEVICE_HANDOFF", "1".into()),
+            ("INKLING_GPU_RELATIVE_SINK", "1".into()),
+            ("INKLING_LOOP_PLANAR", "1".into()),
+            ("INKLING_LOOP_MESSAGES", "1".into()),
+            ("INKLING_RESIDENT_KV_PARAMS", "1".into()),
+            ("INKLING_RESIDENT_SNAPSHOT", "1".into()),
+            ("INKLING_RESIDENT_BOUNDARIES", "1".into()),
+            ("INKLING_RESIDENT_Q5_INPUT", "1".into()),
+            ("INKLING_RESIDENT_EMBEDDING", "1".into()),
+            ("INKLING_DECODE_ATTENTION", "1".into()),
+            ("INKLING_DECODE_RESIDENT", "full".into()),
+            ("INKLING_DECODE_D2A", "1".into()),
+            ("INKLING_DECODE_D2B", "1".into()),
+            ("INKLING_DECODE_D2C", if self.use_hip_graph { "1" } else { "0" }.into()),
+            ("INKLING_DECODE_D2_FAST", if device.has_dp4a { "1" } else { "0" }.into()),
+            ("INKLING_DECODE_GPU_SAMPLE", if self.use_gpu_sample { "1" } else { "0" }.into()),
+            ("INKLING_DECODE_FUSED_STATE", "1".into()),
+            ("INKLING_DECODE_JOIN_Q5", "1".into()),
+            ("INKLING_DECODE_LAYER_OUT", "1".into()),
+            ("INKLING_DECODE_LOOP_FFN", "1".into()),
+            ("INKLING_DECODE_GAIN4", "0".into()),
+            ("INKLING_DECODE_O_HISTORY", "0".into()),
+            ("INKLING_D3A_FULL", if device.has_dp4a { "1" } else { "0" }.into()),
+            ("INKLING_PREFILL_SMALL_BATCH", if device.has_dp4a { "1" } else { "0" }.into()),
+            ("INKLING_D3A_LAYER_CONV", "1".into()),
+            ("INKLING_D3A_Q8", "1".into()),
+            ("INKLING_D3A_QK", "1".into()),
+            ("INKLING_D3A_VALUE", "1".into()),
+            ("INKLING_D3A_VALUE_SPLIT", "1".into()),
+            ("INKLING_D3A_VOCAB", "1".into()),
+            ("INKLING_D3A_ENTRY_QKV", "1".into()),
+            ("INKLING_D3A_ENTRY_O", "1".into()),
+            ("INKLING_D3A_COMPACT_GATE", "1".into()),
+            ("INKLING_D3A_COMPACT_DOWN", "1".into()),
+        ];
+
+        if self.use_wmma_prefill {
+            let independent_qk = self.use_speculative && self.context_length == 4096
+                && self.prefill_width == 512 && device.name.eq_ignore_ascii_case("AMD Radeon RX 7900 XTX");
+            if independent_qk {
+                vars.push(("INKLING_PREFILL_FUSED_BIAS_VALUE", "1".into()));
+            }
+            vars.extend([
+                ("INKLING_PREFILL_Q_GATE_TILE16", "1".into()),
+                ("INKLING_PREFILL_O_TILE32", "1".into()),
+                ("INKLING_PREFILL_KV_BIAS_TILES", "1".into()),
+                ("INKLING_PREFILL_ONLINE_ATTENTION", if independent_qk { "0" } else { "shared-k" }.into()),
+                ("INKLING_PREFILL_CONTROL_RMS", "1".into()),
+                ("INKLING_PREFILL_MULTI_QUERY", "1".into()),
+                ("INKLING_PREFILL_PARALLEL_SCORES", "ordered".into()),
+                ("INKLING_PREFILL_NVFP4_GATE_WMMA", "1".into()),
+                ("INKLING_PREFILL_NVFP4_DOWN_WMMA", "1".into()),
+                ("INKLING_PREFILL_DOWN_SUM_VEC4", "1".into()),
+                ("INKLING_PREFILL_Q_GATE_WMMA", "1".into()),
+                ("INKLING_PREFILL_O_WMMA", "1".into()),
+            ]);
+        }
+
+        if self.use_speculative {
+            if let Some(draft) = &self.draft_path {
+                vars.push(("INKLING_SPEC_DRAFT_GGUF", draft.to_string_lossy().into_owned()));
+            }
+            vars.extend([
+                ("INKLING_SPEC_DFLASH2", "1".into()),
+                ("INKLING_SPEC_FALLBACK_D2", "1".into()),
+                ("INKLING_SPEC_VOCAB_TOP", "1".into()),
+                ("INKLING_VERIFY_FUSED_MIX", "1".into()),
+                ("INKLING_VERIFY_FUSED_CONTROL", "1".into()),
+                ("INKLING_SPEC_DRAFT_FAST", "1".into()),
+                ("INKLING_SPEC_DRAFT_TILED", "1".into()),
+                ("INKLING_VERIFY_GRAPH", if self.use_hip_graph { "1" } else { "0" }.into()),
+                ("INKLING_VERIFY_Q8_TILED", if device.has_dp4a { "1" } else { "0" }.into()),
+                ("INKLING_VERIFY_ATTN_FAST", "1".into()),
+                ("INKLING_VERIFY_STAGE_FAST", "1".into()),
+                ("INKLING_VERIFY_CTRL_FAST", "1".into()),
+                ("INKLING_SPEC_ADAPTIVE_WIDTH", "1".into()),
+            ]);
+        }
+
+        vars
+    }
+}
+
+/// Startup only. Qwen35Engine validates the Dense dimensions and tensor types.
+pub(crate) fn apply_qwen_dense_defaults() {
+    let ordered = std::env::var("QWEN35_DENSE_ORDER").map_or(true, |v| v=="1");
+    for (key,value) in dense_defaults(ordered) {
+        let name = format!("QWEN35_{key}");
+        if std::env::var_os(&name).is_none() {
+            // SAFETY: Windows server initialization before the inference worker starts.
+            unsafe { std::env::set_var(name,value); }
+        }
+    }
+}
+
+fn dense_defaults(ordered: bool) -> impl Iterator<Item=(&'static str,&'static str)> {
+    [
+        ("DENSE_WMMA","auto"),
+        ("DFLASH_STATE","1"), ("DFLASH_PAD_TAIL","1"), ("DFLASH_EARLY","1"),
+        ("SPLIT_PREFILL","1"), ("PREFILL_GQA","1"), ("GQA_PARALLEL","1"),
+        ("RMS_VEC4","yx"), ("Q8_1","order-q8"), ("GQA_HALF_V","tree"),
+        ("GDN_ORDER","mmvf"), ("GDN_PARALLEL","1"), ("DENSE_GEMV","iq4"),
+        ("DENSE_TILE","4"), ("DENSE_ORDER","1"), ("DENSE_BATCH","8"),
+        ("FFN_PAIR","8"), ("FFN_K","16"), ("MIXER_BATCH","all"),
+    ].into_iter().filter(move |(key,_)| ordered ||
+        !matches!(*key,"DENSE_WMMA"|"DENSE_BATCH"|"FFN_PAIR"|"FFN_K"|"MIXER_BATCH"))
+}
+
+#[test]
+fn xtx_dense_wmma_requires_ordered_path() {
+    assert!(dense_defaults(true).any(|v| v == ("DENSE_WMMA","auto")));
+    assert!(!dense_defaults(false).any(|v| v.0 == "DENSE_WMMA"));
+}
+
+/// Apply Auto-Config defaults for Inkling 2 to any unset `INKLING_*` environment variables.
+/// Must be called on the startup thread before spawning worker threads.
+pub(crate) fn apply_inkling2_env_defaults(profile: &RuntimeProfile, device: &DeviceInfo) {
+    if !autoconfig_enabled() || profile.architecture != "inkling2_loop" {
+        return;
+    }
+    if !profile.use_speculative {
+        unsafe { std::env::set_var("INKLING_SPEC_DFLASH2","0"); }
+    }
+    let mut applied = 0usize;
+    for (key, value) in profile.inkling2_env_defaults(device) {
+        if std::env::var_os(key).is_none() {
+            // SAFETY: invoked single-threaded during server initialization before worker threads spawn.
+            unsafe {
+                std::env::set_var(key, &value);
+            }
+            applied += 1;
+        }
+    }
+    eprintln!(
+        "AUTOCONFIG arch={} gpu=\"{}\" (gfx{}.{}) ctx={} prefill_width={} spec={} gpu_sample={} applied_defaults={}",
+        profile.architecture,
+        device.name,
+        device.major,
+        device.minor,
+        profile.context_length,
+        profile.prefill_width,
+        profile.use_speculative,
+        profile.use_gpu_sample,
+        applied,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inkling2_context_budget_selects_4096_on_24gib_and_downscales_on_smaller_vram() {
+        let weight = 15_460 * MIB;
+        assert_eq!(choose_inkling2_context(23_000 * MIB, weight, true), 4096);
+        assert_eq!(choose_inkling2_context(20_500 * MIB, weight, true), 2048);
+        assert_eq!(choose_inkling2_context(18_500 * MIB, weight, true), 512);
+    }
+
+    #[test]
+    fn inkling2_defaults_include_key_verified_flags() {
+        let device = DeviceInfo {
+            gcn_arch_name: "gfx1100".into(),
+            device_index: 0,
+            name: "AMD Radeon RX 7900 XTX".into(),
+            major: 11,
+            minor: 0,
+            wave_size: 32,
+            has_dp4a: true,
+            has_wmma: true,
+            supports_graph: true,
+            vram_free_bytes: 23_000 * MIB,
+            vram_total_bytes: 24_560 * MIB,
+        };
+        let profile = RuntimeProfile {
+            architecture: "inkling2_loop".into(),
+            model_id: "inkling-rust-ud-q4km".into(),
+            context_length: 4096,
+            prompt_cache_slots: 4,
+            fast_preload: true,
+            prefill_width: 512,
+            use_wmma_prefill: true,
+            use_hip_graph: true,
+            use_gpu_sample: true,
+            draft_path: Some(PathBuf::from("draft.gguf")),
+            use_speculative: true,
+        };
+        let map: std::collections::BTreeMap<_, _> = profile.inkling2_env_defaults(&device).into_iter().collect();
+        assert_eq!(map.get("INKLING_CONTEXT_LENGTH").map(String::as_str), Some("4096"));
+        assert_eq!(map.get("INKLING_PREFILL_MODE").map(String::as_str), Some("512"));
+        assert_eq!(map.get("INKLING_DECODE_D2_FAST").map(String::as_str), Some("1"));
+        assert_eq!(map.get("INKLING_DECODE_GPU_SAMPLE").map(String::as_str), Some("1"));
+        assert_eq!(map.get("INKLING_VERIFY_CTRL_FAST").map(String::as_str), Some("1"));
+        assert_eq!(map.get("INKLING_SPEC_ADAPTIVE_WIDTH").map(String::as_str), Some("1"));
+        assert_eq!(map.get("INKLING_SPEC_FALLBACK_D2").map(String::as_str), Some("1"));
+        assert_eq!(map.get("INKLING_PREFILL_ONLINE_ATTENTION").map(String::as_str), Some("0"));
+        assert_eq!(map.get("INKLING_PREFILL_FUSED_BIAS_VALUE").map(String::as_str), Some("1"));
+        for other in [
+            RuntimeProfile { context_length: 2048, ..profile.clone() },
+            RuntimeProfile { prefill_width: 128, ..profile.clone() },
+            RuntimeProfile { use_speculative: false, ..profile.clone() },
+        ] {
+            let flags: std::collections::BTreeMap<_, _> = other.inkling2_env_defaults(&device).into_iter().collect();
+            assert_eq!(flags["INKLING_PREFILL_ONLINE_ATTENTION"], "shared-k");
+            assert!(!flags.contains_key("INKLING_PREFILL_FUSED_BIAS_VALUE"));
+        }
+        let other_gpu = DeviceInfo { name: "AMD Radeon RX 7900 XT".into(), ..device };
+        assert!(profile.inkling2_env_defaults(&other_gpu).iter()
+            .any(|(key, value)| *key == "INKLING_PREFILL_ONLINE_ATTENTION" && value == "shared-k"));
+    }
+}
+
+#[test]
+fn vram_tiers_and_draft_fallback() {
+    for (arch,weight,cap,draft) in [("inkling2_loop",15460,4096,true),
+        ("qwen35",15796,2048,true),("qwen4exp",15943,4096,false)] {
+        assert_eq!(budget(arch,23*1024*MIB,weight*MIB,cap,false,draft).unwrap(),(cap,draft));
+        for gib in [16,12,8] {
+            let err=budget(arch,gib*1024*MIB,weight*MIB,cap,false,draft).unwrap_err().to_string();
+            assert!(err.contains("VRAM") && err.contains(arch) && err.contains("weights"));
+        }
+    }
+    let free=16*1024*MIB;
+    assert_eq!(budget("qwen35",free,14*1024*MIB,2048,false,true).unwrap(),(2048,false));
+    assert_eq!(budget("inkling2_loop",free,12500*MIB,4096,false,true).unwrap(),(2048,false));
+    assert!(budget("inkling2_loop",free,12500*MIB,4096,true,false).is_err());
+    assert!(budget("qwen35",0,1,2048,false,false).is_err());
+}
+
+#[test]
+fn rdna4_disables_all_wmma_overrides() {
+    for name in crate::hip_core::TARGETS {
+        let dev=DeviceInfo { device_index:0,name:name.into(),gcn_arch_name:name.into(),
+            major:if name.starts_with("gfx11"){11}else{12},minor:0,wave_size:32,
+            has_dp4a:true,has_wmma:crate::hip_core::Target::parse(name).unwrap().wmma(),
+            supports_graph:true,vram_free_bytes:16*1024*MIB,vram_total_bytes:16*1024*MIB };
+        if name.starts_with("gfx12") {
+            assert_eq!(disabled_wmma(&dev),WMMA_FLAGS);
+        } else {assert!(disabled_wmma(&dev).is_empty());}
+    }
+}

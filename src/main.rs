@@ -1,0 +1,252 @@
+mod discovery;
+mod lifecycle;
+mod web_ui;
+#[cfg(windows)]
+mod qwen35;
+#[cfg(windows)]
+mod arch;
+#[cfg(windows)]
+mod gguf;
+#[cfg(windows)]
+mod qwen4;
+#[cfg(windows)]
+mod hip_core;
+#[cfg(windows)]
+mod autoconfig;
+#[cfg(windows)]
+mod inkling;
+#[cfg(windows)]
+mod hip;
+use std::{collections::HashSet, error::Error, net::SocketAddr, sync::{Arc, atomic::{AtomicU64, Ordering}}, time::{Duration, Instant}};
+use lifecycle::{Management, Manager};
+
+use axum::{
+    Json, Router, body::Body, extract::State,
+    http::{StatusCode, header::CONTENT_TYPE},
+    response::{IntoResponse, Response, Sse, sse::Event},
+    routing::{get, post},
+};
+use eventsource_stream::Eventsource;
+use futures_util::StreamExt;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+#[derive(Deserialize)]
+struct Model {
+    #[serde(skip)]
+    automatic: bool,
+    id: String,
+    base_url: String,
+    upstream_model: String,
+    management: Option<Management>,
+    capabilities: Option<serde_json::Map<String, Value>>,
+}
+
+#[derive(Deserialize)]
+struct Config {
+    listen: SocketAddr,
+    models: Vec<Model>,
+}
+
+struct App {
+    models: Vec<Model>,
+    client: reqwest::Client,
+    manager: Arc<tokio::sync::Mutex<Manager>>,
+    request_id: AtomicU64,
+}
+
+type Shared = Arc<App>;
+
+fn error(status: StatusCode, message: &str) -> Response {
+    (status, Json(json!({"error": {"message": message, "code": status.as_u16()}}))).into_response()
+}
+
+async fn list(State(app): State<Shared>) -> Response {
+    let data: Vec<_> = app.models.iter().map(|m| {
+        let mut model = json!({"id": m.id, "object": "model", "created": 0, "owned_by": "local"});
+        if let Some(capabilities) = &m.capabilities {
+            model["info"] = json!({"meta":{"capabilities":capabilities}});
+        }
+        model
+    }).collect();
+    let mut response = Json(json!({"object":"list", "data":data})).into_response();
+    if app.models.iter().any(|m| m.automatic) {
+        response.headers_mut().insert("x-rocm-model-load", "1".parse().unwrap());
+    }
+    response
+}
+
+fn public_model(value: &mut Value, id: &str) {
+    if let Some(field) = value.get_mut("model") {
+        *field = Value::String(id.to_owned());
+    }
+}
+
+// Chat holds the lease until the response ends. A UI load only waits for readiness.
+async fn acquire(app: &Shared, model: &Model) -> Result<(
+    Option<tokio::sync::OwnedMutexGuard<Manager>>, String, u64, Instant
+), Response> {
+    let request = app.request_id.fetch_add(1, Ordering::Relaxed);
+    let started = Instant::now();
+    eprintln!("request={request} model={} queued", model.id);
+    let mut base = model.base_url.clone();
+    let lease = if model.management.is_some() {
+        let guard = match tokio::time::timeout(Duration::from_secs(600), app.manager.clone().lock_owned()).await {
+            Ok(guard) => guard,
+            Err(_) => return Err(error(StatusCode::SERVICE_UNAVAILABLE, "GPU queue timed out")),
+        };
+        eprintln!("request={request} acquired wait_ms={}", started.elapsed().as_millis());
+        // Finish any in-flight load/unload even if the waiting client disconnects.
+        let owner = app.clone();
+        let id = model.id.clone();
+        let transition = tokio::spawn(async move {
+            let mut guard = guard;
+            let url = guard.prepare(&owner, &id).await?;
+            Ok::<_, String>((guard, url))
+        });
+        match transition.await {
+            Ok(Ok((guard, url))) => { base = url; Some(guard) },
+            Ok(Err(msg)) => return Err(error(StatusCode::SERVICE_UNAVAILABLE, &msg)),
+            Err(_) => return Err(error(StatusCode::INTERNAL_SERVER_ERROR, "GPU transition failed")),
+        }
+    } else { None };
+    Ok((lease, base, request, started))
+}
+
+async fn load_model(State(app): State<Shared>, Json(body): Json<Value>) -> Response {
+    let Some(id) = body["model"].as_str() else {
+        return error(StatusCode::BAD_REQUEST, "A model ID is required");
+    };
+    let Some(model) = app.models.iter().find(|m| m.automatic && m.id == id) else {
+        return error(StatusCode::NOT_FOUND, "Unknown local model ID");
+    };
+    match acquire(&app, model).await {
+        Ok(_) => Json(json!({"model":id, "status":"ready"})).into_response(),
+        Err(response) => response,
+    }
+}
+
+async fn chat(State(app): State<Shared>, Json(mut body): Json<Value>) -> Response {
+    let Some(id) = body["model"].as_str() else {
+        return error(StatusCode::BAD_REQUEST, "A model ID is required");
+    };
+    let Some(model) = app.models.iter().find(|m| m.id == id) else {
+        return error(StatusCode::NOT_FOUND, "Unknown model ID");
+    };
+    body["model"] = json!(model.upstream_model);
+    let (lease, base, request, started) = match acquire(&app, model).await {
+        Ok(ready) => ready,
+        Err(response) => return response,
+    };
+    eprintln!("request={request} model={} forward elapsed_ms={}", model.id, started.elapsed().as_millis());
+    let url = format!("{}/chat/completions", base.trim_end_matches('/'));
+    let upstream = match app.client.post(url).json(&body).send().await {
+        Ok(response) => response,
+        Err(_) => return error(StatusCode::BAD_GATEWAY, "Cannot connect to the selected model server"),
+    };
+    let status = upstream.status();
+    if !status.is_success() {
+        let content_type = upstream.headers().get(CONTENT_TYPE).cloned();
+        let stream = upstream.bytes_stream().map(move |item| { let _held = &lease; item });
+        let mut response = (status, Body::from_stream(stream)).into_response();
+        if let Some(value) = content_type {
+            response.headers_mut().insert(CONTENT_TYPE, value);
+        }
+        return response;
+    }
+    if body["stream"] == true {
+        let mime = upstream.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+        if mime.split(';').next() != Some("text/event-stream") {
+            return error(StatusCode::BAD_GATEWAY, "Expected an upstream SSE response");
+        }
+        let id = model.id.clone();
+        let events = upstream.bytes_stream().eventsource().map(move |item| -> Result<Event, std::io::Error> {
+            let _held = &lease;
+            let message = item.map_err(std::io::Error::other)?;
+            let mut event = Event::default();
+            if !message.event.is_empty() && message.event != "message" {
+                event = event.event(message.event);
+            }
+            if message.data.trim() == "[DONE]" {
+                return Ok(event.data("[DONE]"));
+            }
+            let mut value: Value = serde_json::from_str(&message.data)?;
+            public_model(&mut value, &id);
+            Ok(event.data(value.to_string()))
+        });
+        return Sse::new(events).keep_alive(Default::default()).into_response();
+    }
+    match upstream.json::<Value>().await {
+        Ok(mut value) => {
+            public_model(&mut value, &model.id);
+            Json(value).into_response()
+        }
+        Err(_) => error(StatusCode::BAD_GATEWAY, "Invalid JSON from model server"),
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn Error>> {
+    if matches!(std::env::args_os().nth(1).as_deref().and_then(std::ffi::OsStr::to_str), Some("--help" | "-h")) {
+        println!("OmegaHIP v{} - local chat and OpenAI-compatible API
+
+Usage:
+  omega-hip.exe serve <model.gguf> [--draft <draft.gguf>] [--ctx <n|auto>] [--model-id <id>]
+  omega-hip.exe router --models-dir <folder>
+  omega-hip.exe <router.json> [--open]
+
+Options for serve and router:
+  --runtime-bin <folder>    HIP runtime DLL directory
+  --listen <IP:port>        Loopback only (serve 127.0.0.1:19488, router 127.0.0.1:19486)
+  --open                    Open the Web UI in your default browser
+
+Example: omega-hip.exe router --models-dir models --open", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    #[cfg(windows)]
+    match std::env::args_os().nth(1).as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some("first-logits") => return inkling::run(false),
+        Some("forward-tokens") => return inkling::run_forward(),
+        Some("inspect-qwen4-iq3") => return qwen4::iq3::inspect(),
+        Some("generate-qwen4") => return qwen4::forward::run(),
+        Some("inspect-qwen4") => return qwen4::inspect(),
+        Some("inspect-dflash") => return inkling::dflash::inspect(),
+        Some("generate") => return inkling::run(true),
+        Some("serve") => return inkling::serve_auto().await,
+        Some("serve-inkling") => return inkling::serve().await,
+        _ => {}
+    }
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("check-hip")) {
+        let dir = std::env::args_os().nth(2).ok_or("Usage: omega-hip.exe check-hip <runtime-bin>")?;
+        return hip::check(std::path::Path::new(&dir));
+    }
+    let (config, open) = if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("router")) {
+        discovery::load(std::env::args().skip(2))?
+    } else {
+        let path = std::env::args_os().nth(1).unwrap_or_else(|| "router.json".into());
+        (serde_json::from_slice(&std::fs::read(path)?)?, std::env::args_os().skip(2).any(|a|a=="--open"))
+    };
+    let listener = tokio::net::TcpListener::bind(config.listen).await?;
+    let app = router(config)?;
+    eprintln!("Listening on http://{}/v1", listener.local_addr()?);
+    web_ui::announce(listener.local_addr()?, open);
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+fn router(config: Config) -> Result<Router, Box<dyn Error>> {
+    let mut ids = HashSet::new();
+    for model in &config.models {
+        if model.id.is_empty() || model.upstream_model.is_empty() || !ids.insert(&model.id) {
+            return Err("Model IDs must be nonempty and public IDs unique".into());
+        }
+        reqwest::Url::parse(&model.base_url)?;
+    }
+    let client = reqwest::Client::builder().no_proxy().connect_timeout(Duration::from_secs(5)).build()?;
+    let app = Router::new().route("/v1/models", get(list)).route("/v1/chat/completions", post(chat))
+        .route("/api/models/load", post(load_model))
+        .with_state(Arc::new(App { models: config.models, client, manager: Default::default(), request_id: AtomicU64::new(1) }))
+        .merge(web_ui::routes());
+    Ok(app)
+}

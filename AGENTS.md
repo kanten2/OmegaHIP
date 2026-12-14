@@ -1,0 +1,1 @@
+For installation, read [docs/AGENT_SETUP.md](docs/AGENT_SETUP.md) and the release README. Prefer a verified Windows ZIP. Respect existing workloads and user files. Report the checks actually performed. For development, follow [CONTRIBUTING.md](CONTRIBUTING.md).

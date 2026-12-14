@@ -1,0 +1,217 @@
+# OmegaHIP v0.1.0 · Local chat on AMD Radeon
+
+A Windows x64 Rust/HIP engine with a built-in chat page and an OpenAI-compatible chat API. You can start with one model. No Rust toolchain, Python or environment variables are needed for the packaged app.
+
+[日本語](README.ja.md) · [Agent setup checklist](docs/AGENT_SETUP.md) · [Open WebUI](#using-with-open-webui) · [Verify your setup](#verification-commands)
+
+![OmegaHIP built-in chat with the model picker at the top left and language switch at the top right.](docs/images/chat-en.png)
+
+<details>
+<summary>OmegaHIP v0.1.0 at a glance · setup, response times and model switching</summary>
+
+![OmegaHIP v0.1.0 at a glance · setup, response times and model switching](docs/images/overview-en.png)
+
+</details>
+
+## Response and model switching times on the RX 7900 XTX
+
+The built-in chat keeps your conversation when you switch models. On Windows x64 with 24 GiB of VRAM, we measured **generation speed**, **time to first visible text (TTFT)** and **time to the complete answer (E2E)**. Both times start when the request is sent.
+
+|Already loaded · 128 output tokens|Speed|TTFT|E2E|
+|---|---:|---:|---:|
+|Qwen4-35B-A3B · greedy, 2,048 context, 39 of 40 input positions reused|**110.46 tok/s**|**38.5 ms**|**1.188 s**|
+|Qwen3.8-27B + DFlash 2 · number sequence, no reuse|**72.72 tok/s**|192.4 ms|1.970 s|
+
+### Model switching in the built-in Web UI
+
+We timed **model selection to the “GPU load complete” message**. This includes releasing the old model and loading the new one. No prompt was sent and no answer was generated.
+
+**Median seconds over five runs per direction.** Read from the row to the column.
+
+|From ↓ / To →|Qwen4|Qwen3.8|Qwen3.6|Inkling|
+|---|---:|---:|---:|---:|
+|Qwen4|—|6.188|6.778|9.694|
+|Qwen3.8|10.615|—|6.682|13.110|
+|Qwen3.6|10.717|6.132|—|8.567|
+|Inkling|11.485|11.118|6.983|—|
+
+Qwen4 and Qwen3.6 are the 35B-A3B models. Qwen3.8 is the 27B model and Inkling denotes Inkling-2-Mini. Both Qwen3.8 and Inkling used their respective DFlash 2 drafts.
+
+We used headless Chrome and one router with OS caches retained. After the initial load and warm-up, we varied the order over five rounds of all 12 directions, for 60 measured switches. We discarded and repeated one switch when the GPU monitor could not identify a process. Individual times varied. For example, Qwen4 to Qwen3.8 took 5.767–10.871 seconds.
+
+<details>
+<summary>Switching times · medians, ranges and all 60 measurements</summary>
+
+![Switching times · medians, ranges and all 60 measurements](docs/images/switch-en.png)
+
+</details>
+
+### Request-triggered E2E (one observation per direction, for reference only)
+
+In a separate test, we asked the auto router for Mount Fuji’s height in one Japanese sentence. **Time from sending the prompt to receiving the complete answer** includes both switching and generation. The UI and E2E tests used different runs, so subtracting their times cannot isolate generation time.
+
+|Switch triggered by the request|Output tokens|TTFT|E2E including switch|
+|---|---:|---:|---:|
+|Qwen4 → Qwen3.8-27B + DFlash 2|12|5.645 s|**5.915 s**|
+|Qwen3.8-27B + DFlash 2 → Qwen4|13|9.878 s|**9.987 s**|
+
+## GPU and memory requirements
+
+|Radeon GPU or target|Windows x64 validation|
+|---|---|
+|AMD Radeon RX 7900 XTX (`gfx1100`, 24 GiB)|Only GPU tested on hardware and benchmarked (Windows 11)|
+|`gfx1101`, `gfx1102`|Experimental. Prebuilt kernels passed static checks only. No hardware tests.|
+|RDNA4 (`gfx1200`, `gfx1201`)|Experimental. Prebuilt kernels passed static checks only. No hardware tests. WMMA is disabled for safety. Numerical behavior and speed still need testing on these GPUs.|
+
+The listed models and benchmarks assume **24 GiB of VRAM**. On cards with **16 GiB or less**, the base model, optional draft and working buffers may exceed available VRAM. For Qwen4, we recommend **64 GiB of system RAM**. Testing used 128 GiB. Treat 32 GiB as a possible minimum only. We have not tested memory pressure at 32 or 64 GiB.
+
+On another GPU or with less than 24 GiB of VRAM, check available memory and DLL compatibility first. Start with the base alone, a short prompt and a small output limit (e.g. 32 tokens). Check the answer and memory use before increasing the limit or adding a draft.
+
+## Quick Start (Built-in Web UI)
+
+1. **Extract the release.** From the repository’s Releases page, get `omega-hip-v0.1.0-windows-x64.zip` and its `.sha256` sidecar. Compare the ZIP’s SHA-256 before extracting the entire archive into a new writable folder. GitHub’s source archive has no ready-to-run executable. Install a compatible AMD driver and the Microsoft Visual C++ x64 runtime.
+2. **Add DLLs** to `runtime/bin/` using the [matrix below](#directory-layout-runtime-dlls--model-rules). The ZIP contains no external DLLs or model weights.
+3. **Add the base GGUF** to `models/`. For Qwen4, put both shards together. Drafts are optional and go beside the base file.
+4. **Double-click `start-webui.bat`.** Select a model at [the local chat page](http://127.0.0.1:19488/), wait for **GPU load complete**, and send a message. If the browser does not open, use the printed Web UI URL. Stop generation in the page. To stop the server, press Ctrl+C in its console and answer Y if prompted.
+
+**Interface language.** The built-in chat starts in Japanese if the browser’s preferred language is Japanese and in English otherwise. Select **日本語** or **English** at the top right to switch without losing your conversation, draft, selected model or generation settings. To request a specific response language, say so in your prompt.
+
+Only the manual language choice is saved in `localStorage`. It takes precedence on later visits in the same browser profile at the same origin (including host and port). If storage is blocked, the selection lasts for the current page only.
+
+|How you launch|What happens|
+|---|---|
+|Double-click the BAT or drop a folder on it|Auto router, even for one model. A folder replaces the default scan root. The built-in page loads the model on selection.|
+|Drop a single base GGUF on the BAT|Direct `serve`. Loads immediately. For Qwen4 drop only shard 1. This mode explicitly uses the release’s `runtime/bin/`.|
+|Run the CLI|Both BAT modes open the browser on 19488. CLI defaults are 19488 for `serve` and 19486 for `router`. Add `--open` to open a browser.|
+
+Choose one launch method at a time. The router waits for active generation, releases the previous local model and starts the next on a private loopback port. Switching keeps the conversation. Start a new chat to avoid resending it.
+
+## Using with Open WebUI
+
+|Client|Auto-router load trigger|Best for|
+|---|---|---|
+|Built-in OmegaHIP page|Selecting a model calls `POST /api/models/load`|Quick local chats, preloading and stopping generation|
+|Open WebUI via OpenAI-compatible connection|First completion request for the model, usually the first send. Listing models alone does not load one.|Managed conversation history, document retrieval (RAG) and other client features|
+
+On the same Windows host, create an OpenAI-compatible connection using **`http://127.0.0.1:19488/v1`** for the BAT. With plain CLI router defaults use `http://127.0.0.1:19486/v1`. Use the model ID from the list. OmegaHIP does not check API keys. If a client requires a value, use a non-secret placeholder. Direct mode already has its model loaded.
+
+**Avoid repeated GPU swaps.** For automatic titles, follow-up suggestions and similar [background tasks](https://docs.openwebui.com/reference/env-configuration/), use the current chat model or turn the tasks off. A different model on the same router can trigger a swap after each answer and another on the next send. Check the external task model for OpenAI-compatible connections.
+
+**Docker Desktop.** The Open WebUI backend must reach Windows. Both `serve` and auto `router` reject `--listen 0.0.0.0:19488`. Keep the loopback bind. In a bridge container, try `http://host.docker.internal:19488/v1` and verify the model list from Open WebUI. [The host alias](https://docs.docker.com/desktop/features/networking/networking-how-tos/) alone does not guarantee access to loopback. If unreachable, run the client on Windows, or use a Linux container with [Docker Desktop host networking](https://docs.docker.com/engine/network/drivers/host/) enabled (4.34+, `--network host`) and the localhost URL above. Host mode ignores published port mappings and changes network isolation. Do not expose this unauthenticated API to a LAN.
+
+## Directory Layout, Runtime DLLs & Model Rules
+
+~~~text
+<extracted folder>/
+  omega-hip.exe
+  start-webui.bat
+  start-webui.ps1
+  router.example.json
+  README.md
+  README.ja.md
+  docs/AGENT_SETUP.md
+  docs/images/
+  release/v1/RELEASE_NOTES.md
+  release/v1/RELEASE_NOTES.ja.md
+  NOTICE.ja.txt
+  LICENSE-MIT
+  LICENSE-APACHE
+  licenses/
+  runtime/bin/    ← add DLLs here
+  models/         ← add GGUF files here
+~~~
+
+Use the tested [Unsloth](https://huggingface.co/unsloth) quantizations below. Match the exact family, size and quantization. Keep the base names shown. A model listing is a filename check, not proof of compatibility or available memory.
+
+|Base GGUF|HIP|llama.dll and dependencies|nvfp4_hip.dll|
+|---|:---:|:---:|:---:|
+|Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf + shard 2|Yes|No|No|
+|Qwen3.8-27B-UD-Q4_K_M.gguf|Yes|Yes|No|
+|Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf|Yes|Yes|No|
+|Inkling-2-Mini-UD-Q4_K_M.gguf|Yes|Yes|Yes|
+
+The external DLLs described here, including `llama.dll` and `nvfp4_hip.dll`, were tested on `gfx1100` only. For another GPU, verify the required DLLs and their dependencies against your GPU, driver and HIP runtime before using them.
+
+- **HIP.** Use a matching Windows runtime from [AMD HIP SDK](https://rocm.docs.amd.com/projects/install-on-windows/en/latest/) or the tested gfx1100 bundle below. Tested files are `amdhip64_7.dll`, `amd_comgr.dll` and `rocm_kpack.dll`. Keep any additional dependencies from the same build.
+- **Vocabulary and Inkling.** From the Windows gfx1100 [Inkling llama.cpp v0.2.3 release](https://github.com/kanten2/llama.cpp-inkling-rdna3/releases/tag/v0.2.3), copy `llama.dll`, `ggml.dll`, `ggml-base.dll`, a compatible `ggml-cpu-*.dll` (tested with haswell) and `libomp.dll` from its `runtime/bin/`. Add that build’s `nvfp4_hip.dll` (ABI 1) for Inkling. A broken optional DLL can still prevent loading. Avoid mixing builds.
+- **Search order.** An explicit `--runtime-bin` selects only that directory. Otherwise the server checks `runtime/bin/` beside the executable, then the executable directory, then PATH in order. In each directory it tries `amdhip64_7.dll`, `amdhip64_6.dll`, then `amdhip64.dll`. The first matching directory wins. Older names are recognized but compatibility is not guaranteed. Keep the whole set together.
+- **Discovery.** The auto router scans the root and one subdirectory level at startup. Restart after file changes. Files starting with `mmproj` or containing `draft` or `dflash` are excluded as bases, case-insensitively. Only the first shard is listed and all declared pieces must exist. Qwen4 requires the exact suffix `-00001-of-00002.gguf` and its sibling `-00002-of-00002.gguf`. Router IDs omit the extension and shard suffix. Case-insensitive collisions get `-2`, `-3`, etc. Direct mode defaults to the file stem including any shard suffix unless `--model-id` is set.
+- **Drafts.** Use `Qwen3.8-27B-DFlash2-Q4_K_M.gguf` or `Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf` beside the corresponding base. The router and file-drop launcher detect these names automatically. For direct Qwen3.8 `serve`, pass `--draft`. See [exact matching rules](docs/AGENT_SETUP.md#draft-selection). Use temperature 0 for speculation. Low VRAM can disable it.
+
+## Verification Commands
+
+Use PowerShell in the extracted directory. Run only the commands for the files you have. No GPU or runtime DLLs are needed for these checks. Do not add `--hip`.
+
+~~~powershell
+.\omega-hip.exe --help
+.\omega-hip.exe inspect-dflash .\models\Qwen3.8-27B-UD-Q4_K_M.gguf .\models\Qwen3.8-27B-DFlash2-Q4_K_M.gguf
+.\omega-hip.exe inspect-dflash .\models\Inkling-2-Mini-UD-Q4_K_M.gguf .\models\Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf
+~~~
+
+Help prints `OmegaHIP v0.1.0`. Each matching base/draft pair should exit with code 0 and print `layers=`, `width=`, `block=`, `window=`, `mask=`, `tensors=` and `taps=`. Skip draft inspection for Qwen4 and Qwen3.6.
+
+**Start one server** if the BAT is not running. The first command mirrors folder mode without opening a browser. The second is a direct example for the Qwen3.8 pair. Stop the first before running the second.
+
+~~~powershell
+.\omega-hip.exe router --models-dir .\models --listen 127.0.0.1:19488
+.\omega-hip.exe serve .\models\Qwen3.8-27B-UD-Q4_K_M.gguf --draft .\models\Qwen3.8-27B-DFlash2-Q4_K_M.gguf
+~~~
+
+**In a second PowerShell**, use the printed port. Both modes return `object = list` with the expected ID under `data`.
+
+~~~powershell
+$base = 'http://127.0.0.1:19488'
+(Invoke-RestMethod "$base/v1/models").data.id
+~~~
+
+**Direct server only** — expect `status = ok`. The router has no health route and returns HTTP 404 here.
+
+~~~powershell
+Invoke-RestMethod "$base/health"
+~~~
+
+**Auto router only** — to verify GPU loading, select a model in the built-in page or run the following with a listed ID. Expect the requested `model` and `status = ready`. This may switch the active model.
+
+~~~powershell
+$body = @{model='Qwen3.8-27B-UD-Q4_K_M'} | ConvertTo-Json
+Invoke-RestMethod "$base/api/models/load" -Method Post -ContentType 'application/json' -Body $body
+~~~
+
+Send a short prompt and check the answer. If the list is empty or startup fails, check the scan depth, missing shards and DLL directory. If the port is busy, choose a free loopback port via `--listen` and change the client URL too.
+
+## Automated Setup Note for AI Agents
+
+Give the agent the repository URL and [this checklist](docs/AGENT_SETUP.md). Confirm model choice, destination and free space before downloading. Reuse trusted local DLLs and GGUFs. Never terminate unrelated inference processes or change firewall settings. Report the selected model, port, checks and any missing dependencies. A list alone does not confirm inference.
+
+> Set up OmegaHIP from this repository’s Windows release. Reuse my existing models and runtime, check before large downloads, verify a short response, and tell me how to reopen and stop the app.
+
+## Inkling 2 Mini development history
+
+These charts track experimental builds on the RX 7900 XTX. Each chart has its own stages and workloads. The historical 99.68 tok/s result used 49 output tokens on a short prompt. The v0.1.0 release test with 256 output tokens reached 72.12 tok/s.
+
+<details>
+<summary>Prefill · 11 stages with a 1,298-token conversation</summary>
+
+![Prefill · 11 stages with a 1,298-token conversation](docs/images/prefill-en.png)
+
+</details>
+
+<details>
+<summary>Decode · 21 stages with short and long prompts</summary>
+
+![Decode · 21 stages with short and long prompts](docs/images/decode-en.png)
+
+</details>
+
+## Performance and limitations
+
+These release measurements apply only to Windows x64 on the AMD Radeon RX 7900 XTX (`gfx1100`, 24 GiB). Speeds on other GPUs are unknown. Inkling reached 72.12 tok/s on uncached short256. Warm Qwen4 prefill at 1,293 inputs took 1.9209 s versus 0.8430 s for llama.cpp. WMMA can change rounding and generated text. See the Japanese guide for the full table and precision switches. Support for Qwen4 built-in MTP is planned for a future release.
+
+We also verified loading and a first response with Qwen3.6-35B-A3B on the auto router.
+
+OmegaHIP is licensed under MIT OR Apache-2.0. See [LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE). See `NOTICE.ja.txt` and `licenses/` in the ZIP. Models and external runtimes have separate terms.
+
+<!-- source-only -->
+## Development
+
+[Build, test and benchmark](CONTRIBUTING.md) · [Notices](release/v1/NOTICE.ja.txt)

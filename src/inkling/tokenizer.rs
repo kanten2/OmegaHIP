@@ -1,0 +1,574 @@
+//! Shared vocabulary interface for native Qwen4 text and llama.dll vocabularies.
+#[path = "qwen4_text.rs"]
+mod qwen4_text;
+use super::Result;
+use libloading::os::windows::Library;
+use serde::Deserialize;
+use std::{
+    ffi::{CString, c_char, c_void},
+    path::Path,
+    ptr::NonNull,
+};
+
+#[repr(C)]
+struct ModelParams {
+    devices: *mut c_void,
+    tensor_buft_overrides: *const c_void,
+    n_gpu_layers: i32,
+    split_mode: i32,
+    load_mode: i32,
+    lazy_mode: i32,
+    main_gpu: i32,
+    tensor_split: *const f32,
+    progress_callback: Option<unsafe extern "C" fn(f32, *mut c_void) -> bool>,
+    progress_callback_user_data: *mut c_void,
+    kv_overrides: *const c_void,
+    vocab_only: bool,
+    check_tensors: bool,
+    use_extra_bufts: bool,
+    no_host: bool,
+    no_alloc: bool,
+    load_mtp: bool,
+}
+
+#[repr(C)]
+struct LlamaChatMessage {
+    role: *const c_char,
+    content: *const c_char,
+}
+
+type Tokenize =
+    unsafe extern "C" fn(*const c_void, *const c_char, i32, *mut i32, i32, bool, bool) -> i32;
+type Piece = unsafe extern "C" fn(*const c_void, i32, *mut c_char, i32, i32, bool) -> i32;
+type Free = unsafe extern "C" fn(*mut c_void);
+type ApplyChatTemplate = unsafe extern "C" fn(
+    *const c_char,
+    *const LlamaChatMessage,
+    usize,
+    bool,
+    *mut c_char,
+    i32,
+) -> i32;
+
+pub(crate) struct Vocabulary {
+    context: usize,
+    vocab_size: usize,
+    architecture: String,
+    chat_template: Option<String>,
+    backend: Backend,
+}
+
+enum Backend {
+    Native(qwen4_text::Text),
+    Llama(LlamaVocabulary),
+}
+
+struct LlamaVocabulary {
+    model: NonNull<c_void>,
+    vocab: NonNull<c_void>,
+    tokenize: Tokenize,
+    piece: Piece,
+    free: Free,
+    apply_template: Option<ApplyChatTemplate>,
+    _dll: Library,
+}
+// Move read-only llama.cpp handles or immutable BPE tables to the inference thread.
+// Native ICU matchers are local to each encoding call.
+unsafe impl Send for Vocabulary {}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Role {
+    #[serde(alias = "developer")]
+    System,
+    User,
+    Assistant,
+}
+
+impl Role {
+    fn as_str(self) -> &'static str {
+        match self {
+            Role::System => "system",
+            Role::User => "user",
+            Role::Assistant => "assistant",
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Message {
+    pub role: Role,
+    pub content: String,
+    #[serde(default)]
+    pub reasoning_content: Option<String>,
+}
+
+/// Fallback ChatML formatter (used by Qwen 2/3 and ChatML-compatible models when
+/// `llama_chat_apply_template` is unavailable or fails).
+/// Faithful evaluation of Qwen 3.5 / Qwen 3.6 Jinja2 ChatML + `<think>` template.
+/// Returns `(full_formatted_prompt, optional_pre_think_char_offset)` where `pre_think_char_offset`
+/// marks the boundary right after `<|im_start|>assistant\n` before `<think>...` so multi-turn
+/// recurrent caches can checkpoint the exact prefix that survives `<think>` stripping on Turn 2+.
+fn format_qwen_thinking_chatml(
+    messages: &[Message],
+    enable_thinking: bool,
+) -> Result<(String, Option<usize>)> {
+    let last_role = messages.last().map(|m| m.role);
+    if !matches!(last_role, Some(Role::User | Role::Assistant)) {
+        return Err("chat messages must end with a user or assistant message".into());
+    }
+    let mut out = String::new();
+    let mut num_sys = 0usize;
+    let mut merged_sys = String::new();
+    while num_sys < messages.len() && messages[num_sys].role == Role::System {
+        let trimmed = messages[num_sys].content.trim();
+        if !trimmed.is_empty() {
+            if !merged_sys.is_empty() {
+                merged_sys.push_str("\n\n");
+            }
+            merged_sys.push_str(trimmed);
+        }
+        num_sys += 1;
+    }
+    if !merged_sys.is_empty() {
+        out.push_str("<|im_start|>system\n");
+        out.push_str(&merged_sys);
+        out.push_str("<|im_end|>\n");
+    }
+
+    let last_query_index = messages
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, m)| {
+            if m.role != Role::User {
+                return false;
+            }
+            let c = m.content.trim();
+            !(c.starts_with("<tool_response>") && c.ends_with("</tool_response>"))
+        })
+        .map(|(i, _)| i)
+        .unwrap_or(messages.len().saturating_sub(1));
+
+    let last_idx = messages.len() - 1;
+    for (idx, msg) in messages.iter().enumerate() {
+        if idx < num_sys || msg.role == Role::System {
+            continue;
+        }
+        let raw = msg.content.trim();
+        match msg.role {
+            Role::User => {
+                out.push_str("<|im_start|>user\n");
+                out.push_str(raw);
+                out.push_str("<|im_end|>\n");
+            }
+            Role::Assistant => {
+                if idx == last_idx {
+                    // Open assistant prefix (Continue mode)
+                    out.push_str("<|im_start|>assistant\n");
+                    out.push_str(&msg.content);
+                    return Ok((out, None));
+                }
+                let (reasoning, body) = if let Some(r) = msg.reasoning_content.as_deref() {
+                    (r.trim(), raw)
+                } else if let Some((before_close, after_close)) = raw.split_once("</think>") {
+                    let r = before_close
+                        .trim_end_matches('\n')
+                        .rsplit_once("<think>")
+                        .map_or(before_close, |(_, r)| r)
+                        .trim_start_matches('\n')
+                        .trim();
+                    let b = after_close.trim_start_matches('\n');
+                    (r, b)
+                } else {
+                    ("", raw)
+                };
+                out.push_str("<|im_start|>assistant\n");
+                if idx > last_query_index {
+                    out.push_str("<think>\n");
+                    out.push_str(reasoning);
+                    out.push_str("\n</think>\n\n");
+                    out.push_str(body);
+                } else {
+                    out.push_str(body);
+                }
+                out.push_str("<|im_end|>\n");
+            }
+            Role::System => {}
+        }
+    }
+    out.push_str("<|im_start|>assistant\n");
+    let pre_think_offset = out.len();
+    if enable_thinking {
+        out.push_str("<think>\n");
+    } else {
+        out.push_str("<think>\n\n</think>\n\n");
+    }
+    Ok((out, Some(pre_think_offset)))
+}
+
+fn is_qwen_thinking_template(chat_template: Option<&str>) -> bool {
+    chat_template.is_some_and(|t| {
+        t.contains("<|im_start|>") && t.contains("<think>") && t.contains("enable_thinking")
+    })
+}
+fn format_chatml(messages: &[Message]) -> Result<String> {
+    let last_role = messages.last().map(|m| m.role);
+    if !matches!(last_role, Some(Role::User | Role::Assistant)) {
+        return Err("chat messages must end with a user or assistant message".into());
+    }
+    let mut out = String::new();
+    let last_idx = messages.len() - 1;
+    for (idx, msg) in messages.iter().enumerate() {
+        out.push_str("<|im_start|>");
+        out.push_str(msg.role.as_str());
+        out.push('\n');
+        out.push_str(&msg.content);
+        if idx == last_idx && msg.role == Role::Assistant {
+            return Ok(out);
+        }
+        out.push_str("<|im_end|>\n");
+    }
+    out.push_str("<|im_start|>assistant\n");
+    Ok(out)
+}
+
+impl Vocabulary {
+    pub fn load(
+        bin: &Path,
+        model_path: &Path,
+        context: usize,
+        vocab_size: usize,
+        architecture: String,
+        chat_template: Option<String>,
+    ) -> Result<Self> {
+        if architecture == "qwen4exp" {
+            let text = qwen4_text::Text::load(model_path, chat_template.as_deref(), vocab_size)?;
+            return Ok(Self {context, vocab_size, architecture, chat_template, backend: Backend::Native(text)});
+        }
+        let path = std::path::absolute(model_path)?;
+        let path = CString::new(path.to_str().ok_or("model path must be UTF-8")?)?;
+        // This struct is passed by value. Use the exact v0.2.3 runtime distributed with Inkling.
+        unsafe {
+            let dll = Library::load_with_flags(bin.canonicalize()?.join("llama.dll"), 0x1100)?;
+            let defaults =
+                dll.get::<unsafe extern "C" fn() -> ModelParams>(b"llama_model_default_params")?;
+            let load = dll.get::<unsafe extern "C" fn(*const c_char, ModelParams) -> *mut c_void>(
+                b"llama_model_load_from_file",
+            )?;
+            let get_vocab = dll.get::<unsafe extern "C" fn(*const c_void) -> *mut c_void>(
+                b"llama_model_get_vocab",
+            )?;
+            let tokenize = *dll.get::<Tokenize>(b"llama_tokenize")?;
+            let piece = *dll.get::<Piece>(b"llama_token_to_piece")?;
+            let free = *dll.get::<Free>(b"llama_model_free")?;
+            let apply_template = dll
+                .get::<ApplyChatTemplate>(b"llama_chat_apply_template")
+                .ok()
+                .map(|f| *f);
+            let mut params = defaults();
+            params.vocab_only = true;
+            params.n_gpu_layers = 0;
+            let model = NonNull::new(load(path.as_ptr(), params))
+                .ok_or("failed to load GGUF vocabulary")?;
+            let Some(vocab) = NonNull::new(get_vocab(model.as_ptr())) else {
+                free(model.as_ptr());
+                return Err("missing GGUF vocabulary".into());
+            };
+            Ok(Self {
+                context,
+                vocab_size,
+                architecture,
+                chat_template,
+                backend: Backend::Llama(LlamaVocabulary {
+                    model, vocab, tokenize, piece, free, apply_template, _dll: dll,
+                }),
+            })
+        }
+    }
+
+    fn append(
+        &self,
+        prompt: &mut Vec<usize>,
+        text: &str,
+        add_bos: bool,
+        special: bool,
+    ) -> Result<()> {
+        let dll = match &self.backend {
+            Backend::Native(q) => {
+                q.append(prompt, text, special)?;
+                if prompt.len() >= self.context { return Err("Qwen4 prompt exceeds context".into()); }
+                return Ok(());
+            }
+            Backend::Llama(dll) => dll,
+        };
+        let mut ids = vec![0i32; self.context];
+        let count = unsafe {
+            (dll.tokenize)(
+                dll.vocab.as_ptr(),
+                text.as_ptr().cast(),
+                i32::try_from(text.len())?,
+                ids.as_mut_ptr(),
+                ids.len() as i32,
+                add_bos,
+                special,
+            )
+        };
+        let count = usize::try_from(count)
+            .map_err(|_| format!("chat prompt exceeds the {}-token context", self.context))?;
+        if count > ids.len() || prompt.len() + count >= self.context {
+            return Err(format!("chat prompt exceeds the {}-token context", self.context).into());
+        }
+        for &id in &ids[..count] {
+            let id = usize::try_from(id)?;
+            if id >= self.vocab_size {
+                return Err("invalid vocabulary token ID".into());
+            }
+            prompt.push(id);
+        }
+        Ok(())
+    }
+
+    fn try_llama_chat_template(&self, messages: &[Message], add_assistant: bool) -> Option<String> {
+        let Backend::Llama(dll) = &self.backend else { return None };
+        let apply = dll.apply_template?;
+        let tmpl_c = self
+            .chat_template
+            .as_deref()
+            .and_then(|s| CString::new(s).ok());
+        let roles: Vec<CString> = messages
+            .iter()
+            .map(|m| CString::new(m.role.as_str()).ok())
+            .collect::<Option<_>>()?;
+        let contents: Vec<CString> = messages
+            .iter()
+            .map(|m| CString::new(m.content.as_str()).ok())
+            .collect::<Option<_>>()?;
+        let c_msgs: Vec<LlamaChatMessage> = roles
+            .iter()
+            .zip(&contents)
+            .map(|(r, c)| LlamaChatMessage {
+                role: r.as_ptr(),
+                content: c.as_ptr(),
+            })
+            .collect();
+        let tmpl_ptr = tmpl_c.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
+        let mut buf = vec![0u8; 4096];
+        let needed = unsafe {
+            apply(
+                tmpl_ptr,
+                c_msgs.as_ptr(),
+                c_msgs.len(),
+                add_assistant,
+                buf.as_mut_ptr().cast(),
+                buf.len() as i32,
+            )
+        };
+        if needed < 0 {
+            return None;
+        }
+        let needed = needed as usize;
+        if needed > buf.len() {
+            buf.resize(needed + 1, 0);
+            let n2 = unsafe {
+                apply(
+                    tmpl_ptr,
+                    c_msgs.as_ptr(),
+                    c_msgs.len(),
+                    add_assistant,
+                    buf.as_mut_ptr().cast(),
+                    buf.len() as i32,
+                )
+            };
+            if n2 < 0 || (n2 as usize) > buf.len() {
+                return None;
+            }
+        }
+        buf.truncate(needed);
+        String::from_utf8(buf).ok()
+    }
+
+    pub fn chat_prompt(&self, messages: &[Message]) -> Result<Vec<usize>> {
+        Ok(self.chat_prompt_ex(messages, None)?.0)
+    }
+
+    /// Format and tokenize chat messages, also returning an optional `pre_think_len` token boundary
+    /// right before `<think>...` for Qwen 3.5/3.6/4 thinking templates so recurrent multi-turn
+    /// caches can checkpoint the prefix that survives `<think>` stripping on subsequent turns.
+    pub fn chat_prompt_ex(
+        &self,
+        messages: &[Message],
+        enable_thinking: Option<bool>,
+    ) -> Result<(Vec<usize>, Option<usize>)> {
+        let last_role = messages.last().map(|m| m.role);
+        if !matches!(last_role, Some(Role::User | Role::Assistant)) {
+            return Err("chat messages must end with a user or assistant message".into());
+        }
+        if self.architecture != "inkling2_loop" {
+            if self.architecture == "qwen4exp" {
+                let think = enable_thinking.unwrap_or_else(|| std::env::var("INKLING_DEFAULT_THINKING").as_deref() != Ok("0"));
+                return self.qwen4_prompt(messages, think);
+            }
+            if is_qwen_thinking_template(self.chat_template.as_deref()) {
+                let default_think = std::env::var("INKLING_DEFAULT_THINKING").as_deref() != Ok("0");
+                let think = enable_thinking.unwrap_or(default_think);
+                let (formatted, split) = format_qwen_thinking_chatml(messages, think)?;
+                let mut prompt = Vec::new();
+                if let Some(off) = split {
+                    self.append(&mut prompt, &formatted[..off], true, true)?;
+                    let pre_think_len = prompt.len();
+                    self.append(&mut prompt, &formatted[off..], false, true)?;
+                    return Ok((prompt, Some(pre_think_len)));
+                }
+                self.append(&mut prompt, &formatted, true, true)?;
+                return Ok((prompt, None));
+            }
+            let add_assistant = last_role == Some(Role::User);
+            let formatted = if add_assistant {
+                self.try_llama_chat_template(messages, true)
+                    .unwrap_or_else(|| format_chatml(messages).unwrap_or_default())
+            } else {
+                format_chatml(messages)?
+            };
+            let mut prompt = Vec::new();
+            self.append(&mut prompt, &formatted, true, true)?;
+            return Ok((prompt, None));
+        }
+        const EFFORT: &str =
+            "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>";
+        let mut prompt = Vec::new();
+        let mut effort_written = false;
+        let last_idx = messages.len() - 1;
+        for (idx, message) in messages.iter().enumerate() {
+            if !effort_written && message.role != Role::System {
+                let add_bos = prompt.is_empty();
+                self.append(&mut prompt, EFFORT, add_bos, true)?;
+                effort_written = true;
+            }
+            let header = match message.role {
+                Role::System => "<|message_system|><|content_text|>",
+                Role::User => "<|message_user|><|content_text|>",
+                Role::Assistant => "<|message_model|><|content_text|>",
+            };
+            let add_bos = prompt.is_empty();
+            self.append(&mut prompt, header, add_bos, true)?;
+            self.append(&mut prompt, &message.content, false, false)?;
+            // When the final message is an assistant prefix (Continue / prefill),
+            // leave the model turn open so generation resumes directly after it.
+            if idx == last_idx && message.role == Role::Assistant {
+                return Ok((prompt, None));
+            }
+            let end = if message.role == Role::Assistant {
+                "<|end_message|><|content_model_end_sampling|>"
+            } else {
+                "<|end_message|>"
+            };
+            self.append(&mut prompt, end, false, true)?;
+        }
+        self.append(
+            &mut prompt,
+            "<|message_model|><|content_text|>",
+            false,
+            true,
+        )?;
+        Ok((prompt, None))
+    }
+
+    pub fn append_piece(&self, token: usize, pending: &mut Vec<u8>) -> Result<()> {
+        self.piece_bytes(token, pending, false)
+    }
+
+    fn piece_bytes(&self, token: usize, pending: &mut Vec<u8>, special: bool) -> Result<()> {
+        let dll = match &self.backend {
+            Backend::Native(q) => return q.decode(token, pending, special),
+            Backend::Llama(dll) => dll,
+        };
+        let start = pending.len();
+        let mut capacity = 64i32;
+        loop {
+            pending.resize(start + capacity as usize, 0);
+            let size = unsafe {
+                (dll.piece)(
+                    dll.vocab.as_ptr(),
+                    token as i32,
+                    pending[start..].as_mut_ptr().cast(),
+                    capacity,
+                    0,
+                    special,
+                )
+            };
+            if size >= 0 {
+                if size > capacity {
+                    return Err("invalid vocabulary piece length".into());
+                }
+                pending.truncate(start + size as usize);
+                return Ok(());
+            }
+            let needed = size
+                .checked_neg()
+                .ok_or("invalid vocabulary piece length")?;
+            if needed <= capacity {
+                return Err("failed to decode vocabulary piece".into());
+            }
+            capacity = needed;
+        }
+    }
+}
+
+impl Drop for LlamaVocabulary {
+    fn drop(&mut self) {
+        unsafe { (self.free)(self.model.as_ptr()) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chatml_formats_multiturn_and_assistant_continue_prefix() {
+        let msgs = vec![
+            Message { role: Role::System, content: "You are helpful.".into(), reasoning_content: None },
+            Message { role: Role::User, content: "Hi".into(), reasoning_content: None },
+        ];
+        assert_eq!(
+            format_chatml(&msgs).unwrap(),
+            "<|im_start|>system\nYou are helpful.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n"
+        );
+        let cont = vec![
+            Message { role: Role::User, content: "Count".into(), reasoning_content: None },
+            Message { role: Role::Assistant, content: "1, 2, ".into(), reasoning_content: None },
+        ];
+        assert_eq!(
+            format_chatml(&cont).unwrap(),
+            "<|im_start|>user\nCount<|im_end|>\n<|im_start|>assistant\n1, 2, "
+        );
+    }
+
+    #[test]
+    fn qwen_thinking_template_matches_jinja2_single_and_multiturn() {
+        let msgs = vec![
+            Message { role: Role::User, content: "Hello".into(), reasoning_content: None },
+        ];
+        let (s_think, split1) = format_qwen_thinking_chatml(&msgs, true).unwrap();
+        assert_eq!(s_think, "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>\n");
+        assert_eq!(&s_think[..split1.unwrap()], "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n");
+
+        let (s_nothink, split2) = format_qwen_thinking_chatml(&msgs, false).unwrap();
+        assert_eq!(s_nothink, "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
+        assert_eq!(&s_nothink[..split2.unwrap()], "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n");
+
+        let turn2 = vec![
+            Message { role: Role::User, content: "Hello".into(), reasoning_content: None },
+            Message { role: Role::Assistant, content: "<think>\nhmm\n</think>\n\nHi there!".into(), reasoning_content: None },
+            Message { role: Role::User, content: "Next".into(), reasoning_content: None },
+        ];
+        let (s_t2, _) = format_qwen_thinking_chatml(&turn2, false).unwrap();
+        assert_eq!(
+            s_t2,
+            "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\nHi there!<|im_end|>\n<|im_start|>user\nNext<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+        );
+        // Turn 2 starts with Turn 1's pre-think prefix!
+        assert!(s_t2.starts_with(&s_nothink[..split2.unwrap()]));
+    }
+}

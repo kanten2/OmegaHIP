@@ -1,0 +1,1091 @@
+//! Self-contained HIP runtime, kernel table, double-buffered weight uploader, and Graph replay for Qwen 3.5/3.6.
+use crate::hip::GpuSampleParams;
+use crate::hip_core::{load_hip_library, select_rdna_device};
+use libloading::os::windows::Library;
+use std::{
+    error::Error,
+    ffi::{CStr, c_char, c_void},
+    io::{Read, Seek, SeekFrom},
+    os::windows::fs::OpenOptionsExt,
+    path::Path,
+    ptr,
+    rc::Rc,
+};
+
+pub(crate) type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+const MIB: usize = 1024 * 1024;
+const HIP_MEMCPY_H2D: i32 = 1;
+const HIP_MEMCPY_D2H: i32 = 2;
+const HIP_CAPTURE_MODE_THREAD_LOCAL: i32 = 1;
+const HIP_EVENT_DISABLE_TIMING: u32 = 2;
+const FILE_SHARE_READ: u32 = 1;
+const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+
+type HipMallocFn = unsafe extern "C" fn(*mut *mut c_void, usize) -> i32;
+type HipFreeFn = unsafe extern "C" fn(*mut c_void) -> i32;
+type HipHostMallocFn = unsafe extern "C" fn(*mut *mut c_void, usize, u32) -> i32;
+type HipMemcpyFn = unsafe extern "C" fn(*mut c_void, *const c_void, usize, i32) -> i32;
+type HipMemcpyAsyncFn =
+    unsafe extern "C" fn(*mut c_void, *const c_void, usize, i32, *mut c_void) -> i32;
+type HipMemsetAsyncFn = unsafe extern "C" fn(*mut c_void, i32, usize, *mut c_void) -> i32;
+type HipStreamCreateFn = unsafe extern "C" fn(*mut *mut c_void) -> i32;
+type HipModuleLoadDataFn = unsafe extern "C" fn(*mut *mut c_void, *const c_void) -> i32;
+type HipModuleGetFunctionFn =
+    unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *const c_char) -> i32;
+type HipModuleLaunchKernelFn = unsafe extern "C" fn(
+    *mut c_void,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    *mut c_void,
+    *mut *mut c_void,
+    *mut *mut c_void,
+) -> i32;
+type HipStreamBeginCaptureFn = unsafe extern "C" fn(*mut c_void, i32) -> i32;
+type HipStreamEndCaptureFn = unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> i32;
+type HipGraphInstantiateFn = unsafe extern "C" fn(
+    *mut *mut c_void,
+    *mut c_void,
+    *mut *mut c_void,
+    *mut c_char,
+    usize,
+) -> i32;
+type HipGraphLaunchFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
+type HipEventCreateFlagsFn = unsafe extern "C" fn(*mut *mut c_void, u32) -> i32;
+type HipEventRecordFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
+
+fn check(call: &str, code: i32) -> Result<()> {
+    if code != 0 {
+        return Err(format!("{call} returned HIP error {code}").into());
+    }
+    Ok(())
+}
+
+/// 32-byte host/device control block updated once per decode step before Graph replay.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DecodeControl {
+    pub token_id: i32,
+    pub pos: i32,
+    pub sample: GpuSampleParams,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<DecodeControl>() == 32);
+    assert!(std::mem::offset_of!(DecodeControl, token_id) == 0);
+    assert!(std::mem::offset_of!(DecodeControl, pos) == 4);
+    assert!(std::mem::offset_of!(DecodeControl, sample) == 8);
+};
+
+pub(crate) struct HipApi {
+    target: crate::hip_core::Target,
+    pub(super) free_at_load: usize,
+    pub _lib: Library,
+    pub malloc: HipMallocFn,
+    pub free: HipFreeFn,
+    pub host_malloc: HipHostMallocFn,
+    pub host_free: HipFreeFn,
+    pub memcpy: HipMemcpyFn,
+    pub memcpy_async: HipMemcpyAsyncFn,
+    pub memset_async: HipMemsetAsyncFn,
+    pub stream_create: HipStreamCreateFn,
+    pub stream_sync: HipFreeFn,
+    pub stream_destroy: HipFreeFn,
+    pub mod_load: HipModuleLoadDataFn,
+    pub mod_func: HipModuleGetFunctionFn,
+    pub mod_unload: HipFreeFn,
+    pub launch: HipModuleLaunchKernelFn,
+    pub begin_capture: HipStreamBeginCaptureFn,
+    pub end_capture: HipStreamEndCaptureFn,
+    pub graph_instantiate: HipGraphInstantiateFn,
+    pub graph_launch: HipGraphLaunchFn,
+    pub graph_destroy: HipFreeFn,
+    pub graph_exec_destroy: HipFreeFn,
+    pub event_create: HipEventCreateFlagsFn,
+    pub event_record: HipEventRecordFn,
+    event_elapsed: unsafe extern "C" fn(*mut f32, *mut c_void, *mut c_void) -> i32,
+    pub event_sync: HipFreeFn,
+    pub event_destroy: HipFreeFn,
+}
+
+impl HipApi {
+    fn load(runtime_bin: &Path) -> Result<Rc<Self>> {
+        let lib = load_hip_library(runtime_bin)?;
+        let device = select_rdna_device(&lib)?;
+        unsafe {
+            Ok(Rc::new(Self {
+                target: device.target()?,
+                free_at_load: device.vram_free_bytes.min(device.vram_total_bytes),
+                malloc: *lib.get(b"hipMalloc")?,
+                free: *lib.get(b"hipFree")?,
+                host_malloc: *lib.get(b"hipHostMalloc")?,
+                host_free: *lib.get(b"hipHostFree")?,
+                memcpy: *lib.get(b"hipMemcpy")?,
+                memcpy_async: *lib.get(b"hipMemcpyAsync")?,
+                memset_async: *lib.get(b"hipMemsetAsync")?,
+                stream_create: *lib.get(b"hipStreamCreate")?,
+                stream_sync: *lib.get(b"hipStreamSynchronize")?,
+                stream_destroy: *lib.get(b"hipStreamDestroy")?,
+                mod_load: *lib.get(b"hipModuleLoadData")?,
+                mod_func: *lib.get(b"hipModuleGetFunction")?,
+                mod_unload: *lib.get(b"hipModuleUnload")?,
+                launch: *lib.get(b"hipModuleLaunchKernel")?,
+                begin_capture: *lib.get(b"hipStreamBeginCapture")?,
+                end_capture: *lib.get(b"hipStreamEndCapture")?,
+                graph_instantiate: *lib.get(b"hipGraphInstantiate")?,
+                graph_launch: *lib.get(b"hipGraphLaunch")?,
+                graph_destroy: *lib.get(b"hipGraphDestroy")?,
+                graph_exec_destroy: *lib.get(b"hipGraphExecDestroy")?,
+                event_create: *lib.get(b"hipEventCreateWithFlags")?,
+                event_record: *lib.get(b"hipEventRecord")?,
+                event_elapsed: *lib.get(b"hipEventElapsedTime")?,
+                event_sync: *lib.get(b"hipEventSynchronize")?,
+                event_destroy: *lib.get(b"hipEventDestroy")?,
+                _lib: lib,
+            }))
+        }
+    }
+}
+
+pub(crate) struct DeviceBuffer {
+    api: Rc<HipApi>,
+    ptr: *mut c_void,
+    len: usize,
+}
+
+impl DeviceBuffer {
+    pub fn alloc(api: &Rc<HipApi>, len: usize) -> Result<Self> {
+        let alloc_len = len.max(16);
+        let mut ptr = ptr::null_mut();
+        unsafe {
+            check("hipMalloc", (api.malloc)(&mut ptr, alloc_len))?;
+        }
+        Ok(Self {
+            api: Rc::clone(api),
+            ptr,
+            len,
+        })
+    }
+
+    #[inline]
+    pub fn ptr(&self) -> *mut c_void {
+        self.ptr
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn offset(&self, byte_offset: usize) -> *mut c_void {
+        debug_assert!(byte_offset <= self.len);
+        unsafe { self.ptr.cast::<u8>().add(byte_offset).cast() }
+    }
+
+    pub fn zero_async(&self, stream: *mut c_void) -> Result<()> {
+        if self.len == 0 {
+            return Ok(());
+        }
+        unsafe {
+            check(
+                "hipMemsetAsync",
+                (self.api.memset_async)(self.ptr, 0, self.len, stream),
+            )
+        }
+    }
+}
+
+impl Drop for DeviceBuffer {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe {
+                let _ = (self.api.free)(self.ptr);
+            }
+        }
+    }
+}
+
+pub(crate) struct PinnedBox<T: Copy> {
+    api: Rc<HipApi>,
+    ptr: *mut T,
+}
+
+impl<T: Copy> PinnedBox<T> {
+    pub fn new(api: &Rc<HipApi>, initial: T) -> Result<Self> {
+        let mut raw = ptr::null_mut();
+        let bytes = std::mem::size_of::<T>().max(16);
+        unsafe {
+            check("hipHostMalloc", (api.host_malloc)(&mut raw, bytes, 0))?;
+            let typed = raw.cast::<T>();
+            typed.write(initial);
+            Ok(Self {
+                api: Rc::clone(api),
+                ptr: typed,
+            })
+        }
+    }
+
+    #[inline]
+    pub fn ptr(&self) -> *mut c_void {
+        self.ptr.cast()
+    }
+
+    #[inline]
+    pub fn get(&self) -> T {
+        unsafe { self.ptr.read() }
+    }
+
+    #[inline]
+    pub fn set(&mut self, val: T) {
+        unsafe {
+            self.ptr.write(val);
+        }
+    }
+}
+
+impl<T: Copy> Drop for PinnedBox<T> {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe {
+                let _ = (self.api.host_free)(self.ptr.cast());
+            }
+        }
+    }
+}
+
+pub(crate) struct LoadedModule {
+    api: Rc<HipApi>,
+    module: *mut c_void,
+}
+
+impl LoadedModule {
+    pub(crate) fn from_image(api: &Rc<HipApi>, image: crate::hip_core::Images) -> Result<Self> {
+        let image=api.target.image(image);
+        let mut module = ptr::null_mut();
+        unsafe {
+            check("hipModuleLoadData", (api.mod_load)(&mut module, image.as_ptr().cast()))?;
+        }
+        Ok(Self {
+            api: Rc::clone(api),
+            module,
+        })
+    }
+
+    pub(crate) fn func(&self, name: &CStr) -> Result<*mut c_void> {
+        let mut f = ptr::null_mut();
+        unsafe {
+            check(
+                name.to_str().unwrap_or("hipModuleGetFunction"),
+                (self.api.mod_func)(&mut f, self.module, name.as_ptr()),
+            )?;
+        }
+        Ok(f)
+    }
+}
+
+impl Drop for LoadedModule {
+    fn drop(&mut self) {
+        if !self.module.is_null() {
+            unsafe {
+                let _ = (self.api.mod_unload)(self.module);
+            }
+        }
+    }
+}
+
+pub(crate) struct CapturedGraph {
+    api: Rc<HipApi>,
+    exec: *mut c_void,
+}
+
+impl CapturedGraph {
+    pub fn capture(
+        api: &Rc<HipApi>,
+        stream: *mut c_void,
+        record: impl FnOnce(*mut c_void) -> Result<()>,
+    ) -> Result<Self> {
+        unsafe {
+            check(
+                "hipStreamBeginCapture",
+                (api.begin_capture)(stream, HIP_CAPTURE_MODE_THREAD_LOCAL),
+            )?;
+        }
+        if let Err(e) = record(stream) {
+            let mut abandoned = ptr::null_mut();
+            unsafe {
+                let _ = (api.end_capture)(stream, &mut abandoned);
+                if !abandoned.is_null() {
+                    let _ = (api.graph_destroy)(abandoned);
+                }
+            }
+            return Err(e);
+        }
+        let mut graph = ptr::null_mut();
+        let mut exec = ptr::null_mut();
+        unsafe {
+            check("hipStreamEndCapture", (api.end_capture)(stream, &mut graph))?;
+            let code = (api.graph_instantiate)(&mut exec, graph, ptr::null_mut(), ptr::null_mut(), 0);
+            let _ = (api.graph_destroy)(graph);
+            check("hipGraphInstantiate", code)?;
+        }
+        Ok(Self {
+            api: Rc::clone(api),
+            exec,
+        })
+    }
+
+    #[inline]
+    pub fn launch(&self, stream: *mut c_void) -> Result<()> {
+        unsafe { check("hipGraphLaunch", (self.api.graph_launch)(self.exec, stream)) }
+    }
+}
+
+impl Drop for CapturedGraph {
+    fn drop(&mut self) {
+        if !self.exec.is_null() {
+            unsafe {
+                let _ = (self.api.graph_exec_destroy)(self.exec);
+            }
+        }
+    }
+}
+
+pub(crate) struct QwenKernels {
+    _qwen_mod: LoadedModule,
+    _ordered_mod: Option<LoadedModule>,
+    _router_mod: Option<LoadedModule>,
+    _topk_mod: Option<LoadedModule>,
+    _gdn_trace: Option<LoadedModule>,
+    pub parallel_controls: bool,
+    pub gdn_tile: Option<[*mut c_void; 2]>,
+    _gdn_tile_mod: Option<LoadedModule>,
+    _parallel_mod: Option<LoadedModule>,
+    _gdn_order: Option<LoadedModule>,
+    pub gqa_order: bool,
+    pub gqa_batch: Option<[*mut c_void; 3]>,
+    _gqa_batch_mod: Option<LoadedModule>,
+    pub gqa_parallel: Option<[*mut c_void; 3]>,
+    _gqa_parallel_mod: Option<LoadedModule>,
+    _gqa_half_mod: Option<LoadedModule>,
+    pub gqa_half_v: Option<*mut c_void>,
+    _rms_mod: Option<LoadedModule>,
+    _down_mod: Option<LoadedModule>,
+    _down_probe_mod: Option<LoadedModule>,
+    _probe_mod: Option<LoadedModule>,
+    pub moe_probe: Option<[*mut c_void; 2]>,
+    pub gdn_probe: Option<*mut c_void>,
+    _sample_mod: LoadedModule,
+    pub wmma: Option<([*mut c_void; 3], usize)>,
+    pub mixer_batch: Option<MixerBatch>,
+    pub shared_k: Option<SharedK>,
+    pub ffn_pair: Option<([*mut c_void; 2], u32, u32)>,
+    pub dense_batch: [Option<(*mut c_void, u32)>; 24],
+    pub dense_ordered: Option<([*mut c_void; 3], u32)>,
+    pub dense_tile: Option<([*mut c_void; 3], usize)>,
+    pub dense_gemv: [Option<*mut c_void>; 2],
+    pub dense: Option<[*mut c_void; 4]>,
+    _dense: Option<LoadedModule>,
+    pub embed_q8_0: *mut c_void,
+    pub rmsnorm_q8: *mut c_void,
+    pub rms_vec4: Option<*mut c_void>,
+    pub q8_0_proj: *mut c_void,
+    pub vocab_proj: *mut c_void,
+    pub vocab_argmax: *mut c_void,
+    pub deltanet_in_proj: *mut c_void,
+    pub gdn_conv_silu_l2: *mut c_void,
+    pub gdn_state_step: *mut c_void,
+    pub gdn_norm_gate_pack: *mut c_void,
+    pub gqa_qkv_proj: *mut c_void,
+    pub gqa_qknorm_rope_kv: *mut c_void,
+    pub gqa_decode_split: *mut c_void,
+    pub gqa_decode_combine_gate_pack: *mut c_void,
+    pub gqa_prefill_attn_gate_pack: *mut c_void,
+    pub moe_router_scores: *mut c_void,
+    pub moe_top8_select: *mut c_void,
+    pub down_pair: Option<[*mut c_void; 2]>,
+    _down_pair_mod: Option<LoadedModule>,
+    pub gate_pair: Option<[*mut c_void; 2]>,
+    _gate_pair_mod: Option<LoadedModule>,
+    pub moe_gate_up_silu_pack: *mut c_void,
+    pub moe_down_accum_add: *mut c_void,
+    pub full1:*mut c_void,
+    pub full2:*mut c_void,
+    pub gpu_sample_pass1: *mut c_void,
+    pub gpu_sample_pass2: *mut c_void,
+}
+
+impl QwenKernels {
+    fn load(api: &Rc<HipApi>, dense: bool) -> Result<Self> {
+        let dm = if dense {
+            Some(LoadedModule::from_image(api, crate::hip_core::hip_images!("qwen38"))?)
+        } else { None };
+        let setting = std::env::var("QWEN35_Q8_1");
+        let mode = setting.as_deref();
+        let qwen_img = match mode {
+            Ok("ordered") => crate::hip_core::hip_images!("qwen35-ordered"),
+            Ok("split-q8") => crate::hip_core::hip_images!("qwen35-split-q8"),
+            Ok("order-all") => crate::hip_core::hip_images!("qwen35-order-all"),
+            Ok("split-all") => crate::hip_core::hip_images!("qwen35-split-all"),
+            Ok("order-q8") => crate::hip_core::hip_images!("qwen35-order-q8"),
+            Ok("order-k") => crate::hip_core::hip_images!("qwen35-order-k"),
+            Ok("mmvq" | "order-mixer" | "order-moe" | "order-in") => crate::hip_core::hip_images!("qwen35-mmvq"),
+            Ok("1") => crate::hip_core::hip_images!("qwen35-q81"),
+            Ok("0") | Err(std::env::VarError::NotPresent) => crate::hip_core::hip_images!("qwen35"),
+            _ => return Err("invalid QWEN35_Q8_1 mode".into()),
+        };
+        let sample_img = crate::hip_core::hip_images!("decode-gpu-sample");
+        let qm = LoadedModule::from_image(api, qwen_img)?;
+        let rms_img = match std::env::var("QWEN35_RMS_VEC4").as_deref() {
+            Ok("1") => Some(crate::hip_core::hip_images!("qwen35-rms-vec4")),
+            Ok("yx") => Some(crate::hip_core::hip_images!("qwen35-rms-yx")),
+            Ok("0") | Err(std::env::VarError::NotPresent) => None,
+            _ => return Err("invalid QWEN35_RMS_VEC4 mode".into()),
+        };
+        if rms_img.is_some() && mode != Ok("order-q8") {
+            return Err("QWEN35_RMS_VEC4 requires QWEN35_Q8_1=order-q8".into());
+        }
+        let rms = rms_img.map(|img| LoadedModule::from_image(api, img)).transpose()?;
+        let topk_img = match std::env::var("QWEN35_TOPK_WAVE").as_deref() {
+            Ok("1") => Some(crate::hip_core::hip_images!("qwen35-topk-wave")),
+            Ok("rank") => Some(crate::hip_core::hip_images!("qwen35-topk-rank")),
+            Ok("rank-div") => Some(crate::hip_core::hip_images!("qwen35-topk-rank-div")),
+            Ok("0") | Err(std::env::VarError::NotPresent) => None,
+            _ => return Err("invalid QWEN35_TOPK_WAVE mode".into()),
+        };
+        let topk = topk_img.map(|img| LoadedModule::from_image(api, img)).transpose()?;
+        let router = (std::env::var("QWEN35_ROUTER_MMVF").as_deref() == Ok("1"))
+            .then(|| LoadedModule::from_image(api, crate::hip_core::hip_images!("qwen35-router")))
+            .transpose()?;
+        // Both variants have identical activation layouts and kernel signatures.
+        let ordered = matches!(mode, Ok("order-mixer" | "order-moe" | "order-in"))
+            .then(|| LoadedModule::from_image(api, crate::hip_core::hip_images!("qwen35-order-q8")))
+            .transpose()?;
+        let trace_moe = std::env::var("QWEN35_TRACE_MOE").as_deref() == Ok("1");
+        let trace_gdn = std::env::var("QWEN35_TRACE_GDN").as_deref() == Ok("1");
+        // The Down images also contain matching ordered Gate/Up entry points.
+        let gdn_mode = std::env::var("QWEN35_GDN_ORDER");
+        let mmvf_gdn = gdn_mode.as_deref() == Ok("mmvf");
+        if mmvf_gdn && mode != Ok("order-q8") {
+            return Err("GDN mmvf requires QWEN35_Q8_1=order-q8".into());
+        }
+        let parallel_controls = std::env::var("QWEN35_GDN_PARALLEL").as_deref() == Ok("1");
+        if parallel_controls && !mmvf_gdn {
+            return Err("QWEN35_GDN_PARALLEL requires QWEN35_GDN_ORDER=mmvf".into());
+        }
+        let gdn_tile = if std::env::var("QWEN35_GDN_TILE").as_deref() == Ok("1") {
+            if !parallel_controls {
+                return Err("QWEN35_GDN_TILE requires QWEN35_GDN_PARALLEL=1".into());
+            }
+            Some(LoadedModule::from_image(api, crate::hip_core::hip_images!("qwen35-gdn-tile"))?)
+        } else { None };
+        let parallel = if parallel_controls {
+            Some(LoadedModule::from_image(api, crate::hip_core::hip_images!("qwen35-gdn-parallel"))?)
+        } else { None };
+        let gdn_trace = if mmvf_gdn && trace_gdn {
+            Some(LoadedModule::from_image(api, crate::hip_core::hip_images!("qwen35-gdn-mmvf-trace"))?)
+        } else { None };
+        let gdn_order = if mmvf_gdn {
+            Some(LoadedModule::from_image(api, crate::hip_core::hip_images!("qwen35-gdn-mmvf"))?)
+        } else if gdn_mode.as_deref() == Ok("1") {
+            Some(LoadedModule::from_image(api, crate::hip_core::hip_images!("qwen35-gdn-order"))?)
+        } else { None };
+        let half_mode = std::env::var("QWEN35_GQA_HALF_V");
+        let parallel_gqa = if std::env::var("QWEN35_GQA_PARALLEL").as_deref() == Ok("1") {
+            if half_mode.as_deref() != Ok("tree") {
+                return Err("QWEN35_GQA_PARALLEL requires QWEN35_GQA_HALF_V=tree".into());
+            }
+            Some(LoadedModule::from_image(api, crate::hip_core::hip_images!("qwen35-gqa-parallel"))?)
+        } else { None };
+        let batch_gqa = if std::env::var("QWEN35_PREFILL_GQA").as_deref() == Ok("1") {
+            if parallel_gqa.is_none() {
+                return Err("QWEN35_PREFILL_GQA requires QWEN35_GQA_PARALLEL=1".into());
+            }
+            Some(LoadedModule::from_image(api, crate::hip_core::hip_images!("qwen35-gqa-batch"))?)
+        } else { None };
+        let gqa_order = matches!(half_mode.as_deref(), Ok("ordered" | "tree"));
+        let half_v = if half_mode.as_deref() == Ok("tree") {
+            Some(LoadedModule::from_image(api, crate::hip_core::hip_images!("qwen35-gqa-tree"))?)
+        } else if gqa_order {
+            Some(LoadedModule::from_image(api, crate::hip_core::hip_images!("qwen35-gqa-order"))?)
+        } else if half_mode.as_deref() == Ok("1") {
+            Some(LoadedModule::from_image(api, crate::hip_core::hip_images!("qwen35-gqa-half-v"))?)
+        } else { None };
+        let ordered_gate = std::env::var("QWEN35_ORDER_GATE").as_deref() == Ok("1");
+        let down_images = match std::env::var("QWEN35_DOWN").as_deref() {
+            Ok("ordered") => Some((crate::hip_core::hip_images!("qwen35-down"),
+                                   crate::hip_core::hip_images!("qwen35-down-trace"))),
+            Ok("separate") => Some((crate::hip_core::hip_images!("qwen35-down-sum"),
+                                    crate::hip_core::hip_images!("qwen35-down-sum-trace"))),
+            Ok("shared") => Some((crate::hip_core::hip_images!("qwen35-down-shared"),
+                                  crate::hip_core::hip_images!("qwen35-down-shared-trace"))),
+            Ok("shared-q6") => Some((crate::hip_core::hip_images!("qwen35-down-q6"),
+                                  crate::hip_core::hip_images!("qwen35-down-q6-trace"))),
+            Ok("0") | Err(std::env::VarError::NotPresent) => None,
+            _ => return Err("invalid QWEN35_DOWN mode".into()),
+        };
+        if down_images.is_some() && mode != Ok("order-q8") {
+            return Err("QWEN35_DOWN requires QWEN35_Q8_1=order-q8".into());
+        }
+        if ordered_gate && down_images.is_none() {
+            return Err("QWEN35_ORDER_GATE requires an ordered QWEN35_DOWN module".into());
+        }
+        let gate_pair = if std::env::var("QWEN35_GATE_PAIR").as_deref() == Ok("1") {
+            if !ordered_gate || std::env::var("QWEN35_DOWN").as_deref() != Ok("shared-q6") {
+                return Err("QWEN35_GATE_PAIR requires ORDER_GATE=1 and DOWN=shared-q6".into());
+            }
+            Some(LoadedModule::from_image(api, crate::hip_core::hip_images!("qwen35-gate-pair"))?)
+        } else { None };
+        let down_pair = if std::env::var("QWEN35_DOWN_PAIR").as_deref() == Ok("1") {
+            if gate_pair.is_none() {
+                return Err("QWEN35_DOWN_PAIR requires QWEN35_GATE_PAIR=1".into());
+            }
+            Some(LoadedModule::from_image(api, crate::hip_core::hip_images!("qwen35-down-pair"))?)
+        } else { None };
+        let down = down_images.map(|(img, _)| LoadedModule::from_image(api, img)).transpose()?;
+        let down_probe = down_images.filter(|_| trace_moe)
+            .map(|(_, img)| LoadedModule::from_image(api, img)).transpose()?;
+        if trace_moe && mode != Ok("order-q8") {
+            return Err("QWEN35_TRACE_MOE requires QWEN35_Q8_1=order-q8".into());
+        }
+        if trace_gdn && !matches!(mode, Ok("mmvq" | "order-q8")) {
+            return Err("QWEN35_TRACE_GDN requires mmvq or order-q8".into());
+        }
+        let probe = if trace_moe || trace_gdn {
+            Some(LoadedModule::from_image(api, crate::hip_core::hip_images!("qwen35-trace-q8"))?)
+        } else {
+            None
+        };
+        let alt = ordered.as_ref().unwrap_or(&qm);
+        let input = if matches!(mode, Ok("order-mixer" | "order-in")) { alt } else { &qm };
+        let output = if matches!(mode, Ok("order-mixer")) { alt } else { &qm };
+        let moe = if matches!(mode, Ok("order-moe")) { alt } else { &qm };
+        let sm = LoadedModule::from_image(api, sample_img)?;
+        Ok(Self {
+            wmma: match (&dm, std::env::var("QWEN35_DENSE_WMMA").as_deref()) {
+                _ if !api.target.wmma() => None,
+                (None, _) | (_, Ok("0") | Err(std::env::VarError::NotPresent)) => None,
+                (Some(module), Ok(mode @ ("ffn" | "all" | "auto"))) => Some(([
+                    module.func(c"dense_wmma_12")?,
+                    module.func(c"dense_wmma_13")?,
+                    module.func(c"dense_wmma_23")?,
+                ], match mode { "all" => 16, "auto" => 64, _ => usize::MAX })),
+                _ => return Err("QWEN35_DENSE_WMMA requires 0, ffn, auto or all".into()),
+            },
+            mixer_batch: match (&dm, std::env::var("QWEN35_MIXER_BATCH").as_deref()) {
+                (None, _) | (_, Ok("0") | Err(std::env::VarError::NotPresent)) => None,
+                (Some(module), Ok(mode)) => {
+                    if std::env::var("QWEN35_DENSE_ORDER").as_deref() != Ok("1") {
+                        return Err("QWEN35_MIXER_BATCH requires QWEN35_DENSE_ORDER=1".into());
+                    }
+                    // bits: K lanes, IQ4 pair, other wide projections, grouped QK, grouped V
+                    let mask=match mode {
+                        "k"=>1, "iq"=>2, "wide"=>4, "qk"=>8, "v"=>16,
+                        "projv"=>23, "projq"=>15, "proj"=>7, "all"=>31, "kv"=>25, "pair"=>27, "group"=>24,
+                        "plain"=>32, "widegroup"=>56, "kiq"=>3, "kother"=>29,
+                        _=>return Err("invalid QWEN35_MIXER_BATCH".into()),
+                    };
+                    let mut wide=[std::ptr::null_mut();24];
+                    for fmt in [8,11,12,13,14,20,21,23] {
+                        wide[fmt]=module.func(&std::ffi::CString::new(format!("dense_batch_16_{fmt}"))?)?;
+                    }
+                    Some(MixerBatch {
+                        mask, wide, pack:module.func(c"dense_k_lanes")?,
+                        k:[module.func(c"dense_k_16_12_0")?,module.func(c"dense_k_16_13_0")?],
+                        iq:module.func(c"dense_pair_8_0")?,
+                        scores:module.func(c"dense_group_scores")?,
+                        values:module.func(c"dense_group_values")?,
+                    })
+                }
+                _ => return Err("invalid QWEN35_MIXER_BATCH encoding".into()),
+            },
+            shared_k: match (&dm, std::env::var("QWEN35_FFN_K").as_deref()) {
+                (None, _) | (_, Ok("0") | Err(std::env::VarError::NotPresent)) => None,
+                (Some(module), Ok(mode @ ("4" | "8" | "16" | "down" | "gate" | "single" | "mix"))) => {
+                    if std::env::var("QWEN35_DENSE_ORDER").as_deref() != Ok("1") {
+                        return Err("QWEN35_FFN_K requires QWEN35_DENSE_ORDER=1".into());
+                    }
+                    let tile = mode.parse().unwrap_or(8);
+                    let mask = match mode { "down"=>4, "gate"=>3, "single"=>6, "mix"=>5, _=>7 };
+                    let mut funcs = [[std::ptr::null_mut();3];2];
+                    for (i,row) in funcs.iter_mut().enumerate() {
+                        for (j,b) in [0,12,13].into_iter().enumerate() {
+                            row[j]=module.func(&std::ffi::CString::new(format!("dense_k_{tile}_{}_{b}",i+12)).unwrap())?;
+                        }
+                    }
+                    Some(SharedK { pack:module.func(c"dense_k_lanes")?, funcs, tile, mask })
+                }
+                _ => return Err("invalid QWEN35_FFN_K".into()),
+            },
+            ffn_pair: match (&dm, std::env::var("QWEN35_FFN_PAIR").as_deref()) {
+                (None, _) | (_, Ok("0") | Err(std::env::VarError::NotPresent)) => None,
+                (Some(module), Ok(mode @ ("4" | "8" | "fuse" | "down" | "rows"))) => {
+                    if std::env::var("QWEN35_DENSE_ORDER").as_deref() != Ok("1") {
+                        return Err("QWEN35_FFN_PAIR requires QWEN35_DENSE_ORDER=1".into());
+                    }
+                    let tile = if mode=="4" { 4 } else { 8 };
+                    let mask = match mode { "fuse"=>1, "down"=>2, "rows"=>6, _=>7 };
+                    let f = |which| module.func(&std::ffi::CString::new(format!("dense_pair_{tile}_{which}")).unwrap());
+                    Some(([f(0)?, f(1)?], tile, mask))
+                }
+                _ => return Err("invalid QWEN35_FFN_PAIR".into()),
+            },
+            dense_batch: {
+                let mut funcs = [None; 24];
+                if let Some(module) = &dm {
+                    let setting = std::env::var("QWEN35_DENSE_BATCH");
+                    let mode = match setting.as_deref() {
+                        Ok("0") | Err(std::env::VarError::NotPresent) => "0",
+                        Ok(v @ ("1" | "4" | "8" | "16" | "iq" | "k" | "other")) => v,
+                        _ => return Err("invalid QWEN35_DENSE_BATCH".into()),
+                    };
+                    if mode != "0" {
+                        if std::env::var("QWEN35_DENSE_ORDER").as_deref() != Ok("1") {
+                            return Err("QWEN35_DENSE_BATCH requires QWEN35_DENSE_ORDER=1".into());
+                        }
+                        for fmt in [8, 11, 12, 13, 14, 20, 21, 23] {
+                            let tile = match (mode, fmt) {
+                                ("4", _) => 4,
+                                ("16", 23) => 16,
+                                ("8" | "16", _) => 8,
+                                ("iq" | "1", 23) => 8,
+                                ("k" | "1", 12 | 13) => 4,
+                                ("other" | "1", 8 | 11 | 14 | 20 | 21) => 4,
+                                _ => continue,
+                            };
+                            let name = std::ffi::CString::new(format!("dense_batch_{tile}_{fmt}"))?;
+                            funcs[fmt] = Some((module.func(&name)?, tile));
+                        }
+                    }
+                }
+                funcs
+            },
+            dense_ordered: if let Some(module) = &dm {
+                let mask = match std::env::var("QWEN35_DENSE_ORDER").as_deref() {
+                    Ok("0") | Err(std::env::VarError::NotPresent) => 0,
+                    Ok("xs") => 1 << 23,
+                    Ok("iq4") => (1 << 20) | (1 << 23),
+                    Ok("1") => (1 << 11) | (1 << 20) | (1 << 21) | (1 << 23),
+                    _ => return Err("QWEN35_DENSE_ORDER must be 0, xs, iq4 or 1".into()),
+                };
+                if mask == 0 { None } else { Some(([
+                    module.func(c"dense_ordered_1")?,
+                    module.func(c"dense_ordered_2")?,
+                    module.func(c"dense_ordered_4")?,
+                ], mask)) }
+            } else { None },
+            dense_tile: match (&dm, std::env::var("QWEN35_DENSE_TILE").as_deref()) {
+                (None, _) | (_, Err(std::env::VarError::NotPresent) | Ok("0")) => None,
+                (Some(module), Ok(width @ ("2" | "4" | "8"))) => Some(([
+                    module.func(c"dense_tile_2")?,
+                    module.func(c"dense_tile_4")?,
+                    module.func(c"dense_tile_8")?,
+                ], width.parse()?)),
+                _ => return Err("QWEN35_DENSE_TILE must be 0, 2, 4 or 8".into()),
+            },
+            dense_gemv: if let Some(module) = &dm {
+                let mode = std::env::var("QWEN35_DENSE_GEMV");
+                match mode.as_deref() {
+                    Err(std::env::VarError::NotPresent) | Ok("0") => [None,None],
+                    Ok("iq4") => [Some(module.func(c"dense_iq4_gemv")?),None],
+                    Ok("k") => [None,Some(module.func(c"dense_k_gemv")?)],
+                    Ok("1") => [Some(module.func(c"dense_iq4_gemv")?),Some(module.func(c"dense_k_gemv")?)],
+                    _ => return Err("invalid QWEN35_DENSE_GEMV".into()),
+                }
+            } else { [None,None] },
+            dense: match &dm {
+                Some(module) => Some([module.func(c"dense_embed")?,module.func(c"dense_proj")?,
+                                      module.func(c"dense_decay")?,module.func(c"qwen_pack_q8")?]),
+                None => None,
+            },
+            _dense: dm,
+            embed_q8_0: qm.func(c"qwen_embed_q8_0")?,
+            rmsnorm_q8: qm.func(c"qwen_rmsnorm_q8")?,
+            rms_vec4: rms.as_ref().map(|m| m.func(c"qwen_rmsnorm_q8")).transpose()?,
+            gqa_half_v: half_v.as_ref().map(|m| m.func(c"qwen_gqa_half_v")).transpose()?,
+            gqa_order,
+            _rms_mod: rms,
+            q8_0_proj: output.func(c"qwen_q8_0_proj")?,
+            vocab_proj: qm.func(c"qwen_vocab_proj")?,
+            vocab_argmax: qm.func(c"qwen_vocab_argmax")?,
+            deltanet_in_proj: parallel.as_ref().or(gdn_order.as_ref().filter(|_| mmvf_gdn))
+                .unwrap_or(input).func(c"qwen_deltanet_in_proj")?,
+            parallel_controls,
+            gdn_tile: match &gdn_tile {
+                Some(module) => Some([module.func(c"qwen_gdn_tile")?,
+                                      module.func(c"qwen_deltanet_in_proj")?]),
+                None => None,
+            },
+            _gdn_tile_mod: gdn_tile,
+            _parallel_mod: parallel,
+            gdn_conv_silu_l2: gdn_order.as_ref().unwrap_or(&qm).func(c"qwen_gdn_conv_silu_l2")?,
+            gdn_state_step: qm.func(c"qwen_gdn_state_step")?,
+            gdn_norm_gate_pack: gdn_order.as_ref().filter(|_| mmvf_gdn).unwrap_or(&qm).func(c"qwen_gdn_norm_gate_pack")?,
+            gqa_qkv_proj: input.func(c"qwen_gqa_qkv_proj")?,
+            gqa_qknorm_rope_kv: half_v.as_ref().filter(|_| gqa_order).unwrap_or(&qm)
+                .func(c"qwen_gqa_qknorm_rope_kv")?,
+            gqa_batch: match &batch_gqa {
+                Some(m) => Some([m.func(c"qwen_gqa_scores")?, m.func(c"qwen_gqa_probs")?,
+                                 m.func(c"qwen_gqa_values")?]),
+                None => None,
+            },
+            _gqa_batch_mod: batch_gqa,
+            gqa_parallel: match &parallel_gqa {
+                Some(m) => Some([m.func(c"qwen_gqa_scores")?, m.func(c"qwen_gqa_probs")?,
+                                 m.func(c"qwen_gqa_values")?]),
+                None => None,
+            },
+            _gqa_parallel_mod: parallel_gqa,
+            _gqa_half_mod: half_v,
+            _gdn_order: gdn_order,
+            gqa_decode_split: qm.func(c"qwen_gqa_decode_split")?,
+            gqa_decode_combine_gate_pack: qm.func(c"qwen_gqa_decode_combine_gate_pack")?,
+            gqa_prefill_attn_gate_pack: qm.func(c"qwen_gqa_prefill_attn_gate_pack")?,
+            moe_router_scores: router.as_ref().unwrap_or(&qm).func(c"qwen_moe_router_scores")?,
+            _router_mod: router,
+            moe_top8_select: topk.as_ref().unwrap_or(&qm).func(c"qwen_moe_top8_select")?,
+            _topk_mod: topk,
+            down_pair: match &down_pair {
+                Some(module) => Some([module.func(c"qwen_down_pair")?,
+                                      module.func(c"qwen_down_fold")?]),
+                None => None,
+            },
+            _down_pair_mod: down_pair,
+            gate_pair: match &gate_pair {
+                Some(module) => Some([module.func(c"qwen_pair_slots")?,
+                                      module.func(c"qwen_moe_gate_up_silu_pack")?]),
+                None => None,
+            },
+            _gate_pair_mod: gate_pair,
+            moe_gate_up_silu_pack: down.as_ref().filter(|_| ordered_gate).unwrap_or(moe)
+                .func(c"qwen_moe_gate_up_silu_pack")?,
+            moe_down_accum_add: down.as_ref().unwrap_or(moe).func(c"qwen_moe_down_accum_add")?,
+            _down_mod: down,
+            full1:sm.func(c"qwen_full_pass1")?,
+            full2:sm.func(c"qwen_full_pass2")?,
+            gpu_sample_pass1: sm.func(c"d2_gpu_sample_pass1")?,
+            gpu_sample_pass2: sm.func(c"d2_gpu_sample_pass2")?,
+            _qwen_mod: qm,
+            _ordered_mod: ordered,
+            gdn_probe: gdn_trace.as_ref().or(probe.as_ref()).filter(|_| trace_gdn)
+                .map(|module| module.func(c"qwen_gdn_norm_gate_pack")).transpose()?,
+            moe_probe: match probe.as_ref().filter(|_| trace_moe) {
+                Some(module) => Some([down_probe.as_ref().filter(|_| ordered_gate).unwrap_or(module)
+                                          .func(c"qwen_moe_gate_up_silu_pack")?,
+                                      down_probe.as_ref().unwrap_or(module).func(c"qwen_moe_down_accum_add")?]),
+                None => None,
+            },
+            _probe_mod: probe,
+            _gdn_trace: gdn_trace,
+            _down_probe_mod: down_probe,
+            _sample_mod: sm,
+        })
+    }
+}
+
+pub(crate) struct QwenHip {
+    pub api: Rc<HipApi>,
+    pub stream: *mut c_void,
+    pub kernels: QwenKernels,
+}
+
+impl QwenHip {
+    pub fn new(runtime_bin: &Path, dense: bool) -> Result<Self> {
+        let api = HipApi::load(runtime_bin)?;
+        let mut stream = ptr::null_mut();
+        unsafe {
+            check("hipStreamCreate", (api.stream_create)(&mut stream))?;
+        }
+        let kernels = match QwenKernels::load(&api, dense) {
+            Ok(k) => k,
+            Err(e) => {
+                unsafe {
+                    let _ = (api.stream_destroy)(stream);
+                }
+                return Err(e);
+            }
+        };
+        Ok(Self {
+            api,
+            stream,
+            kernels,
+        })
+    }
+
+    pub fn alloc(&self, len: usize) -> Result<DeviceBuffer> {
+        DeviceBuffer::alloc(&self.api, len)
+    }
+
+    pub fn pinned<T: Copy>(&self, initial: T) -> Result<PinnedBox<T>> {
+        PinnedBox::new(&self.api, initial)
+    }
+
+    #[inline]
+    pub fn sync(&self) -> Result<()> {
+        unsafe { check("hipStreamSynchronize", (self.api.stream_sync)(self.stream)) }
+    }
+
+    #[inline]
+    pub fn copy_h2d_async(&self, dst: *mut c_void, src: *const c_void, len: usize) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        unsafe {
+            check(
+                "hipMemcpyAsync(H2D)",
+                (self.api.memcpy_async)(dst, src, len, HIP_MEMCPY_H2D, self.stream),
+            )
+        }
+    }
+
+    #[inline]
+    pub fn copy_d2h_async(&self, dst: *mut c_void, src: *const c_void, len: usize) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        unsafe {
+            check(
+                "hipMemcpyAsync(D2H)",
+                (self.api.memcpy_async)(dst, src, len, HIP_MEMCPY_D2H, self.stream),
+            )
+        }
+    }
+
+    pub fn copy_h2d_sync(&self, dst: *mut c_void, src: &[u8]) -> Result<()> {
+        if src.is_empty() {
+            return Ok(());
+        }
+        unsafe {
+            check(
+                "hipMemcpy(H2D)",
+                (self.api.memcpy)(dst, src.as_ptr().cast(), src.len(), HIP_MEMCPY_H2D),
+            )
+        }
+    }
+
+    pub fn copy_d2h_sync(&self, dst: &mut [u8], src: *const c_void) -> Result<()> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        unsafe {
+            check(
+                "hipMemcpy(D2H)",
+                (self.api.memcpy)(dst.as_mut_ptr().cast(), src, dst.len(), HIP_MEMCPY_D2H),
+            )
+        }
+    }
+
+    #[inline]
+    pub unsafe fn launch(
+        &self,
+        func: *mut c_void,
+        grid: (u32, u32, u32),
+        block: (u32, u32, u32),
+        shared_bytes: u32,
+        stream: *mut c_void,
+        args: &mut [*mut c_void],
+    ) -> Result<()> {
+        check(
+            "hipModuleLaunchKernel",
+            unsafe {
+                (self.api.launch)(
+                    func,
+                    grid.0,
+                    grid.1,
+                    grid.2,
+                    block.0,
+                    block.1,
+                    block.2,
+                    shared_bytes,
+                    stream,
+                    args.as_mut_ptr(),
+                    ptr::null_mut(),
+                )
+            },
+        )
+    }
+
+    /// Double-buffered 32 MiB×2 pinned sequential reader + async DMA H2D uploader.
+    pub fn upload_file_region(
+        &self,
+        path: &Path,
+        file_offset: u64,
+        total_len: usize,
+    ) -> Result<DeviceBuffer> {
+        let dst = self.alloc(total_len)?;
+        struct PinnedSlots {
+            api: Rc<HipApi>,
+            events: [*mut c_void; 2],
+            bufs: [*mut c_void; 2],
+        }
+        impl Drop for PinnedSlots {
+            fn drop(&mut self) {
+                unsafe {
+                    for &e in &self.events {
+                        if !e.is_null() {
+                            let _ = (self.api.event_destroy)(e);
+                        }
+                    }
+                    for &b in &self.bufs {
+                        if !b.is_null() {
+                            let _ = (self.api.host_free)(b);
+                        }
+                    }
+                }
+            }
+        }
+
+        let chunk_size = (32 * MIB).min(total_len.max(1));
+        let mut slots = PinnedSlots {
+            api: Rc::clone(&self.api),
+            events: [ptr::null_mut(); 2],
+            bufs: [ptr::null_mut(); 2],
+        };
+        for i in 0..2 {
+            unsafe {
+                check(
+                    "hipEventCreateWithFlags",
+                    (self.api.event_create)(&mut slots.events[i], HIP_EVENT_DISABLE_TIMING),
+                )?;
+                check(
+                    "hipHostMalloc(32MiB)",
+                    (self.api.host_malloc)(&mut slots.bufs[i], chunk_size, 0),
+                )?;
+            }
+        }
+
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
+            .open(path)?;
+        file.seek(SeekFrom::Start(file_offset))?;
+
+        let mut in_flight = [false; 2];
+        let mut offset = 0usize;
+        let mut step = 0usize;
+        while offset < total_len {
+            let s = step & 1;
+            let len = (total_len - offset).min(chunk_size);
+            unsafe {
+                if in_flight[s] {
+                    check("hipEventSynchronize", (self.api.event_sync)(slots.events[s]))?;
+                }
+                let host_slice = std::slice::from_raw_parts_mut(slots.bufs[s].cast::<u8>(), len);
+                file.read_exact(host_slice)?;
+                check(
+                    "preload hipMemcpyAsync",
+                    (self.api.memcpy_async)(
+                        dst.offset(offset),
+                        slots.bufs[s].cast_const(),
+                        len,
+                        HIP_MEMCPY_H2D,
+                        self.stream,
+                    ),
+                )?;
+                check(
+                    "hipEventRecord",
+                    (self.api.event_record)(slots.events[s], self.stream),
+                )?;
+            }
+            in_flight[s] = true;
+            offset += len;
+            step += 1;
+        }
+        self.sync()?;
+        Ok(dst)
+    }
+}
+
+impl Drop for QwenHip {
+    fn drop(&mut self) {
+        if !self.stream.is_null() {
+            unsafe {
+                let _ = (self.api.stream_destroy)(self.stream);
+            }
+        }
+    }
+}
+
+/// Timed events are only allocated for explicit, non-captured prefill diagnostics.
+pub(crate) struct PrefillEvents<'a> {
+    api: &'a HipApi,
+    stream: *mut c_void,
+    events: Vec<*mut c_void>,
+    labels: Vec<&'static str>,
+}
+
+impl<'a> PrefillEvents<'a> {
+    pub fn new(api: &'a HipApi, stream: *mut c_void, count: usize) -> Result<Self> {
+        let mut this = Self { api, stream, events: Vec::with_capacity(count), labels: Vec::with_capacity(count) };
+        for _ in 0..count {
+            let mut e = ptr::null_mut();
+            unsafe { check("hipEventCreateWithFlags", (api.event_create)(&mut e, 0))?; }
+            this.events.push(e);
+        }
+        this.mark("start")?;
+        Ok(this)
+    }
+
+    pub fn mark(&mut self, label: &'static str) -> Result<()> {
+        let &event = self.events.get(self.labels.len()).ok_or("prefill event capacity exceeded")?;
+        unsafe { check("hipEventRecord", (self.api.event_record)(event, self.stream))?; }
+        self.labels.push(label);
+        Ok(())
+    }
+
+    pub fn restart(&mut self) -> Result<()> {
+        self.labels.clear();
+        self.mark("start")
+    }
+
+    pub fn totals(&self) -> Result<std::collections::BTreeMap<&'static str, f32>> {
+        let mut sums = std::collections::BTreeMap::<_, f32>::new();
+        let events = &self.events[..self.labels.len()];
+        unsafe {
+            check("hipEventSynchronize", (self.api.event_sync)(events[events.len()-1]))?;
+            for (pair,label) in events.windows(2).zip(&self.labels[1..]) {
+                let mut ms = 0.0;
+                check("hipEventElapsedTime", (self.api.event_elapsed)(&mut ms, pair[0], pair[1]))?;
+                *sums.entry(*label).or_default() += ms;
+            }
+        }
+        Ok(sums)
+    }
+
+    pub fn report(&self, width: usize) -> Result<()> {
+        let sums = self.totals()?;
+        eprintln!("QWEN_PREFILL_EVENTS {}", serde_json::json!({"width": width, "ms": sums}));
+        Ok(())
+    }
+}
+
+impl Drop for PrefillEvents<'_> {
+    fn drop(&mut self) {
+        for &e in &self.events {
+            unsafe { (self.api.event_destroy)(e); }
+        }
+    }
+}
+
+pub(crate) struct SharedK {
+    pub pack: *mut c_void,
+    pub funcs: [[*mut c_void;3];2],
+    pub tile: u32,
+    pub mask: u32,
+}
+
+pub(crate) struct MixerBatch {
+    pub mask: u32,
+    pub pack: *mut c_void,
+    pub k: [*mut c_void;2],
+    pub wide: [*mut c_void;24],
+    pub iq: *mut c_void,
+    pub scores: *mut c_void,
+    pub values: *mut c_void,
+}

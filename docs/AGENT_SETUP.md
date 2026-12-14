@@ -1,0 +1,39 @@
+# OmegaHIP · Windows setup for coding agents
+
+Given a repository URL, aim for one working local conversation. Use the [English guide](../README.md) or [日本語](../README.ja.md) for the exact filenames and PowerShell tests. Keep a record of what you started and verified.
+
+The built-in UI defaults to Japanese for Japanese browser locales and English otherwise. A manual selection at the top right overrides this for the same origin when storage is available. Look for “GPU load complete” or “GPU へのロード完了”. Changing the interface language does not set the response language.
+
+## Before downloading
+
+1. Confirm the repository, tag and destination. Prefer its Windows x64 release over a source build. For v0.1.0 look for `omega-hip-v0.1.0-windows-x64.zip` and `omega-hip-v0.1.0-windows-x64.zip.sha256`. Compare the ZIP hash with the first field of the sidecar. Stop on mismatch. If assets are missing, check for a user-provided local copy and report what is missing. Do not substitute an unrelated binary.
+2. Check the Radeon model, dedicated VRAM, RAM, Windows driver and free space. First locate the user's existing weights. Before large downloads confirm model, quantization, source, license, destination and total size including all shards, optional drafts and temporary copies. Do not silently download every model or overwrite existing files.
+3. Inspect and extract the archive into a new directory. Look for trusted HIP installations via HIP_PATH, AMD ROCm version folders under Program Files and PATH. These are agent search hints. OmegaHIP does not use HIP_PATH for DLL discovery. Use a matched set from the README. The file-drop launcher requires runtime/bin next to the executable.
+4. Never stop another inference process, reclaim a busy GPU, change firewall rules or enable Docker features without authorization. Follow applicable GPU coordination rules. If GPU availability cannot be verified, perform only offline checks and report what remains. If 19488 is occupied, use a verified free loopback port with `--listen`. Do not mistake another listener for your server.
+
+## GPU and memory requirements
+
+|Radeon GPU or target|Windows x64 validation|
+|---|---|
+|AMD Radeon RX 7900 XTX (`gfx1100`, 24 GiB)|Only GPU tested on hardware and benchmarked (Windows 11)|
+|`gfx1101`, `gfx1102`|Experimental. Prebuilt kernels passed static checks only. No hardware tests.|
+|RDNA4 (`gfx1200`, `gfx1201`)|Experimental. Prebuilt kernels passed static checks only. No hardware tests. WMMA is disabled for safety. Numerical behavior and speed still need testing on these GPUs.|
+
+The listed models and benchmarks assume **24 GiB of VRAM**. On cards with **16 GiB or less**, the base model, optional draft and working buffers may exceed available VRAM. For Qwen4, we recommend **64 GiB of system RAM**. Testing used 128 GiB. Treat 32 GiB as a possible minimum only. We have not tested memory pressure at 32 or 64 GiB.
+
+The external DLLs described here, including `llama.dll` and `nvfp4_hip.dll`, were tested on `gfx1100` only. For another GPU, verify the required DLLs and their dependencies against your GPU, driver and HIP runtime before using them.
+
+Before downloading weights, identify the actual GPU and HIP target. For a different GPU or less than 24 GiB of VRAM, report the validation status and check free dedicated VRAM and system RAM against the base, draft and working buffers. Do not infer compatibility from the target name or promise the published speeds. If GPU availability or required DLL compatibility is unknown, limit the session to offline checks.
+
+## Draft selection
+
+- The folder router looks for a sibling GGUF. It compares family prefixes case-insensitively after replacing spaces and underscores with hyphens. The base and draft must share one key (`Qwen3.8-27B`, `Inkling-2-Mini`, `Inkling2-Mini` or `Inkling2Mini`), followed by the end of the stem, a hyphen or a period. The three Inkling keys are distinct. For the draft token only, periods, spaces and underscores count as hyphens. A whole `dflash2` or `dflash-2` token is required. It explicitly passes its first sorted match and disables Inkling speculation if none matches. Check the Model and Draft startup lines.
+- Dropping a file uses case-insensitive PowerShell matching. It rejects names containing `draft` or `dflash` and excludes later shards. Pairing requires the base to match `^(Inkling[-_. ]?2[-_. ]?Mini|Qwen3\.8[-_. ]27B)\b`. A sibling must start with the same matched prefix followed by a word boundary, then match `.*dflash[-_. ]?2\b`. The first candidate by Sort-Object Name wins. A recognized Inkling base without a candidate disables speculation.
+- In direct CLI mode pass `--draft` for deterministic selection. Qwen3.8 does not search siblings. Inkling Auto-Config uses the explicit path first, then INKLING_SPEC_DRAFT_GGUF. Unless INKLING_SPEC_DFLASH2 is 0, it can fall back to the first sibling GGUF containing both “dflash” and “draft” in filesystem order without checking the family. Inspect inherited overrides, never change global settings.
+
+## Verify and hand off
+
+1. Run help and the applicable offline draft checks in the README. Record exit status. A matching pair does not establish GPU compatibility.
+2. Start direct `serve` on the requested base (first shard for Qwen4). Wait for its Web UI log. Verify GET `/health` returns status ok and GET `/v1/models` lists the expected ID. Direct IDs include the shard suffix by default. For the first test, use a short prompt and a small output limit (e.g. `max_tokens` of 32). On another GPU or below 24 GiB, start with the base alone. Check the startup log for an automatically selected draft before sending. Verify the answer and memory use before adding a draft or increasing the limit.
+3. For model switching, stop only your test process before starting the auto router. Check GET `/v1/models`, POST `/api/models/load` with the chosen ID and confirm status ready. Verify a short answer through the UI or POST `/v1/chat/completions` with that ID, a user message and a small positive max_tokens. The router has no `/health` route (404). Check health during the direct test, or mark it inapplicable if only router mode was requested. Loading can evict the active model.
+4. Report release hash, installation, model and runtime locations, mode, port, browser and API URLs, model IDs, health and load responses, generation result and unresolved issues. Say whether the server is running, how to restart it and how to stop it with Ctrl+C. A model list alone does not verify inference.

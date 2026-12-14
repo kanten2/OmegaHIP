@@ -1,0 +1,1187 @@
+use super::{
+    Engine, PromptCachePool, Result,
+    tokenizer::{Message, Vocabulary},
+};
+use crate::{
+    autoconfig::{RuntimeProfile, ServeOptions, apply_inkling2_env_defaults, autoconfig_enabled},
+    gguf::Model as GgufModel,
+    hip_core::{probe_device, resolve_runtime_bin},
+};
+use axum::{
+    Json, Router,
+    extract::State,
+    http::StatusCode,
+    response::{IntoResponse, Response, Sse, sse::Event},
+    routing::{get, post},
+};
+use futures_util::{StreamExt, stream};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    convert::Infallible,
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+use tokio::sync::{mpsc, oneshot};
+
+const DEFAULT_INKLING_MODEL_ID: &str = "inkling-rust-ud-q4km";
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone)]
+struct ServerState {
+    dense: bool,
+    queue: mpsc::Sender<Job>,
+    model_id: Arc<str>,
+}
+
+#[derive(Deserialize)]
+struct Request {
+    model: String,
+    messages: Vec<Message>,
+    #[serde(default)]
+    stream: bool,
+    #[serde(alias = "max_completion_tokens")]
+    max_tokens: Option<usize>,
+    temperature: Option<f64>,
+    top_p: Option<f64>,
+    seed: Option<i64>,
+    n: Option<usize>,
+    stop: Option<Value>,
+    tool_choice: Option<Value>,
+    stream_options: Option<StreamOptions>,
+    #[serde(default)]
+    chat_template_kwargs: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct StreamOptions {
+    #[serde(default)]
+    include_usage: bool,
+}
+
+struct Job {
+    request: Request,
+    ready: oneshot::Sender<std::result::Result<usize, String>>,
+    parts: mpsc::Sender<Part>,
+    stops: Vec<String>,
+}
+
+enum Part {
+    Text(String),
+    Finished { reason: &'static str, count: usize, timings: GenerationTimings },
+    Usage { count: usize, timings: GenerationTimings },
+    Done,
+    Error(String),
+}
+
+fn error(status: StatusCode, message: &str) -> Response {
+    (
+        status,
+        Json(json!({"error":{"message":message,"code":status.as_u16()}})),
+    )
+        .into_response()
+}
+
+fn usage(prompt: usize, generated: usize) -> Value {
+    json!({"prompt_tokens":prompt,"completion_tokens":generated,"total_tokens":prompt+generated})
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct GenerationTimings {
+    pub(super) cache_n: usize,
+    pub(super) prompt: Duration,
+    pub(super) predicted: Duration,
+    pub(super) first_in_prompt: bool,
+}
+
+impl GenerationTimings {
+    fn to_json(self, input: usize, generated: usize) -> Value {
+        let mut result = json!({"cache_n": self.cache_n});
+        for (phase, count, elapsed) in [
+            ("prompt", input - self.cache_n, self.prompt),
+            ("predicted", generated.saturating_sub(usize::from(self.first_in_prompt)), self.predicted),
+        ] {
+            let seconds = elapsed.as_secs_f64();
+            let ms = seconds * 1000.0;
+            result[format!("{phase}_n")] = json!(count);
+            result[format!("{phase}_ms")] = json!(ms);
+            if count > 0 && seconds > 0.0 {
+                result[format!("{phase}_per_token_ms")] = json!(ms / count as f64);
+                result[format!("{phase}_per_second")] = json!(count as f64 / seconds);
+            }
+        }
+        result
+    }
+}
+
+async fn models(State(state): State<ServerState>) -> Json<Value> {
+    Json(
+        json!({"object":"list","data":[{"id":state.model_id.as_ref(),"object":"model","created":0,"owned_by":"local",
+             "info":{"meta":{"capabilities":{"builtin_tools":false,"usage":true}}}}]}),
+    )
+}
+
+async fn chat(State(state): State<ServerState>, Json(request): Json<Request>) -> Response {
+    if request.model != state.model_id.as_ref() {
+        return error(StatusCode::NOT_FOUND, "Unknown model ID");
+    }
+    let queue = &state.queue;
+    let model_id = state.model_id.clone();
+    if request.temperature.is_some_and(|v| !(0.0..=2.0).contains(&v))
+        || request.top_p.is_some_and(|v| !(0.0..=1.0).contains(&v))
+        || request.n.is_some_and(|v| v != 1)
+    {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Expected temperature in [0, 2], top_p in [0, 1], and n=1",
+        );
+    }
+    if request.max_tokens == Some(0) {
+        return error(StatusCode::BAD_REQUEST, "max_tokens must be positive");
+    }
+    // Open WebUI can provide optional tools even for ordinary text chats.
+    // In auto mode a plain text answer is valid; required or named calls are not supported.
+    if request
+        .tool_choice
+        .as_ref()
+        .is_some_and(|choice| !matches!(choice.as_str(), Some("auto" | "none")))
+    {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Required or named tool calls are unsupported",
+        );
+    }
+    let stops: Vec<String> = match &request.stop {
+        None => Vec::new(),
+        Some(Value::String(s)) => vec![s.clone()],
+        Some(Value::Array(items)) if items.iter().all(Value::is_string) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+        _ => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "stop must be a string or an array of strings",
+            );
+        }
+    }
+    .into_iter()
+    .filter(|s| !s.is_empty())
+    .collect();
+    let streaming = request.stream;
+    let usage_chunk = request.stream_options.as_ref().is_some_and(|v| v.include_usage);
+    let id = format!(
+        "chatcmpl-inkling-{}",
+        NEXT_ID.fetch_add(1, Ordering::Relaxed)
+    );
+    let (ready, prepared) = oneshot::channel();
+    let (parts, mut receiver) = mpsc::channel(8);
+    if queue
+        .try_send(Job {
+            request,
+            ready,
+            parts,
+            stops,
+        })
+        .is_err()
+    {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Inference queue is full or unavailable",
+        );
+    }
+    let prompt_count = match prepared.await {
+        Ok(Ok(count)) => count,
+        Ok(Err(message)) => return error(StatusCode::BAD_REQUEST, &message),
+        Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "Inference worker stopped"),
+    };
+
+    if streaming {
+        let start = chunk(
+            &id,
+            &model_id,
+            json!([{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]),
+        );
+        let events =
+            stream::once(
+                async move { Ok::<_, Infallible>(Event::default().data(start.to_string())) },
+            )
+            .chain(
+                stream::unfold(receiver, |mut rx| async {
+                    rx.recv().await.map(|part| (part, rx))
+                })
+                .map(move |part| {
+                    let data = match part {
+                        Part::Text(text) => chunk(
+                            &id,
+                            &model_id,
+                            json!([{"index":0,"delta":{"content":text},"finish_reason":null}]),
+                        ),
+                        Part::Finished { reason, count, timings } => {
+                            let mut data = chunk(
+                                &id,
+                                &model_id,
+                                json!([{"index":0,"delta":{},"finish_reason":reason}]),
+                            );
+                            if !usage_chunk {
+                                data["timings"] = timings.to_json(prompt_count, count);
+                            }
+                            data
+                        }
+                        Part::Usage { count, timings } => {
+                            let mut data = chunk(&id, &model_id, json!([]));
+                            data["usage"] = usage(prompt_count, count);
+                            data["timings"] = timings.to_json(prompt_count, count);
+                            data
+                        }
+                        Part::Done => return Ok(Event::default().data("[DONE]")),
+                        Part::Error(message) => json!({"error":{"message":message,"code":500}}),
+                    };
+                    Ok(Event::default().data(data.to_string()))
+                }),
+            );
+        // An idle HTTP/1 SSE response may not notice RST until the next write.
+        // Keep comments out of the token stream and poll closure between batches.
+        let heartbeat = if state.dense {
+            axum::response::sse::KeepAlive::new().interval(Duration::from_millis(150))
+        } else { Default::default() };
+        return Sse::new(events)
+            .keep_alive(heartbeat)
+            .into_response();
+    }
+
+    let mut content = String::new();
+    while let Some(part) = receiver.recv().await {
+        match part {
+            Part::Text(text) => content.push_str(&text),
+            Part::Finished { reason, count, timings } => {
+                return Json(json!({
+                    "id":id,"object":"chat.completion","created":0,"model":model_id.as_ref(),
+                    "choices":[{"index":0,"message":{"role":"assistant","content":content},"finish_reason":reason}],
+                    "usage":usage(prompt_count,count),"timings":timings.to_json(prompt_count,count)
+                }))
+                .into_response();
+            }
+            Part::Error(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, &message),
+            _ => {}
+        }
+    }
+    error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Inference ended before the completion",
+    )
+}
+
+fn chunk(id: &str, model_id: &str, choices: Value) -> Value {
+    json!({"id":id,"object":"chat.completion.chunk","created":0,"model":model_id,"choices":choices})
+}
+
+// Keep incomplete UTF-8 sequences for the next token. Replace invalid complete sequences.
+fn take_text(pending: &mut Vec<u8>, finished: bool) -> String {
+    let mut end = 0;
+    while end < pending.len() {
+        match std::str::from_utf8(&pending[end..]) {
+            Ok(_) => {
+                end = pending.len();
+                break;
+            }
+            Err(e) => {
+                end += e.valid_up_to();
+                match e.error_len() {
+                    Some(len) => end += len,
+                    None if finished => {
+                        end = pending.len();
+                        break;
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+    let text = String::from_utf8_lossy(&pending[..end]).into_owned();
+    pending.drain(..end);
+    text
+}
+
+// Emit only text that cannot become part of a stop string on the next token.
+fn filter_stop(buffer: &mut String, stops: &[String], text: String, finished: bool) -> (String, bool) {
+    if stops.is_empty() {
+        return (text, false);
+    }
+    buffer.push_str(&text);
+    if let Some(pos) = stops.iter().filter_map(|stop| buffer.find(stop)).min() {
+        buffer.truncate(pos);
+        return (std::mem::take(buffer), true);
+    }
+    let keep = if finished {
+        0
+    } else {
+        stops
+            .iter()
+            .flat_map(|s| s.char_indices().skip(1).map(move |(i, _)| &s[..i]))
+            .filter(|prefix| buffer.ends_with(prefix))
+            .map(str::len)
+            .max()
+            .unwrap_or(0)
+    };
+    let safe = buffer.len() - keep;
+    (buffer.drain(..safe).collect(), false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{filter_stop, take_text};
+
+    #[test]
+    fn stop_spans_thinking_echo_and_split_japanese() {
+        let mut pending = Vec::new();
+        let mut held = String::new();
+        let stops = vec!["<think>富士".to_owned()];
+        assert_eq!(filter_stop(&mut held, &stops, "<think>".into(), false), (String::new(), false));
+        for (i, &b) in "富士".as_bytes().iter().enumerate() {
+            pending.push(b);
+            let text = take_text(&mut pending, false);
+            assert_eq!(filter_stop(&mut held, &stops, text, false), (String::new(), i==5));
+        }
+    }
+
+    #[tokio::test]
+    async fn serves_embedded_chat_and_existing_endpoints() {
+        use super::*;
+        let (tx, _rx) = mpsc::channel::<Job>(1);
+        let app = routes(ServerState { dense: false, queue: tx, model_id: Arc::from("test") });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for (path, mime) in [("/", "text/html"), ("/assets/chat.css", "text/css"),
+                             ("/assets/chat.js", "text/javascript")] {
+            let response = client.get(format!("{base}{path}")).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["content-type"], format!("{mime}; charset=utf-8"));
+            assert!(response.headers()["content-security-policy"].to_str().unwrap().contains("connect-src 'self'"));
+            let source = response.text().await.unwrap();
+            assert!(!source.contains("https://") && !source.contains("http://"));
+            assert!(!source.contains("innerHTML") && !source.contains("insertAdjacentHTML"));
+            if path == "/" {
+                assert!(source.contains("/assets/chat.js") && source.contains("/assets/chat.css"));
+            }
+        }
+        let health: Value = client.get(format!("{base}/health")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(health, json!({"status":"ok"}));
+        let list: Value = client.get(format!("{base}/v1/models")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(list["data"][0]["id"], "test");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn returns_timings_in_json_and_requested_usage_chunk() {
+        use super::*;
+        for (stream, include_usage) in [(false, false), (true, true), (true, false)] {
+            let (tx, mut rx) = mpsc::channel::<Job>(1);
+            let request = json!({
+                "model": DEFAULT_INKLING_MODEL_ID, "messages": [], "stream": stream,
+                "stream_options": {"include_usage": include_usage}
+            });
+            tokio::spawn(async move {
+                let job = rx.recv().await.unwrap();
+                let timings = GenerationTimings {
+                    first_in_prompt: false,
+                    cache_n: 8,
+                    prompt: Duration::from_millis(10),
+                    predicted: Duration::from_millis(100),
+                };
+                job.ready.send(Ok(10)).unwrap();
+                job.parts.send(Part::Text("応答".into())).await.unwrap();
+                job.parts
+                    .send(Part::Finished {
+                        reason: "length",
+                        count: 4,
+                        timings,
+                    })
+                    .await
+                    .unwrap();
+                if stream {
+                    if include_usage {
+                        job.parts.send(Part::Usage { count: 4, timings }).await.unwrap();
+                    }
+                    job.parts.send(Part::Done).await.unwrap();
+                }
+            });
+            let state = ServerState {
+                dense: false,
+                queue: tx,
+                model_id: Arc::from(DEFAULT_INKLING_MODEL_ID),
+            };
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, routes(state)).await.unwrap() });
+            let response = reqwest::Client::builder().no_proxy().build().unwrap()
+                .post(url).json(&request).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = response.bytes().await.unwrap();
+            server.abort();
+            let frame: Value = if stream {
+                let lines = std::str::from_utf8(&body).unwrap();
+                assert!(lines.contains("応答"));
+                let mut events = lines.lines().filter_map(|line| line.strip_prefix("data: "));
+                assert_eq!(events.next_back(), Some("[DONE]"));
+                let final_frame: Value = serde_json::from_str(events.last().unwrap()).unwrap();
+                if !include_usage {
+                    assert!(final_frame.get("usage").is_none());
+                    assert_eq!(final_frame["choices"][0]["finish_reason"], "length");
+                } else {
+                    assert_eq!(final_frame["choices"], json!([]));
+                }
+                final_frame
+            } else {
+                let data: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(data["choices"][0]["message"]["content"], "応答");
+                data
+            };
+            if !stream || include_usage {
+                assert_eq!(frame["usage"], json!({"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}));
+            }
+            assert_eq!(
+                frame["timings"],
+                json!({"cache_n":8, "prompt_n":2, "prompt_ms":10.0,
+                "prompt_per_second":200.0, "prompt_per_token_ms":5.0, "predicted_n":4,
+                "predicted_ms":100.0, "predicted_per_second":40.0, "predicted_per_token_ms":25.0})
+            );
+        }
+    }
+
+    #[test]
+    fn holds_partial_stops_and_releases_unmatched_text() {
+        let stops = ["東京駅".to_owned(), "東京都".to_owned()];
+        let mut buffer = String::new();
+        for (text, finished, want, matched) in [
+            ("行先は東", false, "行先は", false),
+            ("北か東京", false, "東北か", false),
+            ("駅です", false, "", true),
+            ("東京", true, "東京", false),
+        ] {
+            assert_eq!(
+                super::filter_stop(&mut buffer, &stops, text.to_owned(), finished),
+                (want.to_owned(), matched)
+            );
+        }
+    }
+
+    #[test]
+    fn emits_only_complete_utf8_until_generation_ends() {
+        let mut pending = vec![b'A', 0xe7, 0x8c];
+        assert_eq!(take_text(&mut pending, false), "A");
+        pending.extend_from_slice(&[0xab, 0xff, 0xe7]);
+        assert_eq!(take_text(&mut pending, false), "猫\u{FFFD}");
+        assert_eq!(take_text(&mut pending, true), "\u{FFFD}");
+        assert!(pending.is_empty());
+    }
+}
+
+fn generation_limit(context: usize, prompt: usize, requested: Option<usize>, strict: bool) -> std::result::Result<usize, String> {
+    if prompt >= context {
+        return Err(format!("chat prompt ({prompt} tokens) exceeds the {context}-token context"));
+    }
+    let room = context - prompt;
+    if strict && requested.is_some_and(|n| n > room) {
+        return Err(format!("chat prompt and max_tokens exceed the {context}-token context ({room} tokens available)"));
+    }
+    Ok(requested.unwrap_or(room).min(room))
+}
+
+#[test]
+fn generation_uses_remaining_context() {
+    for (ctx, strict) in [(4096, false), (2048, false), (4096, true)] {
+        assert_eq!(generation_limit(ctx, 30, None, strict), Ok(ctx - 30));
+        assert_eq!(generation_limit(ctx, ctx - 1, None, strict), Ok(1));
+        assert!(generation_limit(ctx, ctx, None, strict).is_err());
+        assert_eq!(generation_limit(ctx, 30, Some(16), strict), Ok(16));
+        assert_eq!(generation_limit(ctx, ctx - 1, Some(512), strict).is_err(), strict);
+    }
+}
+
+fn infer(
+    engine: &mut Engine,
+    cache: &mut PromptCachePool,
+    vocab: &Vocabulary,
+    end_tokens: &[usize],
+    job: Job,
+) -> Result<()> {
+    let prompt = match vocab.chat_prompt(&job.request.messages) {
+        Ok(prompt) => prompt,
+        Err(e) => {
+            let _ = job.ready.send(Err(e.to_string()));
+            return Ok(());
+        }
+    };
+    let max = match generation_limit(engine.context, prompt.len(), job.request.max_tokens, false) {
+        Ok(n) => n,
+        Err(message) => {
+            let _ = job.ready.send(Err(message));
+            return Ok(());
+        }
+    };
+    if job.ready.send(Ok(prompt.len())).is_err() {
+        return Ok(());
+    }
+    let mut pending = Vec::new();
+    let mut count = 0;
+    let mut withheld = String::new();
+    let mut matched = false;
+    let mut sampler = super::Sampler::new(
+        job.request.temperature.unwrap_or(0.),
+        job.request.top_p.unwrap_or(1.),
+        job.request.seed,
+    );
+    let emit = |part| job.parts.blocking_send(part).is_ok();
+    let mut timings = GenerationTimings::default();
+    let finish = engine.generate_chat(
+        cache,
+        prompt,
+        max,
+        end_tokens,
+        &mut sampler,
+        &mut timings,
+        || job.parts.is_closed(),
+        |id| {
+            count += 1;
+            if !end_tokens.contains(&id) {
+                vocab.append_piece(id, &mut pending)?;
+            }
+            let text = take_text(&mut pending, false);
+            let (safe, stop) = filter_stop(&mut withheld, &job.stops, text, false);
+            matched = stop;
+            Ok((safe.is_empty() || emit(Part::Text(safe))) && !stop)
+        },
+    )?;
+    if finish.is_some() || matched {
+        let (text, last_stop) = if matched {
+            (String::new(), false)
+        } else {
+            filter_stop(
+                &mut withheld,
+                &job.stops,
+                take_text(&mut pending, true),
+                true,
+            )
+        };
+        if !text.is_empty() && !emit(Part::Text(text)) {
+            return Ok(());
+        }
+        let reason = if finish == Some("eog") || matched || last_stop {
+            "stop"
+        } else {
+            "length"
+        };
+        if emit(Part::Finished { reason, count, timings }) && job.request.stream {
+            if job.request.stream_options.is_some_and(|v| v.include_usage) {
+                emit(Part::Usage { count, timings });
+            }
+            emit(Part::Done);
+        }
+    }
+    Ok(())
+}
+
+pub async fn serve_auto() -> Result<()> {
+    let args = std::env::args_os().skip(2).collect::<Vec<_>>();
+    let (opts, address, open) = parse_serve(&args)?;
+    serve_with_options(opts, address, true, open).await
+}
+
+fn parse_serve(args: &[std::ffi::OsString]) -> Result<(ServeOptions, SocketAddr, bool)> {
+    let mut open = false;
+    if args.is_empty() {
+        return Err("Usage: omega-hip.exe serve <model.gguf> [--listen 127.0.0.1:19488] [--model-id <id>] [--ctx <n|auto>] [--draft <draft.gguf>] [--runtime-bin <dir>] [--cpu] [--open]".into());
+    }
+    let mut model_path: Option<PathBuf> = None;
+    let mut runtime_bin: Option<PathBuf> = None;
+    let mut draft_path: Option<PathBuf> = None;
+    let mut context_override: Option<usize> = None;
+    let mut model_id: Option<String> = None;
+    let mut address: SocketAddr = "127.0.0.1:19488".parse()?;
+    let mut cpu_only = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].to_string_lossy();
+        match arg.as_ref() {
+            "--open" => { open = true; i += 1; }
+            "--cpu" => {
+                cpu_only = true;
+                i += 1;
+            }
+            "--listen" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .and_then(|s| s.to_str())
+                    .ok_or("--listen requires host:port")?;
+                address = v.parse()?;
+                i += 1;
+            }
+            "--model-id" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .and_then(|s| s.to_str())
+                    .ok_or("--model-id requires a value")?;
+                model_id = Some(v.to_owned());
+                i += 1;
+            }
+            "--ctx" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .and_then(|s| s.to_str())
+                    .ok_or("--ctx requires a number or auto")?;
+                if v != "auto" {
+                    context_override = Some(v.parse()?);
+                }
+                i += 1;
+            }
+            "--draft" => {
+                i += 1;
+                let v = args.get(i).ok_or("--draft requires a GGUF path")?;
+                draft_path = Some(PathBuf::from(v));
+                i += 1;
+            }
+            "--runtime-bin" => {
+                i += 1;
+                let v = args.get(i).ok_or("--runtime-bin requires a directory")?;
+                runtime_bin = Some(PathBuf::from(v));
+                i += 1;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("Unknown serve option: {other}").into());
+            }
+            _ => {
+                if model_path.is_some() {
+                    return Err("Only one <model.gguf> positional argument is expected".into());
+                }
+                model_path = Some(PathBuf::from(&args[i]));
+                i += 1;
+            }
+        }
+    }
+    let model_path = model_path.ok_or("Missing <model.gguf> path")?;
+    let opts = ServeOptions {
+        model_path,
+        runtime_bin,
+        draft_path,
+        context_override,
+        model_id,
+        cpu_only,
+    };
+    Ok((opts, address, open))
+}
+
+#[test]
+fn serve_open_is_opt_in() {
+    let parse = |args: &[&str]| parse_serve(&args.iter().map(std::ffi::OsString::from).collect::<Vec<_>>());
+    assert!(!parse(&["a.gguf"]).unwrap().2);
+    let (opts, addr, open) = parse(&["--open", "a b.gguf", "--listen", "[::1]:0", "--draft", "d.gguf"]).unwrap();
+    assert!(open && addr.port() == 0);
+    assert_eq!(opts.draft_path, Some(PathBuf::from("d.gguf")));
+    assert!(parse(&["--open"]).is_err());
+    assert!(parse(&["a.gguf", "--open=true"]).is_err());
+    assert!(!parse(&["a.gguf", "--model-id", "--open"]).unwrap().2);
+}
+
+pub async fn serve() -> Result<()> {
+    let mut args = std::env::args_os().skip(2).collect::<Vec<_>>();
+    let cpu_only = args.first().is_some_and(|a| a == "--cpu");
+    if cpu_only {
+        args.remove(0);
+    }
+    let [bin, model, address] = args.as_slice() else {
+        return Err("serve-inkling [--cpu] <runtime-bin> <GGUF> <loopback-host:port>".into());
+    };
+    let address: SocketAddr = address.to_str().ok_or("invalid listen address")?.parse()?;
+    let opts = ServeOptions {
+        model_path: PathBuf::from(model),
+        runtime_bin: Some(PathBuf::from(bin)),
+        draft_path: None,
+        context_override: None,
+        model_id: Some(DEFAULT_INKLING_MODEL_ID.to_owned()),
+        cpu_only,
+    };
+    let run_autoconfig = std::env::var("INKLING_AUTOCONFIG").as_deref() == Ok("1");
+    serve_with_options(opts, address, run_autoconfig, false).await
+}
+
+async fn serve_with_options(
+    mut opts: ServeOptions,
+    address: SocketAddr,
+    enable_autoconfig: bool,
+    open: bool,
+) -> Result<()> {
+    if !address.ip().is_loopback() {
+        return Err("serve requires a loopback address".into());
+    }
+    let bin = resolve_runtime_bin(opts.runtime_bin.as_deref())?;
+    let model = opts.model_path.clone();
+    let hip = !opts.cpu_only;
+    let (model_id, vocab_size, architecture, chat_template, qwen_context, _hip_keepalive): (
+        Arc<str>,
+        usize,
+        String,
+        Option<String>,
+        usize,
+        Option<libloading::os::windows::Library>,
+    ) = {
+        let gguf = GgufModel::open_any(&model)?;
+        let vocab_size = gguf.vocab_size();
+        let architecture = gguf.architecture().to_owned();
+        let chat_template = gguf.chat_template().map(str::to_owned);
+        let mut hip_keepalive = None;
+        let mut qwen_context = opts.context_override.unwrap_or(if architecture=="qwen4exp" {4096} else {8192});
+        let model_id = if enable_autoconfig && autoconfig_enabled() {
+            let device = if hip {
+                let (info, lib) = probe_device(&bin)?;
+                crate::autoconfig::apply_safety(&info);
+                hip_keepalive = Some(lib);
+                Some(info)
+            } else {
+                None
+            };
+            let profile = RuntimeProfile::detect(device.as_ref(), &gguf, &opts)?;
+            match profile.architecture.as_str() {
+                "inkling2_loop" => {
+                    if let Some(dev) = device.as_ref() {
+                        apply_inkling2_env_defaults(&profile, dev);
+                    }
+                }
+                "qwen4exp" => { qwen_context=profile.context_length; }
+                "qwen35moe" | "qwen35" => {
+                    if !hip {
+                        return Err("Qwen requires a HIP GPU (--cpu is not supported)".into());
+                    }
+                    qwen_context = profile.context_length;
+                    if architecture == "qwen35" {
+                        opts.draft_path=profile.draft_path;
+                        if device.as_ref().is_some_and(|d| d.name.eq_ignore_ascii_case("AMD Radeon RX 7900 XTX")) {
+                            crate::autoconfig::apply_qwen_dense_defaults();
+                            eprintln!("QWEN35_DENSE_WMMA={}", std::env::var("QWEN35_DENSE_WMMA").unwrap_or_default());
+                        }
+                    }
+                    if let Some(dev) = device.as_ref() {
+                        eprintln!(
+                            "AUTOCONFIG arch={architecture} gpu=\"{}\" (gfx{}.{}) ctx={} cache_slots=4 gpu_sample=1 graph=1",
+                            dev.name, dev.major, dev.minor, qwen_context
+                        );
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "Architecture '{}' is parsed by GGUF loader (vocab={}), but execution kernels are not implemented yet",
+                        other, vocab_size
+                    )
+                    .into());
+                }
+            }
+            Arc::from(profile.model_id)
+        } else {
+            Arc::from(
+                opts.model_id
+                    .unwrap_or_else(|| if architecture.starts_with("qwen") { architecture.clone() } else { DEFAULT_INKLING_MODEL_ID.to_owned() }),
+            )
+        };
+        (model_id, vocab_size, architecture, chat_template, qwen_context, hip_keepalive)
+    };
+    let listener = tokio::net::TcpListener::bind(address).await?;
+    if address.port() == 0 && std::env::var_os("ROCM_ROUTER_REPORT_PORT").is_some() {
+        println!("{}", listener.local_addr()?.port());
+    }
+    let (sender, mut receiver) = mpsc::channel::<Job>(8);
+    let (ready, loaded) = oneshot::channel();
+    if architecture == "qwen35" && (!hip || qwen_context < 2) {
+        return Err("Qwen Dense requires HIP and --ctx >= 2".into());
+    }
+    if architecture == "qwen4exp" {
+        if !hip || opts.draft_path.is_some() {
+            return Err("qwen4exp requires HIP and does not support a draft".into());
+        }
+        if !(2..=4096).contains(&qwen_context) {
+            return Err("Qwen4 currently supports --ctx 2..4096".into());
+        }
+    }
+    if matches!(architecture.as_str(), "qwen35moe" | "qwen35" | "qwen4exp") {
+        let dense = architecture == "qwen35";
+        std::thread::Builder::new()
+            .name("qwen-inference".into())
+            .spawn(move || {
+                if architecture == "qwen4exp" {
+                    run_qwen4_worker(bin, model, qwen_context, receiver, ready)
+                } else {
+                    run_qwen_worker(bin, model, opts.draft_path, qwen_context, vocab_size, architecture, chat_template, receiver, ready)
+                }
+            })?;
+        loaded
+            .await?
+            .map_err(|message: String| std::io::Error::other(message))?;
+        let state = ServerState { dense, queue: sender, model_id };
+        return listen(listener, state, open).await;
+    }
+    std::thread::Builder::new()
+        .name("inkling-inference".into())
+        .spawn(move || {
+            let startup = || -> Result<_> {
+                let t0 = std::time::Instant::now();
+                let timing = std::env::var_os("INKLING_STARTUP_TIMING").is_some();
+                let fast = crate::hip::fast_startup_enabled();
+                let vocab_bg = if fast {
+                    let ctx = super::configured_context()?;
+                    let v_bin = bin.clone();
+                    let v_model = model.clone();
+                    let v_arch = architecture.clone();
+                    let v_tmpl = chat_template.clone();
+                    Some(std::thread::spawn(move || {
+                        let vt0 = std::time::Instant::now();
+                        let res = Vocabulary::load(&v_bin, &v_model, ctx, vocab_size, v_arch, v_tmpl)
+                            .map_err(|e| e.to_string());
+                        (res, vt0.elapsed())
+                    }))
+                } else {
+                    None
+                };
+                let mut engine = Engine::load(&bin, &model, hip)?;
+                let t_engine = t0.elapsed();
+                let t_draft0 = std::time::Instant::now();
+                if fast {
+                    engine.preload_draft()?;
+                }
+                let t_draft = t_draft0.elapsed();
+                engine.decode_logits_dump = std::env::var_os("INKLING_DECODE_LOGITS_DUMP")
+                    .map(std::fs::File::create)
+                    .transpose()?;
+                let end_tokens = engine.m.end_tokens()?;
+                let t_vocab0 = std::time::Instant::now();
+                let (vocab, vocab_bg_ms) = if let Some(handle) = vocab_bg {
+                    let (res, bg_elapsed) =
+                        handle.join().map_err(|_| "vocabulary loader thread panicked")?;
+                    (
+                        res.map_err(std::io::Error::other)?,
+                        bg_elapsed.as_secs_f64() * 1000.0,
+                    )
+                } else {
+                    let v = Vocabulary::load(
+                        &bin,
+                        &model,
+                        engine.context,
+                        vocab_size,
+                        architecture,
+                        chat_template,
+                    )?;
+                    (v, t_vocab0.elapsed().as_secs_f64() * 1000.0)
+                };
+                let t_vocab_wait = t_vocab0.elapsed();
+                if timing {
+                    eprintln!(
+                        "STARTUP_SERVER engine_ms={:.2} draft_ms={:.2} vocab_wait_ms={:.2} vocab_bg_ms={:.2} total_ms={:.2}",
+                        t_engine.as_secs_f64() * 1000.0,
+                        t_draft.as_secs_f64() * 1000.0,
+                        t_vocab_wait.as_secs_f64() * 1000.0,
+                        vocab_bg_ms,
+                        t0.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+                let cache_pool = PromptCachePool::configured()?;
+                Ok((engine, end_tokens, vocab, cache_pool))
+            };
+            let (mut engine, end_tokens, vocab, mut cache) = match startup() {
+                Ok(state) => state,
+                Err(e) => {
+                    let _ = ready.send(Err(e.to_string()));
+                    return;
+                }
+            };
+            if ready.send(Ok(())).is_err() {
+                return;
+            }
+            while let Some(job) = receiver.blocking_recv() {
+                if job.parts.is_closed() {
+                    continue;
+                }
+                let parts = job.parts.clone();
+                if let Err(e) = infer(&mut engine, &mut cache, &vocab, &end_tokens, job) {
+                    eprintln!("Inkling inference failed: {e}");
+                    let _ = parts.blocking_send(Part::Error(e.to_string()));
+                }
+            }
+        })?;
+    loaded
+        .await?
+        .map_err(|message: String| std::io::Error::other(message))?;
+    let state = ServerState {
+        dense: false,
+        queue: sender,
+        model_id,
+    };
+    listen(listener, state, open).await
+}
+
+fn routes(state: ServerState) -> Router {
+    Router::new()
+        .route("/health", get(|| async { Json(json!({"status":"ok"})) }))
+        .route("/v1/models", get(models))
+        .route("/v1/chat/completions", post(chat))
+        .with_state(state)
+        .merge(crate::web_ui::routes())
+}
+
+async fn listen(listener: tokio::net::TcpListener, state: ServerState, open: bool) -> Result<()> {
+    eprintln!("OmegaHIP listening on http://{}/v1", listener.local_addr()?);
+    let addr = listener.local_addr()?;
+    crate::web_ui::announce(addr, open);
+    axum::serve(listener, routes(state)).await?;
+    Ok(())
+}
+
+enum QwenWorker<'a,'b> {
+    Q35(&'a mut crate::qwen35::Qwen35Engine),
+    Q4(&'a mut crate::qwen4::forward::Generate<'b>, usize),
+}
+
+fn infer_qwen(
+    engine: QwenWorker<'_, '_>,
+    vocab: &Vocabulary,
+    end_tokens: &[usize],
+    job: Job,
+) -> Result<()> {
+    let (context, q4) = match &engine {
+        QwenWorker::Q35(e) => (e.context, false),
+        QwenWorker::Q4(_, limit) => (*limit, true),
+    };
+    if q4 && job.request.chat_template_kwargs.as_ref().is_some_and(|v| {
+        !v.is_object() || v.get("enable_thinking").is_some_and(|x| !x.is_boolean() && !x.is_null())
+    }) {
+        let _ = job.ready.send(Err("chat_template_kwargs.enable_thinking must be boolean or null".into()));
+        return Ok(());
+    }
+    let think_req = job
+        .request
+        .chat_template_kwargs
+        .as_ref()
+        .and_then(|v| v.get("enable_thinking"))
+        .and_then(Value::as_bool);
+    let (prompt, checkpoint) = match vocab.chat_prompt_ex(&job.request.messages, think_req) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = job.ready.send(Err(e.to_string()));
+            return Ok(());
+        }
+    };
+    let max = match generation_limit(context, prompt.len(), job.request.max_tokens, q4) {
+        Ok(n) => n,
+        Err(message) => {
+            let _ = job.ready.send(Err(message));
+            return Ok(());
+        }
+    };
+    if job.ready.send(Ok(prompt.len())).is_err() {
+        return Ok(());
+    }
+    let emit = |part| job.parts.blocking_send(part).is_ok();
+    // The prompt already opens `<think>\n`; echo it so OpenAI-style UIs render the reasoning block.
+    let thinking_on = checkpoint.is_some()
+        && think_req.unwrap_or(std::env::var("INKLING_DEFAULT_THINKING").as_deref() != Ok("0"));
+    let mut pending = Vec::new();
+    let mut count = 0;
+    let mut withheld = String::new();
+    let mut matched = false;
+    if thinking_on {
+        // The opening tag belongs to the prompt, not the generated token count.
+        // Hold a partial stop even if it straddles the tag and the first token.
+        if q4 {
+            let (safe, stop) = filter_stop(&mut withheld, &job.stops, "<think>".into(), false);
+            if !safe.is_empty() && !emit(Part::Text(safe)) { return Ok(()); }
+            if stop {
+                let timings = GenerationTimings::default();
+                if emit(Part::Finished { reason: "stop", count, timings }) && job.request.stream {
+                    if job.request.stream_options.as_ref().is_some_and(|v| v.include_usage) {
+                        emit(Part::Usage { count, timings });
+                    }
+                    emit(Part::Done);
+                }
+                return Ok(());
+            }
+        } else if !emit(Part::Text("<think>\n".into())) {
+            return Ok(());
+        }
+    }
+    let mut sampler = super::Sampler::new(
+        job.request.temperature.unwrap_or(0.),
+        job.request.top_p.unwrap_or(1.),
+        job.request.seed,
+    );
+    let mut stats = crate::qwen35::GenStats {
+        cache_n: 0,
+        prompt: Duration::ZERO,
+        predicted: Duration::ZERO,
+    };
+    let mut trace=std::env::var("QWEN_SAMPLE_TRACE").ok().filter(|v|v=="1").map(|_| Vec::new());
+    let mut emit_id = |id: usize| -> Result<bool> {
+            count += 1;
+            if let Some(ids)=&mut trace { ids.push(id); }
+            if !end_tokens.contains(&id) {
+                vocab.append_piece(id, &mut pending)?;
+            }
+            let text = take_text(&mut pending, false);
+            let (safe, stop) = filter_stop(&mut withheld, &job.stops, text, false);
+            matched = stop;
+            Ok((safe.is_empty() || emit(Part::Text(safe))) && !stop)
+    };
+    let finish = match engine {
+        QwenWorker::Q35(e) => e.generate(
+            &prompt, checkpoint, max, end_tokens, &mut sampler, &mut stats,
+            || job.parts.is_closed(), emit_id,
+        )?,
+        QwenWorker::Q4(generate, _) => {
+            let ids = prompt.iter().map(|&v| u32::try_from(v)).collect::<std::result::Result<Vec<_>,_>>()?;
+            let result = generate(ids, max, &mut sampler, &mut |token| {
+                if job.parts.is_closed() { return Ok(false); }
+                if let Some(id) = token { emit_id(id) } else { Ok(true) }
+            })?;
+            if result.finish == "cancelled" && !matched {
+                eprintln!("QWEN4_DISCONNECT emitted={count} prompt_ms={:.2} decode_ms={:.2}",
+                          result.prompt.as_secs_f64()*1000., result.decode.as_secs_f64()*1000.);
+            }
+            stats.cache_n = result.cache_n;
+            stats.prompt = result.prompt;
+            stats.predicted = result.decode;
+            (result.finish != "cancelled").then_some(result.finish)
+        }
+    };
+    if let Some(ids)=trace { eprintln!("QWEN_SAMPLE_IDS {ids:?}"); }
+    let timings = GenerationTimings {
+        // Both Qwen engines select the first ID before starting the decode timer.
+        first_in_prompt: true,
+        cache_n: stats.cache_n,
+        prompt: stats.prompt,
+        predicted: stats.predicted,
+    };
+    if finish.is_some() || matched {
+        let (text, last_stop) = if matched {
+            (String::new(), false)
+        } else {
+            filter_stop(&mut withheld, &job.stops, take_text(&mut pending, true), true)
+        };
+        if !text.is_empty() && !emit(Part::Text(text)) {
+            return Ok(());
+        }
+        let reason = if finish == Some("eog") || matched || last_stop { "stop" } else { "length" };
+        if emit(Part::Finished { reason, count, timings }) && job.request.stream {
+            if job.request.stream_options.is_some_and(|v| v.include_usage) {
+                emit(Part::Usage { count, timings });
+            }
+            emit(Part::Done);
+        }
+    }
+    Ok(())
+}
+
+/// Inference worker loop for Qwen Dense and MoE GGUFs (native HIP engine + llama.dll vocabulary).
+#[allow(clippy::too_many_arguments)]
+fn run_qwen_worker(
+    bin: PathBuf,
+    model: PathBuf,
+    draft: Option<PathBuf>,
+    context: usize,
+    vocab_size: usize,
+    architecture: String,
+    chat_template: Option<String>,
+    mut receiver: mpsc::Receiver<Job>,
+    ready: oneshot::Sender<std::result::Result<(), String>>,
+) {
+    let startup = || -> Result<_> {
+        let t0 = std::time::Instant::now();
+        let v_bin = bin.clone();
+        let v_model = model.clone();
+        let vocab_bg = std::thread::spawn(move || {
+            Vocabulary::load(&v_bin, &v_model, context, vocab_size, architecture, chat_template)
+                .map_err(|e| e.to_string())
+        });
+        let mut engine = crate::qwen35::Qwen35Engine::load(&bin, &model, context, 4)?;
+        if let Some(path)=draft { engine.preload_dflash(&model,&path)?; }
+        if std::env::var("QWEN_SAMPLE_CHECK").as_deref()==Ok("1"){engine.check_sampling()?;}
+        let end_tokens = GgufModel::open_any(&model)?.end_tokens()?;
+        let vocab = vocab_bg
+            .join()
+            .map_err(|_| "vocabulary loader thread panicked")?
+            .map_err(std::io::Error::other)?;
+        eprintln!(
+            "STARTUP_QWEN35 engine_ms={:.1} total_ms={:.1}",
+            engine.load_ms,
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+        Ok((engine, end_tokens, vocab))
+    };
+    let (mut engine, end_tokens, vocab) = match startup() {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = ready.send(Err(e.to_string()));
+            return;
+        }
+    };
+    if ready.send(Ok(())).is_err() {
+        return;
+    }
+    while let Some(job) = receiver.blocking_recv() {
+        if job.parts.is_closed() {
+            continue;
+        }
+        let parts = job.parts.clone();
+        if let Err(e) = infer_qwen(QwenWorker::Q35(&mut engine), &vocab, &end_tokens, job) {
+            engine.invalidate_session();
+            eprintln!("Qwen35 inference failed: {e}");
+            let _ = parts.blocking_send(Part::Error(e.to_string()));
+        }
+    }
+}
+
+
+fn run_qwen4_worker(
+    bin: PathBuf,
+    model: PathBuf,
+    context: usize,
+    mut receiver: mpsc::Receiver<Job>,
+    ready: oneshot::Sender<std::result::Result<(), String>>,
+) {
+    let mut ready = Some(ready);
+    let run = || -> Result<()> {
+        let boot = std::time::Instant::now();
+        let name = model.file_name().and_then(|v| v.to_str())
+            .and_then(|s| s.strip_suffix("-00001-of-00002.gguf"))
+            .ok_or("Qwen4 requires the first -00001-of-00002.gguf shard")?;
+        let second = model.with_file_name(format!("{name}-00002-of-00002.gguf"));
+        let first = GgufModel::open_any(&model)?;
+        let ends = first.end_tokens()?;
+        let vocab = Vocabulary::load(&bin, &model, context, first.vocab_size(),
+            first.architecture().to_owned(), first.chat_template().map(str::to_owned))?;
+        drop(first);
+        crate::qwen4::forward::with_engine(bin, &[model, second], context, true, boot, |generate| {
+            eprintln!("STARTUP_QWEN4 ctx={context} total_ms={:.1}", boot.elapsed().as_secs_f64()*1000.);
+            if ready.take().unwrap().send(Ok(())).is_err() { return Ok(()); }
+            while let Some(job) = receiver.blocking_recv() {
+                if job.parts.is_closed() { continue; }
+                let parts = job.parts.clone();
+                if let Err(e) = infer_qwen(QwenWorker::Q4(generate, context), &vocab, &ends, job) {
+                    eprintln!("Qwen4 inference failed: {e}");
+                    let _ = parts.blocking_send(Part::Error(e.to_string()));
+                }
+            }
+            Ok(())
+        })
+    };
+    if let Err(e) = run() {
+        if let Some(tx) = ready { let _ = tx.send(Err(e.to_string())); }
+        else { eprintln!("Qwen4 worker failed: {e}"); }
+    }
+}

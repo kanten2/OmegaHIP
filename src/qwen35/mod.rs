@@ -1,0 +1,1679 @@
+//! Native RDNA3 HIP inference for Qwen 3.5 / 3.6 hybrid MoE GGUFs (`general.architecture = qwen35moe`).
+//!
+//! Layer schedule: `(il + 1) % full_attention_interval != 0` → Gated DeltaNet, otherwise Gated full GQA.
+//! Every layer is followed by a 256-expert top-8 MoE plus a sigmoid-gated shared expert.
+pub(crate) mod hip_ctx;
+
+use crate::gguf::Model as GgufModel;
+use hip_ctx::{CapturedGraph, DecodeControl, DeviceBuffer, PinnedBox, QwenHip, Result};
+use std::{
+    ffi::c_void,
+    path::Path,
+    time::{Duration, Instant},
+};
+
+const MAX_BATCH: usize = 64;
+const DECODE_SPLITS: u32 = 16;
+const SAMPLE_BLOCKS: usize = 128;
+const SAMPLE_TOP: usize = SAMPLE_BLOCKS * 8;
+const Q8_BLOCK_BYTES: usize = 40;
+
+#[derive(Clone, Copy)]
+struct Dims {
+    n_embd: usize,
+    vocab: usize,
+    n_layer: usize,
+    interval: usize,
+    eps: f32,
+    // DeltaNet
+    h_k: usize,
+    h_v: usize,
+    s: usize,
+    key_dim: usize,
+    val_dim: usize,
+    conv_dim: usize,
+    // GQA
+    n_head: usize,
+    n_head_kv: usize,
+    head_dim: usize,
+    rope_dim: usize,
+    freq_base: f32,
+    // MoE
+    n_expert: usize,
+    top_k: usize,
+    ffn: usize,
+    ffn_sh: usize,
+}
+
+impl Dims {
+    fn from_gguf(m: &GgufModel) -> Result<Self> {
+        let get = |k: &str| -> Result<usize> {
+            m.meta_u64(k)
+                .map(|v| v as usize)
+                .ok_or_else(|| format!("qwen35moe: missing metadata {k}").into())
+        };
+        let dense = m.architecture() == "qwen35";
+        let block_count = get("block_count")?;
+        let nextn = m.meta_u64("nextn_predict_layers").unwrap_or(0) as usize;
+        let n_embd = get("embedding_length")?;
+        let s = get("ssm.state_size")?;
+        let h_k = get("ssm.group_count")?;
+        let h_v = get("ssm.time_step_rank")?;
+        let inner = get("ssm.inner_size")?;
+        let d = Self {
+            n_embd,
+            vocab: m.vocab_size(),
+            n_layer: block_count.checked_sub(nextn).ok_or("invalid NextN count")?,
+            interval: m.meta_u64("full_attention_interval").unwrap_or(4) as usize,
+            eps: m.meta_f32("attention.layer_norm_rms_epsilon").unwrap_or(1e-6),
+            h_k,
+            h_v,
+            s,
+            key_dim: h_k * s,
+            val_dim: inner,
+            conv_dim: 2 * h_k * s + inner,
+            n_head: get("attention.head_count")?,
+            n_head_kv: get("attention.head_count_kv")?,
+            head_dim: get("attention.key_length")?,
+            rope_dim: get("rope.dimension_count")?,
+            freq_base: m.meta_f32("rope.freq_base").unwrap_or(1e7),
+            n_expert: if dense { 0 } else { get("expert_count")? },
+            top_k: if dense { 0 } else { get("expert_used_count")? },
+            ffn: if dense { get("feed_forward_length")? } else { get("expert_feed_forward_length")? },
+            ffn_sh: m
+                .meta_u64("expert_shared_feed_forward_length")
+                .unwrap_or(512) as usize,
+        };
+        // The compiled RDNA kernels are specialized for these shapes.
+        let ok = if dense {
+            d.n_embd == 5120 && d.ffn == 17408 && d.h_k == 16 && d.h_v == 48
+                && d.s == 128 && d.val_dim == d.h_v*d.s && d.n_head == 24
+                && d.n_head_kv == 4 && d.head_dim == 256 && d.rope_dim == 64
+                && d.interval == 4 && d.n_layer == 64 && d.vocab == 248320
+        } else { d.n_embd == 2048 && d.h_k > 0 && d.n_head_kv > 0 && d.interval > 0
+            && d.s == 128
+            && d.h_v % d.h_k == 0
+            && d.h_v == 32
+            && d.val_dim == d.h_v * d.s
+            && d.head_dim == 256
+            && d.rope_dim <= d.head_dim
+            && d.n_head % d.n_head_kv == 0
+            && d.n_expert == 256
+            && d.top_k == 8
+            && d.ffn == 512
+            && d.ffn_sh == 512
+            && d.conv_dim % 128 == 0 };
+        if !ok {
+            return Err(format!(
+                "qwen35moe shape not supported by RDNA kernels (n_embd={}, S={}, H_k={}, H_v={}, head_dim={}, experts={}x{}, ffn={})",
+                d.n_embd, d.s, d.h_k, d.h_v, d.head_dim, d.n_expert, d.top_k, d.ffn
+            )
+            .into());
+        }
+        Ok(d)
+    }
+
+    fn is_recurrent(&self, il: usize) -> bool {
+        (il + 1) % self.interval != 0
+    }
+}
+
+fn validate_dense(m: &GgufModel, d: &Dims) -> Result<()> {
+    let check = |name: &str, shape: &[usize], types: &[u32]| -> Result<()> {
+        let t = m.info(name)?;
+        if t.dims != shape || !types.contains(&t.format) {
+            return Err(format!("unsupported {name}: {:?} type {}", t.dims, t.format).into());
+        }
+        Ok(())
+    };
+    let n = d.n_embd;
+    let matrix = &[8,11,12,13,14,20,21,23];
+    check("token_embd.weight",&[n,d.vocab],&[12])?;
+    check("output.weight",&[n,d.vocab],&[14])?;
+    check("output_norm.weight",&[n],&[0])?;
+    for i in 0..d.n_layer {
+        let layer = |suffix: &str, shape: &[usize], types: &[u32]| {
+            check(&format!("blk.{i}.{suffix}"),shape,types)
+        };
+        for key in ["attn_norm.weight","post_attention_norm.weight"] {
+            layer(key,&[n],&[0])?;
+        }
+        for key in ["ffn_gate.weight","ffn_up.weight"] {
+            layer(key,&[n,d.ffn],matrix)?;
+        }
+        layer("ffn_down.weight",&[d.ffn,n],matrix)?;
+        if d.is_recurrent(i) {
+            layer("attn_qkv.weight",&[n,d.conv_dim],matrix)?;
+            layer("attn_gate.weight",&[n,d.val_dim],matrix)?;
+            layer("ssm_out.weight",&[d.val_dim,n],matrix)?;
+            for key in ["ssm_alpha.weight","ssm_beta.weight"] {
+                layer(key,&[n,d.h_v],&[8])?;
+            }
+            for key in ["ssm_a","ssm_dt.bias"] {
+                layer(key,&[d.h_v],&[0])?;
+            }
+            layer("ssm_norm.weight",&[d.s],&[0])?;
+            layer("ssm_conv1d.weight",&[4,d.conv_dim],&[0])?;
+        } else {
+            layer("attn_q.weight",&[n,2*d.n_head*d.head_dim],matrix)?;
+            for key in ["attn_k.weight","attn_v.weight"] {
+                layer(key,&[n,d.n_head_kv*d.head_dim],matrix)?;
+            }
+            for key in ["attn_k_norm.weight","attn_q_norm.weight"] {
+                layer(key,&[d.head_dim],&[0])?;
+            }
+            layer("attn_output.weight",&[d.n_head*d.head_dim,n],matrix)?;
+        }
+    }
+    Ok(())
+}
+
+enum Mixer {
+    Delta {
+        qkv: *mut c_void,
+        gate: *mut c_void,
+        alpha: *mut c_void,
+        beta: *mut c_void,
+        dt_bias: *mut c_void,
+        ssm_a: *mut c_void,
+        conv_w: *mut c_void,
+        ssm_norm: *mut c_void,
+        ssm_out: *mut c_void,
+        slot: usize,
+    },
+    Attn {
+        q: *mut c_void,
+        k: *mut c_void,
+        v: *mut c_void,
+        q_norm: *mut c_void,
+        k_norm: *mut c_void,
+        out: *mut c_void,
+        slot: usize,
+    },
+}
+
+struct Layer {
+    dense_formats: Option<[i32; 5]>,
+    attn_norm: *mut c_void,
+    post_norm: *mut c_void,
+    mixer: Mixer,
+    router: *mut c_void,
+    sh_gate_inp: *mut c_void,
+    gate_exps: *mut c_void,
+    gate_fmt: i32,
+    up_exps: *mut c_void,
+    up_fmt: i32,
+    down_exps: *mut c_void,
+    down_fmt: i32,
+    gate_sh: *mut c_void,
+    up_sh: *mut c_void,
+    down_sh: *mut c_void,
+}
+
+/// Recurrent + KV state for one conversation (device resident).
+pub(crate) struct Qwen35State {
+    conv: DeviceBuffer,
+    ssm: DeviceBuffer,
+    k_cache: DeviceBuffer,
+    v_cache: DeviceBuffer,
+    recurrent_bytes: [usize; 2],
+    kv_layer_bytes: usize,
+    n_attn: usize,
+    pub tokens: Vec<usize>,
+}
+
+/// Host-RAM parked copy of a conversation.
+struct ParkedState {
+    conv: Vec<u8>,
+    ssm: Vec<u8>,
+    kv: Vec<u8>,
+    tokens: Vec<usize>,
+}
+
+/// Device snapshot of recurrent state at a token boundary (KV cache is append-only and shared).
+struct Snapshot {
+    ring: Vec<u8>,
+    conv: DeviceBuffer,
+    ssm: DeviceBuffer,
+    len: usize,
+}
+
+struct CacheEntry {
+    ring: Vec<u8>,
+    tokens: Vec<usize>,
+    parked: ParkedState,
+    hits: u64,
+    last_used: u64,
+}
+
+struct Scratch {
+    split_batch: bool,
+    tokens: DeviceBuffer,
+    hidden: DeviceBuffer,
+    hidden_attn: DeviceBuffer,
+    xnorm: DeviceBuffer,
+    xq8: DeviceBuffer,
+    qkv: DeviceBuffer,
+    qkv_conv: DeviceBuffer,
+    z: DeviceBuffer,
+    g: DeviceBuffer,
+    beta: DeviceBuffer,
+    raw: DeviceBuffer,
+    mix_q8: DeviceBuffer,
+    qg: DeviceBuffer,
+    k: DeviceBuffer,
+    v: DeviceBuffer,
+    q: DeviceBuffer,
+    gate: DeviceBuffer,
+    split_meta: DeviceBuffer,
+    split_acc: DeviceBuffer,
+    scores_moe: DeviceBuffer,
+    top_ids: DeviceBuffer,
+    top_w: DeviceBuffer,
+    inter_q8: DeviceBuffer,
+    final_q8: DeviceBuffer,
+    logits: DeviceBuffer,
+    groups: DeviceBuffer,
+    out_id: DeviceBuffer,
+    ctrl: DeviceBuffer,
+    block_mass: DeviceBuffer,
+    sample_top: DeviceBuffer,
+    sample_max: DeviceBuffer,
+}
+
+#[derive(Default)]
+pub(crate) struct GenStats {
+    pub cache_n: usize,
+    pub prompt: Duration,
+    pub predicted: Duration,
+}
+
+pub(crate) struct Qwen35Engine {
+    hip: QwenHip,
+    d: Dims,
+    _weights: DeviceBuffer,
+    token_embd: *mut c_void,
+    output_norm: *mut c_void,
+    output: *mut c_void,
+    output_fmt: i32,
+    layers: Vec<Layer>,
+    pub context: usize,
+    scratch: Scratch,
+    active: Option<Qwen35State>,
+    parked: Vec<CacheEntry>,
+    max_slots: usize,
+    clock: u64,
+    ctrl_host: PinnedBox<DecodeControl>,
+    out_host: PinnedBox<i32>,
+    graph_greedy: Option<CapturedGraph>,
+    graph_sample: Option<CapturedGraph>,
+    graph_full: Option<CapturedGraph>,
+    draft: Option<draft::Draft>,
+    pub load_ms: f64,
+}
+
+fn ptr_arg<T>(v: &mut T) -> *mut c_void {
+    (v as *mut T).cast()
+}
+
+/// Kernel argument packed into an 8-byte slot (HIP reads `sizeof(param)` bytes, little-endian).
+trait KArg {
+    fn bits(self) -> u64;
+}
+impl KArg for *mut c_void {
+    fn bits(self) -> u64 {
+        self as usize as u64
+    }
+}
+impl KArg for i32 {
+    fn bits(self) -> u64 {
+        self as u32 as u64
+    }
+}
+impl KArg for f32 {
+    fn bits(self) -> u64 {
+        self.to_bits() as u64
+    }
+}
+
+macro_rules! launch {
+    ($hip:expr, $f:expr, $grid:expr, $block:expr, $lds:expr, $stream:expr; $($arg:expr),* $(,)?) => {{
+        let mut slots: Vec<u64> = vec![$(KArg::bits($arg)),*];
+        let mut args: Vec<*mut c_void> = slots.iter_mut().map(|v| ptr_arg(v)).collect();
+        unsafe { $hip.launch($f, $grid, $block, $lds, $stream, &mut args) }
+    }};
+}
+
+mod draft;
+
+// Diagnostic only. Use a separate run from the timing comparison.
+struct SwitchLogits {
+    first: usize,
+    file: std::fs::File,
+}
+impl SwitchLogits {
+    fn configured() -> Result<Option<Self>> {
+        let Some(path) = std::env::var_os("QWEN35_SWITCH_LOGITS") else {return Ok(None)};
+        let first = std::env::var("QWEN35_SWITCH_POSITION")?.parse()?;
+        Ok(Some(Self { first, file: std::fs::File::create_new(path)? }))
+    }
+    fn record(&mut self, engine: &Qwen35Engine, pos: usize) -> Result<()> {
+        use std::io::Write;
+        if pos >= self.first && pos - self.first < 4 {
+            let mut bytes = vec![0;engine.d.vocab*4];
+            engine.hip.copy_d2h_sync(&mut bytes,engine.scratch.logits.ptr())?;
+            self.file.write_all(&bytes)?;
+        }
+        Ok(())
+    }
+}
+
+impl Qwen35State {
+    fn new(hip: &QwenHip, d: &Dims, context: usize) -> Result<Self> {
+        let n_rec = (0..d.n_layer).filter(|&il| d.is_recurrent(il)).count();
+        let n_attn = d.n_layer - n_rec;
+        let conv_bytes = n_rec * d.conv_dim * 3 * 4;
+        let ssm_bytes = n_rec * d.h_v * d.s * d.s * 4;
+        let kv_layer_bytes = context * d.n_head_kv * d.head_dim * 2;
+        let st = Self {
+            conv: hip.alloc(conv_bytes)?,
+            ssm: hip.alloc(ssm_bytes)?,
+            k_cache: hip.alloc(kv_layer_bytes * n_attn)?,
+            v_cache: hip.alloc(kv_layer_bytes * n_attn)?,
+            recurrent_bytes: [conv_bytes, ssm_bytes],
+            kv_layer_bytes,
+            n_attn,
+            tokens: Vec::new(),
+        };
+        st.reset(hip)?;
+        Ok(st)
+    }
+
+    fn reset(&self, hip: &QwenHip) -> Result<()> {
+        self.conv.zero_async(hip.stream)?;
+        self.ssm.zero_async(hip.stream)?;
+        Ok(())
+    }
+
+    fn kv_used_bytes(&self, d: &Dims, n_tokens: usize) -> usize {
+        n_tokens * d.n_head_kv * d.head_dim * 2
+    }
+
+    fn park(&self, hip: &QwenHip, d: &Dims) -> Result<ParkedState> {
+        hip.sync()?;
+        let used = self.kv_used_bytes(d, self.tokens.len());
+        let mut conv = vec![0u8; self.recurrent_bytes[0]];
+        let mut ssm = vec![0u8; self.recurrent_bytes[1]];
+        let mut kv = vec![0u8; used * self.n_attn * 2];
+        hip.copy_d2h_sync(&mut conv, self.conv.ptr())?;
+        hip.copy_d2h_sync(&mut ssm, self.ssm.ptr())?;
+        for l in 0..self.n_attn {
+            let off = l * self.kv_layer_bytes;
+            hip.copy_d2h_sync(&mut kv[(2 * l) * used..(2 * l + 1) * used], self.k_cache.offset(off))?;
+            hip.copy_d2h_sync(&mut kv[(2 * l + 1) * used..(2 * l + 2) * used], self.v_cache.offset(off))?;
+        }
+        Ok(ParkedState { conv, ssm, kv, tokens: self.tokens.clone() })
+    }
+
+    fn unpark(&mut self, hip: &QwenHip, d: &Dims, p: &ParkedState) -> Result<()> {
+        hip.sync()?;
+        let used = self.kv_used_bytes(d, p.tokens.len());
+        hip.copy_h2d_sync(self.conv.ptr(), &p.conv)?;
+        hip.copy_h2d_sync(self.ssm.ptr(), &p.ssm)?;
+        for l in 0..self.n_attn {
+            let off = l * self.kv_layer_bytes;
+            hip.copy_h2d_sync(self.k_cache.offset(off), &p.kv[(2 * l) * used..(2 * l + 1) * used])?;
+            hip.copy_h2d_sync(self.v_cache.offset(off), &p.kv[(2 * l + 1) * used..(2 * l + 2) * used])?;
+        }
+        self.tokens = p.tokens.clone();
+        Ok(())
+    }
+}
+
+impl Qwen35Engine {
+    pub fn load(runtime_bin: &Path, model_path: &Path, context: usize, cache_slots: usize) -> Result<Self> {
+        let t0 = Instant::now();
+        let m = GgufModel::open_any(model_path)?;
+        let dense = m.architecture() == "qwen35";
+        if !dense && m.architecture() != "qwen35moe" {
+            return Err(format!("expected qwen35moe GGUF, found {}", m.architecture()).into());
+        }
+        let d = Dims::from_gguf(&m)?;
+        if dense { validate_dense(&m,&d)?; }
+        let hip = QwenHip::new(runtime_bin,dense)?;
+        let (path, region_start, region_len) = m.trunk_region_source(d.n_layer)?;
+        crate::autoconfig::budget(m.architecture(), hip.api.free_at_load, region_len, context, true, false)?;
+        let weights = hip.upload_file_region(path, region_start, region_len)?;
+        let base = weights.ptr();
+        let dev = |name: &str| -> Result<*mut c_void> {
+            let t = m.info(name)?;
+            let off = usize::try_from(t.offset - region_start)?;
+            Ok(unsafe { base.cast::<u8>().add(off).cast() })
+        };
+        let fmt = |name: &str| -> Result<i32> { Ok(m.info(name)?.format as i32) };
+        let check_fmt = |name: &str, allowed: &[u32]| -> Result<()> {
+            let f = m.info(name)?.format;
+            if !allowed.contains(&f) {
+                return Err(format!("{name}: unsupported quant type {f}").into());
+            }
+            Ok(())
+        };
+
+        let mut layers = Vec::with_capacity(d.n_layer);
+        let (mut rec_slot, mut attn_slot) = (0usize, 0usize);
+        for il in 0..d.n_layer {
+            let p = |s: &str| format!("blk.{il}.{s}");
+            let mixer = if d.is_recurrent(il) {
+                for n in ["attn_qkv.weight", "attn_gate.weight", "ssm_out.weight"] {
+                    check_fmt(&p(n), if dense { &[8,11,12,13,14,20,21,23] } else { &[8] })?;
+                }
+                for n in ["ssm_conv1d.weight", "ssm_a", "ssm_dt.bias", "ssm_norm.weight"] {
+                    check_fmt(&p(n), &[0])?;
+                }
+                for n in ["ssm_alpha.weight","ssm_beta.weight"] { check_fmt(&p(n), if dense { &[8] } else { &[0] })?; }
+                let mx = Mixer::Delta {
+                    qkv: dev(&p("attn_qkv.weight"))?,
+                    gate: dev(&p("attn_gate.weight"))?,
+                    alpha: dev(&p("ssm_alpha.weight"))?,
+                    beta: dev(&p("ssm_beta.weight"))?,
+                    dt_bias: dev(&p("ssm_dt.bias"))?,
+                    ssm_a: dev(&p("ssm_a"))?,
+                    conv_w: dev(&p("ssm_conv1d.weight"))?,
+                    ssm_norm: dev(&p("ssm_norm.weight"))?,
+                    ssm_out: dev(&p("ssm_out.weight"))?,
+                    slot: rec_slot,
+                };
+                rec_slot += 1;
+                mx
+            } else {
+                for n in ["attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight"] {
+                    check_fmt(&p(n), if dense { &[8,11,12,13,14,20,21,23] } else { &[8] })?;
+                }
+                let mx = Mixer::Attn {
+                    q: dev(&p("attn_q.weight"))?,
+                    k: dev(&p("attn_k.weight"))?,
+                    v: dev(&p("attn_v.weight"))?,
+                    q_norm: dev(&p("attn_q_norm.weight"))?,
+                    k_norm: dev(&p("attn_k_norm.weight"))?,
+                    out: dev(&p("attn_output.weight"))?,
+                    slot: attn_slot,
+                };
+                attn_slot += 1;
+                mx
+            };
+            if dense {
+                let formats = if d.is_recurrent(il) {
+                    [fmt(&p("attn_qkv.weight"))?,fmt(&p("attn_gate.weight"))?,8,8,fmt(&p("ssm_out.weight"))?]
+                } else {
+                    [fmt(&p("attn_q.weight"))?,fmt(&p("attn_k.weight"))?,fmt(&p("attn_v.weight"))?,0,fmt(&p("attn_output.weight"))?]
+                };
+                for n in ["ffn_gate.weight","ffn_up.weight","ffn_down.weight"] {
+                    check_fmt(&p(n), &[8,11,12,13,14,20,21,23])?;
+                }
+                let null = std::ptr::null_mut();
+                layers.push(Layer {
+                    dense_formats: Some(formats),
+                    attn_norm: dev(&p("attn_norm.weight"))?, post_norm: dev(&p("post_attention_norm.weight"))?,
+                    mixer, router:null, sh_gate_inp:null, gate_sh:null, up_sh:null, down_sh:null,
+                    gate_exps:dev(&p("ffn_gate.weight"))?, gate_fmt:fmt(&p("ffn_gate.weight"))?,
+                    up_exps:dev(&p("ffn_up.weight"))?, up_fmt:fmt(&p("ffn_up.weight"))?,
+                    down_exps:dev(&p("ffn_down.weight"))?, down_fmt:fmt(&p("ffn_down.weight"))?,
+                });
+                continue;
+            }
+            check_fmt(&p("ffn_gate_exps.weight"), &[8, 12, 13, 14])?;
+            check_fmt(&p("ffn_up_exps.weight"), &[8, 12, 13, 14])?;
+            check_fmt(&p("ffn_down_exps.weight"), &[8, 12, 13, 14])?;
+            for n in ["ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"] {
+                check_fmt(&p(n), &[8])?;
+            }
+            for n in ["attn_norm.weight", "post_attention_norm.weight", "ffn_gate_inp.weight", "ffn_gate_inp_shexp.weight"] {
+                check_fmt(&p(n), &[0])?;
+            }
+            layers.push(Layer {
+                dense_formats: None,
+                attn_norm: dev(&p("attn_norm.weight"))?,
+                post_norm: dev(&p("post_attention_norm.weight"))?,
+                mixer,
+                router: dev(&p("ffn_gate_inp.weight"))?,
+                sh_gate_inp: dev(&p("ffn_gate_inp_shexp.weight"))?,
+                gate_exps: dev(&p("ffn_gate_exps.weight"))?,
+                gate_fmt: fmt(&p("ffn_gate_exps.weight"))?,
+                up_exps: dev(&p("ffn_up_exps.weight"))?,
+                up_fmt: fmt(&p("ffn_up_exps.weight"))?,
+                down_exps: dev(&p("ffn_down_exps.weight"))?,
+                down_fmt: fmt(&p("ffn_down_exps.weight"))?,
+                gate_sh: dev(&p("ffn_gate_shexp.weight"))?,
+                up_sh: dev(&p("ffn_up_shexp.weight"))?,
+                down_sh: dev(&p("ffn_down_shexp.weight"))?,
+            });
+        }
+        check_fmt("token_embd.weight", if dense { &[12] } else { &[8] })?;
+        check_fmt("output.weight", &[8, 12, 13, 14])?;
+        check_fmt("output_norm.weight", &[0])?;
+
+        let scratch = Self::alloc_scratch(&hip, &d)?;
+        let ctrl_host = hip.pinned(DecodeControl {
+            token_id: 0,
+            pos: 0,
+            sample: crate::hip::GpuSampleParams { u: 0.0, temperature: 1.0, top_p: 1.0 },
+        })?;
+        let out_host = hip.pinned(0i32)?;
+        let active = Qwen35State::new(&hip, &d, context)?;
+        hip.sync()?;
+        let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "QWEN35 loaded layers={} (delta={} attn={}) resident_weights={:.3} GiB ctx={} load_ms={:.1}",
+            d.n_layer,
+            rec_slot,
+            attn_slot,
+            region_len as f64 / (1u64 << 30) as f64,
+            context,
+            load_ms
+        );
+        Ok(Self {
+            token_embd: dev("token_embd.weight")?,
+            output_norm: dev("output_norm.weight")?,
+            output: dev("output.weight")?,
+            output_fmt: fmt("output.weight")?,
+            hip,
+            d,
+            _weights: weights,
+            layers,
+            context,
+            scratch,
+            active: Some(active),
+            parked: Vec::new(),
+            max_slots: cache_slots.clamp(1, 16),
+            clock: 0,
+            ctrl_host,
+            out_host,
+            graph_greedy: None,
+            graph_sample: None,
+            graph_full: None,
+            draft: None,
+            load_ms,
+        })
+    }
+
+    fn alloc_scratch(hip: &QwenHip, d: &Dims) -> Result<Scratch> {
+        let m = MAX_BATCH;
+        let f = 4usize;
+        let groups = d.vocab.div_ceil(16);
+        let split_batch = std::env::var("QWEN35_SPLIT_PREFILL").as_deref() == Ok("1");
+        let splits = d.n_head * DECODE_SPLITS as usize * if split_batch || hip.kernels.gqa_batch.is_some() { MAX_BATCH } else { 1 };
+        Ok(Scratch {
+            split_batch,
+            tokens: hip.alloc(m * 4)?,
+            hidden: hip.alloc(m * d.n_embd * f)?,
+            hidden_attn: hip.alloc(m * d.n_embd * f)?,
+            xnorm: hip.alloc(m * d.n_embd * f)?,
+            xq8: hip.alloc(m * d.n_embd / 32 * Q8_BLOCK_BYTES)?,
+            qkv: hip.alloc(m * d.conv_dim * f)?,
+            qkv_conv: hip.alloc(m * d.conv_dim * f)?,
+            z: hip.alloc(m * d.val_dim * f)?,
+            g: hip.alloc(m * d.h_v * f)?,
+            beta: hip.alloc(m * d.h_v * f)?,
+            raw: hip.alloc(m * d.val_dim * f)?,
+            mix_q8: hip.alloc(m * d.val_dim.max(d.n_head * d.head_dim) / 32 * Q8_BLOCK_BYTES)?,
+            qg: hip.alloc(m * d.n_head * d.head_dim * 2 * f)?,
+            k: hip.alloc(m * d.n_head_kv * d.head_dim * f)?,
+            v: hip.alloc(m * d.n_head_kv * d.head_dim * f)?,
+            q: hip.alloc(m * d.n_head * d.head_dim * f)?,
+            gate: hip.alloc(m * d.n_head * d.head_dim * f)?,
+            split_meta: hip.alloc(splits * 2 * f)?,
+            split_acc: hip.alloc((splits * d.head_dim).max(m*d.ffn) * f)?,
+            scores_moe: hip.alloc(m * (d.n_expert + 1) * f)?,
+            top_ids: hip.alloc(m * d.top_k.max(1) * 4)?,
+            top_w: hip.alloc(m * (d.top_k + 1) * f)?,
+            inter_q8: hip.alloc(m * (d.top_k + 1) * d.ffn / 32 * Q8_BLOCK_BYTES)?,
+            final_q8: hip.alloc(d.n_embd / 32 * Q8_BLOCK_BYTES)?,
+            logits: hip.alloc(d.vocab * f)?,
+            groups: hip.alloc(groups * 8)?,
+            out_id: hip.alloc(16)?,
+            ctrl: hip.alloc(std::mem::size_of::<DecodeControl>())?,
+            block_mass: hip.alloc(SAMPLE_BLOCKS * 8)?,
+            sample_top: hip.alloc(SAMPLE_TOP * 8)?,
+            sample_max: hip.alloc(16)?,
+        })
+    }
+
+    pub fn vocab_size(&self) -> usize {
+        self.d.vocab
+    }
+
+    /// Record every kernel of one forward pass over `m` tokens at device position `*d_pos`.
+    /// `d_tokens` / `d_pos` are device pointers (graph-stable for decode).
+    /// When `head` is Some(sample), records the LM head + greedy argmax or GPU Top-P sampling.
+    fn record_forward(
+        &self,
+        st: &Qwen35State,
+        stream: *mut c_void,
+        m: usize,
+        d_tokens: *mut c_void,
+        d_pos: *mut c_void,
+        head: Option<bool>,
+        mut trace: Option<(usize, &mut std::io::BufWriter<std::fs::File>)>,
+        draft: Option<(&draft::Draft, bool)>,
+    ) -> Result<()> {
+        let d = &self.d;
+        let k = &self.hip.kernels;
+        let s = &self.scratch;
+        let hip = &self.hip;
+        let mi = m as u32;
+        let ne = d.n_embd as i32;
+        let lds_embd = (d.n_embd / 32 * Q8_BLOCK_BYTES) as u32;
+        let rms = k.rms_vec4.filter(|_| d.n_embd <= 4096 && d.n_embd % 32 == 0)
+            .unwrap_or(k.rmsnorm_q8);
+        let eps = d.eps;
+
+        let events = (m > 1).then(|| std::env::var("QWEN35_PREFILL_EVENTS").ok()).flatten();
+        let coarse = events.as_deref() == Some("coarse");
+        let mut profile = if coarse || events.as_deref() == Some("1") {
+            // Start, embedding, up to twelve boundaries per layer, and final head.
+            Some(hip_ctx::PrefillEvents::new(&hip.api, stream, 12*self.layers.len()+3)?)
+        } else { None };
+        macro_rules! mark {
+            ($label:expr) => {
+                if let Some(events) = &mut profile {
+                    // One interval per dense FFN in the coarse diagnostic mode.
+                    if !coarse || !($label).starts_with("ffn_") || $label == "ffn_down" {
+                        events.mark(if coarse && $label == "ffn_down" { "ffn" } else { $label })?;
+                    }
+                }
+            };
+        }
+        let null = std::ptr::null_mut::<c_void>();
+        // Verification (<=8), scalar decode and tiny tails retain their original kernels.
+        let wmma = |fmt, cols: usize, rows: usize, projection: bool| {
+            let (funcs, projection_min) = k.wmma?;
+            if !wmma_eligible(m, cols, rows, projection, projection_min) {
+                return None;
+            }
+            match fmt { 12 => Some(funcs[0]), 13 => Some(funcs[1]), 23 => Some(funcs[2]), _ => None }
+        };
+        macro_rules! wmma_project {
+            ($f:expr,$w:expr,$x:expr,$y:expr,$cols:expr,$rows:expr,$res:expr,$op:expr) => {
+                launch!(hip,$f,((($rows)/16) as u32,mi.div_ceil(32),1),(128,1,1),0,stream;
+                    $w,$x,$y,($cols) as i32,($rows) as i32,$res,$op as i32,mi as i32)?
+            };
+        }
+        let mixer=k.mixer_batch.as_ref().filter(|_| m>=16);
+        // The score workspace is free both before QKV and after the value reduction.
+        let packed_input=std::cell::Cell::new(false);
+        macro_rules! mix_project {
+            ($w:expr,$fmt:expr,$x:expr,$y:expr,$cols:expr,$rows:expr,$res:expr,$op:expr) => {{
+                let fmt=$fmt;
+                if let Some(f)=wmma(fmt,$cols,$rows,true) {
+                    wmma_project!(f,$w,$x,$y,$cols,$rows,$res,$op);
+                } else if let Some(v)=mixer.filter(|_| ($cols)%256==0) {
+                    let grid=(($rows).div_ceil(4) as u32,mi.div_ceil(16),1);
+                    if v.mask&1!=0 && matches!(fmt,12|13) && s.split_acc.len()>=m*($cols)*2 {
+                        if $x!=s.xq8.ptr() || !packed_input.replace(true) {
+                            launch!(hip,v.pack,((($cols)/8).div_ceil(256) as u32,mi,1),(256,1,1),0,stream;
+                                $x, s.split_acc.ptr(), ($cols) as i32)?;
+                        }
+                        let f=v.k[fmt as usize-12];
+                        launch!(hip,f,grid,(128,1,1),0,stream;
+                            $w,$w,s.split_acc.ptr(),$y,($cols) as i32,($rows) as i32,$res,$op as i32,mi as i32)?;
+                    } else if v.mask&2!=0 && fmt==23 {
+                        launch!(hip,v.iq,(($rows).div_ceil(8) as u32,mi.div_ceil(8),1),(128,1,1),0,stream;
+                            $w,$w,$x,$y,($cols) as i32,($rows) as i32,$res,$op as i32,mi as i32)?;
+                    } else if (v.mask&32!=0 || (v.mask&4!=0 && !matches!(fmt,12|13|23)))
+                        && v.wide.get(fmt as usize).is_some_and(|f| !f.is_null()) {
+                        let f=v.wide[fmt as usize];
+                        launch!(hip,f,grid,(128,1,1),0,stream;
+                            $w,fmt,$x,$y,($cols) as i32,($rows) as i32,$res,$op as i32,mi as i32)?;
+                    } else {
+                        project!($w,fmt,$x,$y,$cols,$rows,$res,$op);
+                    }
+                } else {
+                    project!($w,fmt,$x,$y,$cols,$rows,$res,$op);
+                }
+            }};
+        }
+        macro_rules! project {
+            ($w:expr,$fmt:expr,$x:expr,$y:expr,$cols:expr,$rows:expr,$res:expr,$op:expr) => {{
+                let batch = k.dense_batch.get($fmt as usize).copied().flatten()
+                    .filter(|&(_, tile)| m > 8 && mi >= tile && ($cols)%256 == 0);
+                if let Some((func, tile)) = batch {
+                    launch!(hip, func, (($rows).div_ceil(4) as u32, mi.div_ceil(tile), 1),
+                        (128,1,1), 0, stream;
+                        $w, $fmt, $x, $y, ($cols) as i32, ($rows) as i32, $res, $op as i32, mi as i32)?;
+                } else {
+                    let (func, lanes) = match (m, $fmt, ($cols)%256, k.dense_gemv) {
+                        (1, 20 | 23, 0, [Some(f), _]) => (f,8),
+                        (1, 12 | 13, 0, [_, Some(f)]) => (f,32),
+                        _ => (k.dense.unwrap()[1],8),
+                    };
+                    let (func, grid_y) = match (k.dense_tile, $fmt, ($cols)%256) {
+                        (Some((tiles, max)), fmt @ (11..=13 | 20 | 21 | 23), 0) if m%2 == 0 => {
+                            // K formats use four partial sums per token. Limit their register use.
+                            let cap = if matches!(fmt, 12 | 13) { max.min(4) } else { max };
+                            let tile: u32 = if cap >= 8 && m%8 == 0 { 8 }
+                                       else if cap >= 4 && m%4 == 0 { 4 } else { 2 };
+                            (tiles[tile.trailing_zeros() as usize - 1], mi/tile)
+                        }
+                        _ => (func, mi),
+                    };
+                    let (func, lanes, grid_y) = match (k.dense_ordered, $fmt, ($cols)%256) {
+                        (Some((ordered, mask)), fmt @ (11 | 20 | 21 | 23), 0)
+                            if mask & (1u32 << fmt) != 0 => {
+                            let tile = (mi / grid_y).min(4);
+                            (ordered[tile.trailing_zeros() as usize], 32, mi/tile)
+                        }
+                        _ => (func, lanes, grid_y),
+                    };
+                    launch!(hip, func, (($rows).div_ceil(128/lanes) as u32, grid_y, 1), (128,1,1), 0, stream;
+                        $w, $fmt, $x, $y, ($cols) as i32, ($rows) as i32, $res, $op as i32)?;
+                }
+            }};
+        }
+        if let Some([embed,..]) = k.dense {
+            launch!(hip, embed, (d.n_embd.div_ceil(256) as u32,mi,1), (256,1,1), 0, stream;
+                self.token_embd,d_tokens,s.hidden.ptr(),ne,d.vocab as i32)?;
+        } else {
+        launch!(hip, k.embed_q8_0, ((d.n_embd / 32) as u32, mi, 1), (32, 1, 1), 0, stream;
+            self.token_embd, d_tokens, s.hidden.ptr(), ne, d.vocab as i32)?;
+
+        }
+        // Tracing is only used for sequential diagnostic replay, never in a graph.
+        let ops = trace.is_some() && std::env::var("QWEN35_TRACE_OPS").as_deref() == Ok("1");
+        let packs = trace.is_some() && std::env::var("QWEN35_TRACE_PACKS").as_deref() == Ok("1");
+        let probe = k.moe_probe.filter(|_| trace.is_some());
+        let gdn_probe = k.gdn_probe.filter(|_| trace.is_some());
+        let slots = d.top_k + 1;
+        // The LM head is idle during MoE. Reuse its output for a single diagnostic row.
+        if probe.is_some() && (m != 1 || slots * d.n_embd.max(2 * d.ffn) > s.logits.len() / 4) {
+            return Err("invalid MoE probe dimensions".into());
+        }
+        let mut dump = |index: usize, stage: &str, buf: &DeviceBuffer, count: usize| -> Result<()> {
+            use std::io::Write;
+            if let Some((pos, file)) = trace.as_mut() {
+                let name = format!("{stage}-{index}");
+                if m != 1 || count > buf.len() / 4 { return Err("invalid diagnostic row".into()); }
+                let mut bytes = vec![0; count * 4];
+                hip.sync()?;
+                hip.copy_d2h_sync(&mut bytes, buf.ptr())?;
+                if stage == "ffn_moe_topk" {
+                    for chunk in bytes.chunks_exact_mut(4) {
+                        let id = i32::from_le_bytes(chunk[..].try_into()?);
+                        chunk.copy_from_slice(&(id as f32).to_le_bytes());
+                    }
+                }
+                for word in [*pos as u32, name.len() as u32, count as u32] {
+                    file.write_all(&word.to_le_bytes())?;
+                }
+                file.write_all(name.as_bytes())?;
+                file.write_all(&bytes)?;
+            }
+            Ok(())
+        };
+        mark!("embed");
+        for (index, layer) in self.layers.iter().enumerate() {
+            if let Some((df, _)) = draft { df.tap(hip,index,s.hidden.ptr(),mi)?; }
+            launch!(hip, rms, (1, mi, 1), (256, 1, 1), 0, stream;
+                s.hidden.ptr(), layer.attn_norm, s.xnorm.ptr(), s.xq8.ptr(), ne, eps)?;
+            if packs {
+                dump(index, "norm_in", &s.xnorm, d.n_embd)?;
+                dump(index, "mixer_in_q8", &s.xq8, lds_embd as usize / 4)?;
+            }
+            packed_input.set(false);
+            match &layer.mixer {
+                Mixer::Delta { qkv, gate, alpha, beta, dt_bias, ssm_a, conv_w, ssm_norm, ssm_out, slot } => {
+                    if let Some(f) = layer.dense_formats {
+                        mix_project!(*qkv,f[0],s.xq8.ptr(),s.qkv.ptr(),d.n_embd,d.conv_dim,null,0);
+                        mix_project!(*gate,f[1],s.xq8.ptr(),s.z.ptr(),d.n_embd,d.val_dim,null,0);
+                        mix_project!(*alpha,f[2],s.xq8.ptr(),s.g.ptr(),d.n_embd,d.h_v,null,0);
+                        mix_project!(*beta,f[3],s.xq8.ptr(),s.beta.ptr(),d.n_embd,d.h_v,null,1);
+                        launch!(hip,k.dense.unwrap()[2],(1,mi,1),(d.h_v as u32,1,1),0,stream;
+                            s.g.ptr(),*ssm_a,*dt_bias,d.h_v as i32)?;
+                    } else {
+                        let q8_wgs = (d.conv_dim + d.val_dim).div_ceil(16) as u32;
+                        let control_wgs = if k.parallel_controls { 2 * d.h_v as u32 } else { 2 };
+                        mark!("delta_norm");
+                        let (projection, groups, lds) = if let Some([tile, controls]) = k.gdn_tile.filter(|_| m > 1) {
+                            launch!(hip, tile, ((d.conv_dim + d.val_dim).div_ceil(8) as u32, mi.div_ceil(4), 1),
+                                (256, 1, 1), 4 * lds_embd, stream;
+                                *qkv, *gate, s.xq8.ptr(), s.qkv.ptr(), s.z.ptr(),
+                                ne, d.conv_dim as i32, d.val_dim as i32, mi as i32)?;
+                            mark!("delta_q8");
+                            (controls, control_wgs, 0)
+                        } else {
+                            (k.deltanet_in_proj, q8_wgs + control_wgs, lds_embd)
+                        };
+                        launch!(hip, projection, (groups, mi, 1), (128, 1, 1), lds, stream;
+                            *qkv, *gate, *alpha, *beta, *dt_bias, *ssm_a, s.xq8.ptr(), s.xnorm.ptr(),
+                            s.qkv.ptr(), s.z.ptr(), s.g.ptr(), s.beta.ptr(),
+                            ne, d.conv_dim as i32, d.val_dim as i32, d.h_v as i32)?;
+                    }
+                    if packs {
+                        dump(index, "pre_conv", &s.qkv, d.conv_dim)?;
+                    }
+                    mark!("delta_in");
+                    let conv_state = st.conv.offset(slot * d.conv_dim * 3 * 4);
+                    launch!(hip, k.gdn_conv_silu_l2, ((d.conv_dim / 128) as u32, 1, 1), (128, 1, 1), 0, stream;
+                        s.qkv.ptr(), *conv_w, conv_state, s.qkv_conv.ptr(),
+                        d.conv_dim as i32, (2 * d.key_dim) as i32, m as i32, eps)?;
+                    let ssm_state = st.ssm.offset(slot * d.h_v * d.s * d.s * 4);
+                    if let Some((record, journal)) = draft.filter(|(_, save)| *save)
+                        .and_then(|(df, _)| df.record_slot(*slot, m)) {
+                        launch!(hip, record, (d.h_v as u32, 8, 1), (128, 1, 1), 0, stream;
+                            s.qkv.ptr(), journal, s.qkv_conv.ptr(), s.g.ptr(), s.beta.ptr(), ssm_state, s.raw.ptr(),
+                            d.conv_dim as i32, d.h_k as i32, d.h_v as i32, m as i32)?;
+                    } else {
+                        launch!(hip, k.gdn_state_step, (d.h_v as u32, 8, 1), (128, 1, 1), 0, stream;
+                            s.qkv_conv.ptr(), s.g.ptr(), s.beta.ptr(), ssm_state, s.raw.ptr(),
+                            d.conv_dim as i32, d.h_k as i32, d.h_v as i32, m as i32)?;
+                    }
+                    if ops {
+                        dump(index, "delta_qkv", &s.qkv_conv, d.conv_dim)?;
+                        dump(index, "delta_g", &s.g, d.h_v)?;
+                        dump(index, "delta_beta", &s.beta, d.h_v)?;
+                        dump(index, "delta_raw", &s.raw, d.val_dim)?;
+                    }
+                    mark!("delta_state");
+                    launch!(hip, k.gdn_norm_gate_pack, (d.h_v as u32, mi, 1), (128, 1, 1), 0, stream;
+                        s.raw.ptr(), s.z.ptr(), *ssm_norm, s.mix_q8.ptr(), d.h_v as i32, eps)?;
+                    if let Some(diag) = gdn_probe {
+                        // Replay into idle head storage. Never replace the actual packed input.
+                        let floats = 4 * d.val_dim;
+                        let words = d.val_dim / 32 * Q8_BLOCK_BYTES / 4;
+                        if m != 1 || floats + words > s.logits.len() / 4 {
+                            return Err("invalid GDN probe dimensions".into());
+                        }
+                        launch!(hip, diag, (d.h_v as u32, 1, 1), (128, 1, 1), 0, stream;
+                            s.raw.ptr(), s.z.ptr(), *ssm_norm, s.logits.offset(floats * 4),
+                            d.h_v as i32, eps, s.logits.ptr())?;
+                        dump(index, "gdn_raw", &s.raw, d.val_dim)?;
+                        dump(index, "gdn_z", &s.z, d.val_dim)?;
+                        dump(index, "gdn_probe", &s.logits, floats + words)?;
+                        dump(index, "gdn_actual", &s.mix_q8, words)?;
+                    }
+                    if packs {
+                        dump(index, "mixer_out_q8", &s.mix_q8, d.val_dim / 32 * 10)?;
+                    }
+                    if let Some(f) = layer.dense_formats {
+                        mix_project!(*ssm_out,f[4],s.mix_q8.ptr(),s.hidden_attn.ptr(),d.val_dim,d.n_embd,s.hidden.ptr(),0);
+                    } else {
+                    launch!(hip, k.q8_0_proj, ((d.n_embd / 16) as u32, mi, 1), (128, 1, 1),
+                        (d.val_dim / 32 * Q8_BLOCK_BYTES) as u32, stream;
+                        *ssm_out, s.mix_q8.ptr(), s.hidden.ptr(), s.hidden_attn.ptr(), ne, d.val_dim as i32)?;
+                    }
+                }
+                Mixer::Attn { q, k: wk, v: wv, q_norm, k_norm, out, slot } => {
+                    let qgd = d.n_head * d.head_dim * 2;
+                    let kvd = d.n_head_kv * d.head_dim;
+                    if let Some(f) = layer.dense_formats {
+                        mix_project!(*q,f[0],s.xq8.ptr(),s.qg.ptr(),d.n_embd,qgd,null,0);
+                        mix_project!(*wk,f[1],s.xq8.ptr(),s.k.ptr(),d.n_embd,kvd,null,0);
+                        mix_project!(*wv,f[2],s.xq8.ptr(),s.v.ptr(),d.n_embd,kvd,null,0);
+                    } else {
+                        launch!(hip, k.gqa_qkv_proj, ((qgd + 2 * kvd).div_ceil(16) as u32, mi, 1), (128, 1, 1), lds_embd, stream;
+                            *q, *wk, *wv, s.xq8.ptr(), s.qg.ptr(), s.k.ptr(), s.v.ptr(),
+                            ne, qgd as i32, kvd as i32)?;
+                    }
+                    let kc = st.k_cache.offset(slot * st.kv_layer_bytes);
+                    let vc = st.v_cache.offset(slot * st.kv_layer_bytes);
+                    launch!(hip, k.gqa_qknorm_rope_kv, ((d.n_head + d.n_head_kv) as u32, mi, 1), (256, 1, 1), 0, stream;
+                        s.qg.ptr(), s.k.ptr(), s.v.ptr(), *q_norm, *k_norm, d_pos,
+                        s.q.ptr(), s.gate.ptr(), kc, vc,
+                        d.n_head as i32, d.n_head_kv as i32, d.rope_dim as i32,
+                        if k.gqa_order { d.freq_base.powf(-2.0 / d.rope_dim as f32) } else { d.freq_base }, eps)?;
+                    let scale = 1.0f32 / (d.head_dim as f32).sqrt();
+                    if ops {
+                        dump(index, "packed_x", &s.xq8, lds_embd as usize / 4)?;
+                        dump(index, "qg", &s.qg, qgd)?;
+                        dump(index, "rot_q", &s.q, qgd / 2)?;
+                        dump(index, "raw_k", &s.k, kvd)?;
+                        dump(index, "raw_v", &s.v, kvd)?;
+                    }
+                    // Bound dynamic LDS for this diagnostic variant on gfx1100.
+                    // Reuse the split accumulator as one score row per query head.
+                    // Grid dimensions stay fixed during graph replay. The kernels
+                    // read the live causal limit from d_pos.
+                    mark!("qkv");
+                    let parallel = if m == 1 { k.gqa_parallel } else { k.gqa_batch };
+                    if let Some([scores, probs, values]) = parallel.filter(|_| {
+                        self.context <= 4096 && m * d.n_head * self.context * 4 <= s.split_acc.len()
+                            && self.context <= DECODE_SPLITS as usize * d.head_dim
+                    }) {
+                        let heads = d.n_head as u32;
+                        let dim = d.head_dim as u32;
+                        let cap = self.context as i32;
+                        let partitions = self.context.min(64usize.div_ceil(m).max(4)) as u32;
+                        let grouped=mixer.filter(|_| mi%4==0
+                            && matches!(dim,64|128|256));
+                        if let Some(v)=grouped.filter(|v| v.mask&8!=0) {
+                            launch!(hip,v.scores,(partitions*4,heads,mi/4),(dim/2,1,1),0,stream;
+                                s.q.ptr(),kc,d_pos,s.split_acc.ptr(),d.n_head_kv as i32,dim as i32,
+                                cap,scale)?;
+                        } else {
+                            launch!(hip, scores, (partitions, heads, mi), (dim/2, 1, 1), 0, stream;
+                                s.q.ptr(), kc, d_pos, s.split_acc.ptr(), d.n_head_kv as i32, dim as i32, cap, scale)?;
+                        }
+                        launch!(hip, probs, (heads, 1, mi), (dim, 1, 1), 0, stream;
+                            s.split_acc.ptr(), d_pos, cap)?;
+                        if let Some(v)=grouped.filter(|v| v.mask&16!=0) {
+                            launch!(hip,v.values,(dim/32,heads,mi/4),(256,1,1),0,stream;
+                                s.split_acc.ptr(),s.gate.ptr(),vc,d_pos,s.mix_q8.ptr(),
+                                d.n_head_kv as i32,dim as i32,cap)?;
+                        } else {
+                            launch!(hip, values, (dim/32, heads, mi), (256, 1, 1), 0, stream;
+                                s.split_acc.ptr(), s.gate.ptr(), vc, d_pos, s.mix_q8.ptr(),
+                                d.n_head_kv as i32, dim as i32, cap)?;
+                        }
+                    } else if let Some(half_v) = k.gqa_half_v.filter(|_| self.context <= 4096) {
+                        launch!(hip, half_v, (d.n_head as u32, mi, 1), (d.head_dim as u32, 1, 1),
+                            ((self.context + d.head_dim) * 4) as u32, stream;
+                            s.q.ptr(), s.gate.ptr(), kc, vc, d_pos, s.mix_q8.ptr(),
+                            d.n_head as i32, d.n_head_kv as i32, scale)?;
+                    } else if m == 1 || s.split_batch {
+                        launch!(hip, k.gqa_decode_split, (d.n_head as u32, DECODE_SPLITS, mi), (128, 1, 1), 0, stream;
+                            s.q.ptr(), kc, vc, d_pos, s.split_meta.ptr(), s.split_acc.ptr(),
+                            d.n_head as i32, d.n_head_kv as i32, scale)?;
+                        launch!(hip, k.gqa_decode_combine_gate_pack, (d.n_head as u32, 1, mi), (256, 1, 1), 0, stream;
+                            s.split_meta.ptr(), s.split_acc.ptr(), s.gate.ptr(), s.mix_q8.ptr(), DECODE_SPLITS as i32)?;
+                    } else {
+                        launch!(hip, k.gqa_prefill_attn_gate_pack, (d.n_head as u32, mi, 1), (128, 1, 1), 0, stream;
+                            s.q.ptr(), s.gate.ptr(), kc, vc, d_pos, s.mix_q8.ptr(),
+                            d.n_head as i32, d.n_head_kv as i32, scale)?;
+                    }
+                    mark!("attention");
+                    let in_dim = d.n_head * d.head_dim;
+                    if packs {
+                        dump(index, "mixer_out_q8", &s.mix_q8, in_dim / 32 * 10)?;
+                    }
+                    if ops && (k.gqa_half_v.is_none() || self.context > 4096) {
+                        dump(index, "split_meta", &s.split_meta, d.n_head * DECODE_SPLITS as usize * 2)?;
+                        dump(index, "split_acc", &s.split_acc, in_dim * DECODE_SPLITS as usize)?;
+                    }
+                    if let Some(f) = layer.dense_formats {
+                        mix_project!(*out,f[4],s.mix_q8.ptr(),s.hidden_attn.ptr(),in_dim,d.n_embd,s.hidden.ptr(),0);
+                    } else {
+                    launch!(hip, k.q8_0_proj, ((d.n_embd / 16) as u32, mi, 1), (128, 1, 1),
+                        (in_dim / 32 * Q8_BLOCK_BYTES) as u32, stream;
+                        *out, s.mix_q8.ptr(), s.hidden.ptr(), s.hidden_attn.ptr(), ne, in_dim as i32)?;
+                    }
+                }
+            }
+            // FFN: post-attention norm, router, routed + shared experts, residual.
+            mark!("out_proj");
+            dump(index, "attn_residual", &s.hidden_attn, d.n_embd)?;
+            launch!(hip, rms, (1, mi, 1), (256, 1, 1), 0, stream;
+                s.hidden_attn.ptr(), layer.post_norm, s.xnorm.ptr(), s.xq8.ptr(), ne, eps)?;
+            if let Some([_,_,_,pack]) = k.dense {
+                let tmp = s.split_acc.ptr();
+                mark!("ffn_norm");
+                let pair=k.ffn_pair.filter(|_| m>8 && d.n_embd%256==0 && d.ffn%256==0);
+                // QKV is dead after the attention residual. Reuse it for two bytes per element.
+                let shared=k.shared_k.as_ref().filter(|v| m>8 && mi>=v.tile && d.n_embd%256==0
+                    && d.ffn%256==0 && s.qkv.len()>=m*d.ffn.max(d.n_embd)*2);
+                let g=matches!(layer.gate_fmt,12|13);
+                let u=matches!(layer.up_fmt,12|13);
+                let inputs=shared.filter(|v| (v.mask&1!=0 && g && u) || (v.mask&2!=0 && (g || u)));
+                let gate=wmma(layer.gate_fmt,d.n_embd,d.ffn,false);
+                let up=wmma(layer.up_fmt,d.n_embd,d.ffn,false);
+                if let Some((a,b))=gate.zip(up) {
+                    wmma_project!(a,layer.gate_exps,s.xq8.ptr(),tmp,d.n_embd,d.ffn,null,0);
+                    wmma_project!(b,layer.up_exps,s.xq8.ptr(),tmp,d.n_embd,d.ffn,null,2);
+                    mark!("ffn_fused");
+                } else {
+                    if let Some(v)=inputs {
+                        launch!(hip,v.pack,((d.n_embd/8).div_ceil(256) as u32,mi,1),(256,1,1),0,stream;
+                            s.xq8.ptr(),s.qkv.ptr(),ne)?;
+                    }
+                    if let Some(v)=inputs.filter(|v| v.mask&1!=0 && g && u) {
+                        let f=v.funcs[layer.gate_fmt as usize-12][layer.up_fmt as usize-11];
+                        launch!(hip,f,(d.ffn.div_ceil(4) as u32,mi.div_ceil(v.tile),1),(128,1,1),0,stream;
+                            layer.gate_exps,layer.up_exps,s.qkv.ptr(),tmp,ne,d.ffn as i32,null,0i32,mi as i32)?;
+                        mark!("ffn_fused");
+                    } else if let Some((f,t,_))=pair.filter(|(_,_,mask)| mask&1!=0
+                        && layer.gate_fmt==23 && layer.up_fmt==23) {
+                        launch!(hip,f[1],(d.ffn.div_ceil(4) as u32,mi.div_ceil(t),1),(128,1,1),0,stream;
+                            layer.gate_exps,layer.up_exps,s.xq8.ptr(),tmp,ne,d.ffn as i32,null,0i32,mi as i32)?;
+                        mark!("ffn_fused");
+                    } else {
+                        for (w,fmt,op,label) in [(layer.gate_exps,layer.gate_fmt,0i32,"ffn_gate"),
+                                                  (layer.up_exps,layer.up_fmt,2i32,"ffn_up")] {
+                            if let Some(v)=inputs.filter(|v| v.mask&2!=0 && matches!(fmt,12|13)) {
+                                let f=v.funcs[fmt as usize-12][0];
+                                launch!(hip,f,(d.ffn.div_ceil(4) as u32,mi.div_ceil(v.tile),1),(128,1,1),0,stream;
+                                    w,w,s.qkv.ptr(),tmp,ne,d.ffn as i32,null,op,mi as i32)?;
+                            } else if let Some((f,t,_))=pair.filter(|(_,_,mask)| mask&4!=0 && fmt==23) {
+                                launch!(hip,f[0],(d.ffn.div_ceil(8) as u32,mi.div_ceil(t),1),(128,1,1),0,stream;
+                                    w,w,s.xq8.ptr(),tmp,ne,d.ffn as i32,null,op,mi as i32)?;
+                            } else {
+                                project!(w,fmt,s.xq8.ptr(),tmp,d.n_embd,d.ffn,null,op);
+                            }
+                            mark!(label);
+                        }
+                    }
+                }
+                launch!(hip,pack,(d.ffn.div_ceil(1024) as u32,mi,1),(256,1,1),0,stream;
+                    tmp,s.inter_q8.ptr(),d.ffn as i32)?;
+                mark!("ffn_pack");
+                if let Some(f)=wmma(layer.down_fmt,d.ffn,d.n_embd,false) {
+                    wmma_project!(f,layer.down_exps,s.inter_q8.ptr(),s.hidden.ptr(),d.ffn,d.n_embd,s.hidden_attn.ptr(),0);
+                } else if let Some(v)=shared.filter(|v| v.mask&4!=0 && matches!(layer.down_fmt,12|13)) {
+                    launch!(hip,v.pack,((d.ffn/8).div_ceil(256) as u32,mi,1),(256,1,1),0,stream;
+                        s.inter_q8.ptr(),s.qkv.ptr(),d.ffn as i32)?;
+                    let f=v.funcs[layer.down_fmt as usize-12][0];
+                    launch!(hip,f,(d.n_embd.div_ceil(4) as u32,mi.div_ceil(v.tile),1),(128,1,1),0,stream;
+                        layer.down_exps,layer.down_exps,s.qkv.ptr(),s.hidden.ptr(),
+                        d.ffn as i32,ne,s.hidden_attn.ptr(),0i32,mi as i32)?;
+                } else if let Some((f,t,_))=pair.filter(|(_,_,mask)| mask&2!=0 && layer.down_fmt==23) {
+                    launch!(hip,f[0],(d.n_embd.div_ceil(8) as u32,mi.div_ceil(t),1),(128,1,1),0,stream;
+                        layer.down_exps,layer.down_exps,s.inter_q8.ptr(),s.hidden.ptr(),
+                        d.ffn as i32,ne,s.hidden_attn.ptr(),0i32,mi as i32)?;
+                } else {
+                    project!(layer.down_exps,layer.down_fmt,s.inter_q8.ptr(),s.hidden.ptr(),d.ffn,d.n_embd,s.hidden_attn.ptr(),0);
+                }
+                mark!("ffn_down");
+                dump(index,"l_out",&s.hidden,d.n_embd)?;
+                continue;
+            }
+            launch!(hip, k.moe_router_scores, ((d.n_expert + 1).div_ceil(4) as u32, mi, 1), (128, 1, 1), 0, stream;
+                layer.router, layer.sh_gate_inp, s.xnorm.ptr(), s.scores_moe.ptr(), ne, d.n_expert as i32)?;
+            launch!(hip, k.moe_top8_select, (mi, 1, 1), (256, 1, 1), 0, stream;
+                s.scores_moe.ptr(), s.top_ids.ptr(), s.top_w.ptr(), 1.0f32)?;
+            dump(index, "moe_input", &s.xnorm, d.n_embd)?;
+            if packs {
+                dump(index, "moe_in_q8", &s.xq8, lds_embd as usize / 4)?;
+            }
+            dump(index, "ffn_moe_logits", &s.scores_moe, d.n_expert)?;
+            dump(index, "ffn_moe_topk", &s.top_ids, d.top_k)?;
+            mark!("router");
+            if let Some([gate, down]) = probe {
+                dump(index, "gate_input", &s.xq8, d.n_embd / 32 * 10)?;
+                launch!(hip, gate, ((d.ffn / 32) as u32, (d.top_k + 1) as u32, mi), (256, 1, 1), lds_embd, stream;
+                    layer.gate_exps, layer.gate_fmt, layer.up_exps, layer.up_fmt, layer.gate_sh, layer.up_sh,
+                    s.xq8.ptr(), s.top_ids.ptr(), s.inter_q8.ptr(), ne, d.ffn as i32, s.logits.ptr())?;
+                dump(index, "gate_up", &s.logits, slots * d.ffn * 2)?;
+                dump(index, "down_input", &s.inter_q8, slots * d.ffn / 32 * 10)?;
+                launch!(hip, down, ((d.n_embd / 16) as u32, mi, 1), (128, 1, 1),
+                    ((d.top_k + 1) * d.ffn / 32 * Q8_BLOCK_BYTES) as u32, stream;
+                    layer.down_exps, layer.down_fmt, layer.down_sh, s.inter_q8.ptr(), s.top_ids.ptr(), s.top_w.ptr(),
+                    s.hidden_attn.ptr(), s.hidden.ptr(), ne, d.ffn as i32, s.logits.ptr())?;
+                dump(index, "down", &s.logits, slots * d.n_embd)?;
+                dump(index, "weights", &s.top_w, slots)?;
+            } else {
+                let paired = k.gate_pair.filter(|_| {
+                    m > 1 && matches!(layer.gate_fmt, 12 | 13) && matches!(layer.up_fmt, 12 | 13)
+                        && m * d.top_k * 4 <= s.split_acc.len()
+                });
+                if let Some([pair, gate]) = paired {
+                    // Attention scratch is dead until the next layer.
+                    launch!(hip, pair, (d.n_expert as u32, 1, 1), (32, 1, 1), 0, stream;
+                        s.top_ids.ptr(), s.split_acc.ptr(), (m * d.top_k) as i32)?;
+                    launch!(hip, gate, ((d.ffn / 32) as u32, (d.top_k + 1) as u32, mi), (256, 1, 1), 2 * lds_embd, stream;
+                        layer.gate_exps, layer.gate_fmt, layer.up_exps, layer.up_fmt, layer.gate_sh, layer.up_sh,
+                        s.xq8.ptr(), s.top_ids.ptr(), s.inter_q8.ptr(), ne, d.ffn as i32, s.split_acc.ptr(), d.top_k as i32)?;
+                } else {
+                    launch!(hip, k.moe_gate_up_silu_pack, ((d.ffn / 32) as u32, (d.top_k + 1) as u32, mi), (256, 1, 1), lds_embd, stream;
+                        layer.gate_exps, layer.gate_fmt, layer.up_exps, layer.up_fmt, layer.gate_sh, layer.up_sh,
+                        s.xq8.ptr(), s.top_ids.ptr(), s.inter_q8.ptr(), ne, d.ffn as i32)?;
+                }
+                mark!("gate_up");
+                let offset = m * d.top_k * 4;
+                if let Some([project, fold]) = k.down_pair.filter(|_| {
+                    paired.is_some() && matches!(layer.down_fmt, 12..=14)
+                        && offset * (1 + d.n_embd) <= s.split_acc.len()
+                }) {
+                    // Preserve the pair map in the first m*top_k words.
+                    let tmp = s.split_acc.offset(offset);
+                    let blocks = d.n_embd.div_ceil(32) as u32;
+                    launch!(hip, project, (blocks, (m*d.top_k) as u32, 1), (256, 1, 1),
+                        (2 * d.ffn / 32 * Q8_BLOCK_BYTES) as u32, stream;
+                        layer.down_exps, layer.down_fmt, s.inter_q8.ptr(), s.top_ids.ptr(),
+                        s.split_acc.ptr(), tmp, ne, d.ffn as i32, d.top_k as i32)?;
+                    launch!(hip, fold, (blocks, mi, 1), (256, 1, 1), 0, stream;
+                        layer.down_sh, s.inter_q8.ptr(), tmp, s.top_w.ptr(),
+                        s.hidden_attn.ptr(), s.hidden.ptr(), ne, d.ffn as i32, d.top_k as i32)?;
+                } else {
+                    launch!(hip, k.moe_down_accum_add, ((d.n_embd / 16) as u32, mi, 1), (128, 1, 1),
+                        ((d.top_k + 1) * d.ffn / 32 * Q8_BLOCK_BYTES) as u32, stream;
+                        layer.down_exps, layer.down_fmt, layer.down_sh, s.inter_q8.ptr(), s.top_ids.ptr(), s.top_w.ptr(),
+                        s.hidden_attn.ptr(), s.hidden.ptr(), ne, d.ffn as i32)?;
+                }
+            }
+            if packs {
+                dump(index, "moe_down_q8", &s.inter_q8, slots * d.ffn / 32 * 10)?;
+            }
+            mark!("down");
+            dump(index, "l_out", &s.hidden, d.n_embd)?;
+        }
+
+        if let Some(sample) = head {
+            let last = s.hidden.offset((m - 1) * d.n_embd * 4);
+            launch!(hip, rms, (1, 1, 1), (256, 1, 1), 0, stream;
+                last, self.output_norm, std::ptr::null_mut::<c_void>(), s.final_q8.ptr(), ne, eps)?;
+            if probe.is_some() {
+                dump(d.n_layer, "head_input", &s.final_q8, d.n_embd / 32 * 10)?;
+            }
+            let groups = d.vocab.div_ceil(16) as u32;
+            launch!(hip, k.vocab_proj, (groups, 1, 1), (128, 1, 1), lds_embd.max(128), stream;
+                self.output, self.output_fmt, s.final_q8.ptr(), s.logits.ptr(), s.groups.ptr(),
+                d.vocab as i32, ne)?;
+            if sample && self.ctrl_host.get().sample.top_p==1. {
+                self.full_sample(stream)?;
+            } else if sample {
+                let params = s.ctrl.offset(8);
+                launch!(hip, k.gpu_sample_pass1, (SAMPLE_BLOCKS as u32, 1, 1), (256, 1, 1), 0, stream;
+                    s.groups.ptr(), groups as i32, s.logits.ptr(), d.vocab as i32, params,
+                    s.block_mass.ptr(), s.sample_top.ptr(), s.sample_max.ptr())?;
+                launch!(hip, k.gpu_sample_pass2, (1, 1, 1), (256, 1, 1), 0, stream;
+                    s.block_mass.ptr(), s.sample_top.ptr(), s.sample_max.ptr(), params, s.out_id.ptr())?;
+            } else {
+                launch!(hip, k.vocab_argmax, (1, 1, 1), (256, 1, 1), 0, stream;
+                    s.groups.ptr(), groups as i32, s.out_id.ptr())?;
+            }
+        }
+        if let Some(mut events) = profile {
+            events.mark("head")?;
+            events.report(m)?;
+        }
+        Ok(())
+    }
+
+    /// Prefill `tokens` starting at position `start` (state must hold exactly `start` tokens).
+    /// When `want_logits`, runs the LM head on the final token and leaves logits on device.
+    fn prefill(&self, st: &Qwen35State, tokens: &[usize], start: usize, head: Option<bool>) -> Result<()> {
+        self.prefill_checked(st,tokens,start,head,&||false)
+    }
+
+    fn prefill_checked(&self, st:&Qwen35State,tokens:&[usize],start:usize,head:Option<bool>,cancelled:&impl Fn()->bool)->Result<()> {
+        let mut pos = start;
+        let n = tokens.len();
+        let mut i = 0;
+        while i < n {
+            if cancelled(){return Ok(())}
+            let m = (n - i).min(MAX_BATCH);
+            let ids: Vec<i32> = tokens[i..i + m].iter().map(|&t| t as i32).collect();
+            let bytes: Vec<u8> = ids.iter().flat_map(|v| v.to_le_bytes()).collect();
+            self.hip.sync()?;
+            self.hip.copy_h2d_sync(self.scratch.tokens.ptr(), &bytes)?;
+            let mut ctrl = self.ctrl_host.get();
+            ctrl.pos = pos as i32;
+            let ctrl_bytes: [u8; 32] = unsafe { std::mem::transmute(ctrl) };
+            self.hip.copy_h2d_sync(self.scratch.ctrl.ptr(), &ctrl_bytes)?;
+            let last_chunk = i + m == n;
+            self.record_forward(
+                st,
+                self.hip.stream,
+                m,
+                self.scratch.tokens.ptr(),
+                self.scratch.ctrl.offset(4),
+                if last_chunk { head } else { None },
+                None, self.draft.as_ref().map(|df|(df,false)),
+            )?;
+            if let Some(df)=&self.draft { df.inject(&self.hip,pos,m)?; }
+            pos += m;
+            i += m;
+        }
+        Ok(())
+    }
+
+    fn read_out_id(&mut self) -> Result<i32> {
+        self.hip.copy_d2h_async(self.out_host.ptr(), self.scratch.out_id.ptr(), 4)?;
+        self.hip.sync()?;
+        Ok(self.out_host.get())
+    }
+
+    fn read_logits(&self) -> Result<Vec<f32>> {
+        self.hip.sync()?;
+        let mut bytes = vec![0u8; self.d.vocab * 4];
+        self.hip.copy_d2h_sync(&mut bytes, self.scratch.logits.ptr())?;
+        Ok(bytes
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .collect())
+    }
+
+    fn full_sample(&self,stream:*mut c_void)->Result<()> {
+        let (hip,s,k)=(&self.hip,&self.scratch,&self.hip.kernels);
+        let params=s.ctrl.offset(8);
+        launch!(hip,k.full1,(128,1,1),(256,1,1),0,stream;
+            s.logits.ptr(),self.d.vocab as i32,params,s.block_mass.ptr(),s.sample_top.ptr())?;
+        launch!(hip,k.full2,(1,1,1),(256,1,1),0,stream;
+            s.logits.ptr(),self.d.vocab as i32,params,s.block_mass.ptr(),s.sample_top.ptr(),s.out_id.ptr())
+    }
+
+    pub(crate) fn check_sampling(&mut self)->Result<()> {
+        crate::inkling::Sampler::check_full(self.d.vocab,|bytes,params|{
+            self.hip.copy_h2d_sync(self.scratch.logits.ptr(),bytes)?;
+            let ctrl:[u8;24]=unsafe{std::mem::transmute(params)};
+            self.hip.copy_h2d_sync(self.scratch.ctrl.offset(8),&ctrl)?;
+            self.full_sample(self.hip.stream)?;
+            self.read_out_id()
+        })
+    }
+
+    fn ensure_graph(&mut self, sample: bool) -> Result<()> {
+        let full=sample && self.ctrl_host.get().sample.top_p==1.;
+        let have = if full {self.graph_full.is_some()} else if sample { self.graph_sample.is_some() } else { self.graph_greedy.is_some() };
+        if have {
+            return Ok(());
+        }
+        let st = self.active.take().ok_or("no active state")?;
+        let t0 = Instant::now();
+        let api = std::rc::Rc::clone(&self.hip.api);
+        let stream = self.hip.stream;
+        let tokens = self.scratch.ctrl.ptr();
+        let pos = self.scratch.ctrl.offset(4);
+        let res = CapturedGraph::capture(&api, stream, |s| {
+            self.record_forward(&st, s, 1, tokens, pos, Some(sample), None, self.draft.as_ref().map(|df|(df,false)))
+        });
+        self.active = Some(st);
+        let g = res?;
+        eprintln!("QWEN35 decode graph captured sample={sample} ms={:.2}", t0.elapsed().as_secs_f64() * 1000.0);
+        if full { self.graph_full=Some(g); } else if sample {
+            self.graph_sample = Some(g);
+        } else {
+            self.graph_greedy = Some(g);
+        }
+        Ok(())
+    }
+
+    /// Feed `token` at position `pos` and return the next token (greedy or GPU Top-P).
+    fn decode_step(&mut self, token: usize, pos: usize, sampler: &mut crate::inkling::Sampler) -> Result<usize> {
+        let greedy = sampler.greedy();
+        let sample = if greedy {
+            crate::hip::GpuSampleParams { u: 0.0, temperature: 1.0, top_p: 1.0 }
+        } else {
+            sampler.gpu_sample_params()
+        };
+        self.ctrl_host.set(DecodeControl { token_id: token as i32, pos: pos as i32, sample });
+        self.ensure_graph(sampler.qwen_gpu())?;
+        self.hip.copy_h2d_async(self.scratch.ctrl.ptr(), self.ctrl_host.ptr(), 32)?;
+        let g = if sampler.qwen_gpu() && sample.top_p==1. { self.graph_full.as_ref() } else if sampler.qwen_gpu() { self.graph_sample.as_ref() } else { self.graph_greedy.as_ref() };
+        g.ok_or("missing decode graph")?.launch(self.hip.stream)?;
+        // Even after fallback or sampling, a later greedy turn can reuse this prefix.
+        if let Some(df)=&self.draft {df.inject(&self.hip,pos,1)?;}
+        let id = self.read_out_id()?;
+        self.finish_pick(id, sampler, sample.u)
+    }
+
+    fn finish_pick(&mut self, id: i32, sampler: &crate::inkling::Sampler, u: f64) -> Result<usize> {
+        if !sampler.greedy() && !sampler.qwen_gpu() {
+            return Ok(sampler.select_with_draw(&self.read_logits()?, u));
+        }
+        if id >= 0 && (id as usize) < self.d.vocab {
+            return Ok(id as usize);
+        }
+        if id == -2 {
+            if self.ctrl_host.get().sample.top_p==1. && std::env::var("QWEN_SAMPLE_TRACE").as_deref()==Ok("1") {
+                eprintln!("QWEN_FULL_FALLBACK");
+            }
+            let logits = self.read_logits()?;
+            return Ok(sampler.select_with_draw(&logits, u));
+        }
+        Err(format!("GPU sampling produced invalid token {id} (NaN logits?)").into())
+    }
+
+    fn pick_after_prefill(&mut self, sampler: &mut crate::inkling::Sampler) -> Result<usize> {
+        // LM head already recorded in the last prefill chunk with the matching sampler mode.
+        let u = self.ctrl_host.get().sample.u;
+        let id = self.read_out_id()?;
+        self.finish_pick(id, sampler, u)
+    }
+
+    pub(crate) fn invalidate_session(&mut self) {
+        if let Some(st)=&mut self.active {st.tokens.clear();}
+    }
+
+    // The ring wraps independently of the target KV. Save at the checkpoint,
+    // before any subsequent generation can overwrite its oldest entries.
+    fn save_ring(&self,len:usize)->Result<Vec<u8>> {
+        let Some(df)=&self.draft else{return Ok(Vec::new())};
+        self.hip.sync()?;
+        df.save_ring(&self.hip,len)
+    }
+
+    fn snapshot(&self, st: &Qwen35State, len: usize) -> Result<Snapshot> {
+        let conv = self.hip.alloc(st.recurrent_bytes[0])?;
+        let ssm = self.hip.alloc(st.recurrent_bytes[1])?;
+        unsafe {
+            hip_ctx_d2d(&self.hip, conv.ptr(), st.conv.ptr(), st.recurrent_bytes[0])?;
+            hip_ctx_d2d(&self.hip, ssm.ptr(), st.ssm.ptr(), st.recurrent_bytes[1])?;
+        }
+        Ok(Snapshot { conv, ssm, len, ring:self.save_ring(len)? })
+    }
+
+    fn restore_snapshot_into_parked(&self, snap: &Snapshot, prompt: &[usize]) -> Result<ParkedState> {
+        let active = self.active.as_ref().ok_or("no active state")?;
+        self.hip.sync()?;
+        let mut conv = vec![0u8; active.recurrent_bytes[0]];
+        let mut ssm = vec![0u8; active.recurrent_bytes[1]];
+        self.hip.copy_d2h_sync(&mut conv, snap.conv.ptr())?;
+        self.hip.copy_d2h_sync(&mut ssm, snap.ssm.ptr())?;
+        let used = active.kv_used_bytes(&self.d, snap.len);
+        let mut kv = vec![0u8; used * active.n_attn * 2];
+        for l in 0..active.n_attn {
+            let off = l * active.kv_layer_bytes;
+            self.hip.copy_d2h_sync(&mut kv[(2 * l) * used..(2 * l + 1) * used], active.k_cache.offset(off))?;
+            self.hip.copy_d2h_sync(&mut kv[(2 * l + 1) * used..(2 * l + 2) * used], active.v_cache.offset(off))?;
+        }
+        Ok(ParkedState { conv, ssm, kv, tokens: prompt[..snap.len].to_vec() })
+    }
+
+    /// Choose the state to continue from: active (exact prefix) or a parked entry, else reset.
+    /// Returns the number of reusable cached tokens.
+    fn checkout(&mut self, prompt: &[usize]) -> Result<usize> {
+        self.clock += 1;
+        let usable = |toks: &[usize]| !toks.is_empty() && toks.len() < prompt.len() && prompt.starts_with(toks);
+        let active_len = self
+            .active
+            .as_ref()
+            .filter(|s| usable(&s.tokens))
+            .map_or(0, |s| s.tokens.len());
+        let parked_best = self
+            .parked
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| usable(&e.tokens))
+            .max_by_key(|(_, e)| e.tokens.len())
+            .map(|(i, e)| (i, e.tokens.len()));
+        if active_len > 0 && active_len >= parked_best.map_or(0, |p| p.1) {
+            return Ok(active_len);
+        }
+        // Parking can evict or shift any index. Reserve the exact match first.
+        let selected = parked_best.map(|(idx, _)| self.parked.remove(idx));
+        self.park_active()?;
+        let st = self.active.as_mut().ok_or("no active state")?;
+        // A failed transfer must never leave a reusable token tag.
+        st.tokens.clear();
+        if let Some(mut entry) = selected {
+            st.unpark(&self.hip, &self.d, &entry.parked)?;
+            if let Some(df)=&self.draft {
+                df.restore_ring(&self.hip,entry.tokens.len(),&entry.ring)?;
+            }
+            let len = entry.tokens.len();
+            // Retain the pre-think checkpoint across repeat -> follow-up.
+            entry.hits = entry.hits.saturating_add(1);
+            entry.last_used = self.clock;
+            self.parked.push(entry);
+            self.trim_parked();
+            return Ok(len);
+        }
+        st.reset(&self.hip)?;
+        Ok(0)
+    }
+
+    fn park_active(&mut self) -> Result<()> {
+        let Some(st) = self.active.as_ref() else { return Ok(()) };
+        if self.max_slots <= 1 || st.tokens.is_empty() {
+            return Ok(());
+        }
+        if self.parked.iter().any(|e| e.tokens == st.tokens) {
+            return Ok(());
+        }
+        let parked = st.park(&self.hip, &self.d)?;
+        self.parked.push(CacheEntry {
+            ring:self.save_ring(st.tokens.len())?,
+            tokens: parked.tokens.clone(),
+            parked,
+            hits: 1,
+            last_used: self.clock,
+        });
+        self.trim_parked();
+        Ok(())
+    }
+
+    fn trim_parked(&mut self) {
+        while self.parked.len() >= self.max_slots {
+            let victim = self
+                .parked
+                .iter()
+                .enumerate()
+                // Preserve recent pre-think checkpoints even when three old
+                // long conversations have already filled the parked slots.
+                .min_by_key(|(_, e)| (e.hits > 1, e.last_used, e.tokens.len()))
+                .map(|(i, _)| i)
+                .unwrap();
+            self.parked.remove(victim);
+        }
+    }
+
+    /// Full chat generation with prompt-cache reuse.
+    /// `checkpoint` marks a token boundary (e.g. right before `<think>`) at which the recurrent
+    /// state is snapshotted so the next turn (which drops the thinking block) can resume from it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate(
+        &mut self,
+        prompt: &[usize],
+        checkpoint: Option<usize>,
+        max_tokens: usize,
+        end_tokens: &[usize],
+        sampler: &mut crate::inkling::Sampler,
+        stats: &mut GenStats,
+        cancelled: impl Fn() -> bool,
+        mut emit: impl FnMut(usize) -> Result<bool>,
+    ) -> Result<Option<&'static str>> {
+        if prompt.is_empty() {
+            return Err("empty prompt".into());
+        }
+        if prompt.len() >= self.context || max_tokens == 0 {
+            return Err(format!("prompt ({} tokens) exceeds the {}-token context", prompt.len(), self.context).into());
+        }
+        let mut trace = SwitchLogits::configured()?;
+        let t_prompt = Instant::now();
+        let cached = self.checkout(prompt)?;
+        stats.cache_n = cached;
+        let greedy = sampler.greedy();
+        if !greedy {
+            let sp = sampler.gpu_sample_params();
+            let mut c = self.ctrl_host.get();
+            c.sample = sp;
+            self.ctrl_host.set(c);
+        } else {
+            let mut c = self.ctrl_host.get();
+            c.sample = crate::hip::GpuSampleParams { u: 0.0, temperature: 1.0, top_p: 1.0 };
+            self.ctrl_host.set(c);
+        }
+        let st = self.active.take().ok_or("no active state")?;
+        let ck = checkpoint.filter(|&c| c > cached && c < prompt.len());
+        let mut st=st;
+        let res = (|| -> Result<Option<Snapshot>> {
+            let mut snap = None;
+            if let Some(c) = ck {
+                self.prefill_checked(&st, &prompt[cached..c], cached, None,&cancelled)?;
+                if cancelled(){return Ok(None)}
+                self.hip.sync()?;
+                snap = Some(self.snapshot(&st, c)?);
+                self.prefill_checked(&st, &prompt[c..], c, Some(sampler.qwen_gpu()),&cancelled)?;
+            } else {
+                self.prefill_checked(&st, &prompt[cached..], cached, Some(sampler.qwen_gpu()),&cancelled)?;
+            }
+            st.tokens = prompt.to_vec();
+            Ok(snap)
+        })();
+        // Captured graphs own pointers into these exact allocations. Invalidate
+        // the token tag on failure, never replace the underlying buffers.
+        self.active=Some(st);
+        if res.is_err() || cancelled() {
+            self.invalidate_session();
+            self.hip.sync()?;
+            res?;
+            stats.prompt=t_prompt.elapsed();
+            eprintln!("QWEN_CANCEL prefill");
+            return Ok(None);
+        }
+        let snap=res?;
+        let mut next = self.pick_after_prefill(sampler)?;
+        stats.prompt = t_prompt.elapsed();
+
+        let t_dec = Instant::now();
+        let max_tokens = max_tokens.min(self.context - prompt.len());
+        let mut spec=self.draft.is_some() && sampler.zero_temperature();
+        let mut policy=if spec {draft::fallback_policy()?} else {None};
+        let pad=self.hip.kernels.dense_tile.is_some()
+            && std::env::var("QWEN35_DFLASH_PAD_TAIL").as_deref()==Ok("1");
+        let mut produced=0usize;
+        let mut pending=std::collections::VecDeque::from([next]);
+        let (mut rounds,mut proposals,mut accepted,mut switched,mut padded)=(0,0,0,0,0);
+        let finish='generation: loop {
+            // Each verified ID crosses the same stop/UTF-8/SSE boundary.
+            while let Some(id)=pending.pop_front() {
+                if cancelled() || !emit(id)? {break 'generation None}
+                produced+=1;
+                next=id;
+                if end_tokens.contains(&id){break 'generation Some("eog")}
+                if produced>=max_tokens {break 'generation Some("length")}
+            }
+            if cancelled(){break None}
+            let st=self.active.as_ref().unwrap();
+            let pos=st.tokens.len();
+            if let Some(df)=self.draft.as_ref().filter(|_|spec) {
+                let started=Instant::now();
+                let round=self.verify_round(st,df,pos,next,max_tokens-produced,end_tokens,pad,true)?;
+                rounds+=1;
+                proposals+=round.inputs.len()-1;
+                accepted+=round.accepted;
+                padded+=usize::from(round.physical>round.inputs.len());
+                self.active.as_mut().unwrap().tokens.extend_from_slice(&round.inputs[..round.used]);
+                pending.extend(&round.verified[..round.used]);
+                let ms=started.elapsed().as_secs_f64()*1000.;
+                if produced+round.used<max_tokens && !end_tokens.contains(pending.back().unwrap())
+                    && policy.as_mut().is_some_and(|(p,early)|if *early {
+                        p.observe_early(pos,round.used,ms)
+                    }else{p.observe(pos,round.used,ms)}) {
+                    spec=false;
+                    switched=rounds;
+                }
+            }else{
+                pending.push_back(self.decode_step(next,pos,sampler)?);
+                if let Some(t)=&mut trace {t.record(self,pos)?;}
+                self.active.as_mut().unwrap().tokens.push(next);
+            }
+        };
+        self.hip.sync()?;
+        stats.predicted=t_dec.elapsed();
+        if std::env::var("QWEN_SAMPLE_TRACE").as_deref()==Ok("1"){
+            eprintln!("QWEN_ROUNDS rounds={rounds} accepted={accepted} proposed={proposals} switch={switched} padded={padded} gpu={} produced={produced}",sampler.qwen_gpu());
+        }
+        if finish.is_none() {
+            // A stop or disconnect can occur part-way through a verified block.
+            // Do not publish speculative rows that the client never received.
+            self.invalidate_session();
+            return Ok(None);
+        }
+
+        // Keep the pre-think snapshot as an extra parked slot so Turn 2 hits it.
+        if let Some(snap) = snap {
+            if self.max_slots > 1 {
+                let parked = self.restore_snapshot_into_parked(&snap, prompt)?;
+                self.parked.retain(|e| e.tokens != parked.tokens);
+                self.parked.push(CacheEntry {
+                    ring:snap.ring,
+                    tokens: parked.tokens.clone(),
+                    parked,
+                    hits: 2,
+                    last_used: self.clock,
+                });
+                self.trim_parked();
+            }
+        }
+        Ok(finish)
+    }
+
+    /// Greedy reference helper: prefill `prompt` from scratch and return final-token logits.
+    pub fn first_logits(&mut self, prompt: &[usize]) -> Result<Vec<f32>> {
+        if prompt.is_empty() || prompt.len() > self.context || prompt.iter().any(|&id| id >= self.vocab_size()) {
+            return Err("invalid Qwen probe input".into());
+        }
+        if let Some(path) = std::env::var_os("QWEN35_TRACE_PATH") {
+            self.trace_replay(prompt, Path::new(&path))?;
+        }
+        let st = self.active.as_mut().ok_or("no active state")?;
+        st.tokens.clear();
+        st.reset(&self.hip)?;
+        self.prefill(self.active.as_ref().unwrap(), prompt, 0, Some(false))?;
+        let logits = self.read_logits()?;
+        self.active.as_mut().unwrap().tokens = prompt.to_vec();
+        Ok(logits)
+    }
+
+    // Teacher forcing: every path receives the same IDs, independent of its argmax.
+    // The ordinary batched pass is run after both diagnostic passes from reset state.
+    fn trace_replay(&mut self, prompt: &[usize], path: &Path) -> Result<()> {
+        use std::io::Write;
+        let mut trace = std::io::BufWriter::new(std::fs::File::create(path)?);
+        // Retain all logit rows even when only the first token needs layer probes.
+        let first_only = std::env::var("QWEN35_TRACE_FIRST_ONLY").as_deref() == Ok("1");
+        for graph in [false, true] {
+            let mut out = std::io::BufWriter::new(std::fs::File::create(
+                path.with_extension(if graph { "graph.f32" } else { "step.f32" })
+            )?);
+            let st = self.active.as_mut().ok_or("no active state")?;
+            st.tokens.clear();
+            st.reset(&self.hip)?;
+            let mut sampler = crate::inkling::Sampler::new(0., 1., None);
+            for (pos, &token) in prompt.iter().enumerate() {
+                if graph {
+                    self.decode_step(token, pos, &mut sampler)?;
+                } else {
+                    self.ctrl_host.set(DecodeControl {
+                        token_id: token as i32, pos: pos as i32,
+                        sample: crate::hip::GpuSampleParams { u: 0.0, temperature: 1.0, top_p: 1.0 },
+                    });
+                    let ctrl = self.scratch.ctrl.ptr();
+                    self.hip.copy_h2d_async(ctrl, self.ctrl_host.ptr(), 32)?;
+                    self.record_forward(self.active.as_ref().unwrap(), self.hip.stream, 1,
+                        ctrl, self.scratch.ctrl.offset(4), Some(false),
+                        (!first_only || pos == 0).then_some((pos, &mut trace)),None)?;
+                }
+                self.hip.sync()?;
+                let mut bytes = vec![0; self.d.vocab * 4];
+                self.hip.copy_d2h_sync(&mut bytes, self.scratch.logits.ptr())?;
+                out.write_all(&bytes)?;
+            }
+            out.flush()?;
+        }
+        trace.flush()?;
+        // The LM head only projects the last row. Replay every prefix from
+        // a clean state to check all batch sizes, including chunk boundaries.
+        if std::env::var("QWEN35_TRACE_PREFIXES").as_deref() == Ok("1") {
+            let mut out = std::io::BufWriter::new(std::fs::File::create(path.with_extension("prefix.f32"))?);
+            let st = self.active.as_ref().ok_or("no active state")?;
+            let mut bytes = vec![0; self.d.vocab * 4];
+            for len in 1..=prompt.len() {
+                st.reset(&self.hip)?;
+                self.prefill(st, &prompt[..len], 0, Some(false))?;
+                self.hip.sync()?;
+                self.hip.copy_d2h_sync(&mut bytes, self.scratch.logits.ptr())?;
+                out.write_all(&bytes)?;
+            }
+            out.flush()?;
+        }
+        Ok(())
+    }
+}
+
+unsafe fn hip_ctx_d2d(hip: &QwenHip, dst: *mut c_void, src: *const c_void, len: usize) -> Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    let code = unsafe { (hip.api.memcpy_async)(dst, src, len, 3, hip.stream) };
+    if code != 0 {
+        return Err(format!("hipMemcpyAsync(D2D) returned HIP error {code}").into());
+    }
+    Ok(())
+}
+
+
+fn wmma_eligible(m: usize, cols: usize, rows: usize, projection: bool, projection_min: usize) -> bool {
+    m >= 16 && cols % 256 == 0 && rows % 16 == 0 && (!projection || m >= projection_min)
+}
+
+#[cfg(test)]
+#[test]
+fn dense_wmma_dispatch() {
+    for m in 1..=64 {
+        assert_eq!(wmma_eligible(m,5120,64,false,64), m >= 16);
+        assert_eq!(wmma_eligible(m,5120,64,true,64), m == 64);
+        assert!(!wmma_eligible(m,5120,64,true,usize::MAX));
+    }
+    assert!(!wmma_eligible(64,128,64,false,64));
+    assert!(!wmma_eligible(64,5120,15,false,64));
+}
