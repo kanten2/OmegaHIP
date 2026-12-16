@@ -290,7 +290,7 @@ RX 7900 XTX で開発段階の実装を比較した記録です。図ごとに�
 
 ## 精度・制限・今後
 
-プリフィルの WMMA は浮動小数点の加算順や丸めが変わり、生成系列が分岐する場合があります。Qwen3.8 は起動前に PowerShell で `$env:QWEN35_DENSE_WMMA='0'` を設定できます。Inkling は `INKLING_PREFILL_NVFP4_GATE_WMMA`、`INKLING_PREFILL_NVFP4_DOWN_WMMA`、`INKLING_PREFILL_Q_GATE_WMMA`、`INKLING_PREFILL_O_WMMA` を各0にできます。Qwen4 内蔵 MTP は今後のバージョンで対応予定です。
+プリフィルの WMMA は浮動小数点の加算順や丸めが変わり、生成系列が分岐する場合があります。Qwen3.8 は起動前に PowerShell で `$env:QWEN35_DENSE_WMMA='0'` を設定できます。Inkling は `INKLING_PREFILL_NVFP4_GATE_WMMA`、`INKLING_PREFILL_NVFP4_DOWN_WMMA`、`INKLING_PREFILL_Q_GATE_WMMA`、`INKLING_PREFILL_O_WMMA` を各0にできます。Qwen4 内蔵 MTP は実験機能で既定オフです。`cargo build --release --locked` でビルドし、起動前に PowerShell で `$env:QWEN4_MTP="1"` を指定すると温度 0 で使用します。QWEN4_MTP_WIDTH は 2（1 候補）、3、4 に対応し、計測時は QWEN4_MTP_FALLBACK=0 で自動復帰を停止できます。サンプリング時は通常生成を使います。追加メモリを使わない場合は QWEN4_MTP=0 で再起動してください。
 
 配布物の権利表示は NOTICE.ja.txt と licenses/ にあります。本体は MIT OR Apache-2.0（[LICENSE-MIT](LICENSE-MIT) または [LICENSE-APACHE](LICENSE-APACHE)）です。モデルと外部 DLL には各提供元の条件が適用されます。
 

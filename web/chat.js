@@ -778,7 +778,7 @@ function drawStatus(s) {
   $("memory").textContent=sys.ram_bytes?tr("@memory",{
     used:format((s.vram_mib??NaN)/1024),total:format(s.gpu?.vram_bytes/2**30),
     ram:format((sys.ram_bytes-sys.available_ram_bytes)/2**30),max:format(sys.ram_bytes/2**30)}):"";
-  $("draft").textContent=s.dflash2==null?"":tr(s.dflash2?"@draft":"@noDraft");
+  $("draft").textContent=s.mtp!=null?tr(s.mtp?"@mtp":"@noMtp"):s.dflash2==null?"":tr(s.dflash2?"@draft":"@noDraft");
   $("rates").textContent=last?tr("@speeds",{p:format(last.prefill),d:format(last.decode),t:format(last.ttft)}):"";
   $("context").textContent=s.context?tr("@context",{used:last?.used||0,limit:s.context}):"";
 }

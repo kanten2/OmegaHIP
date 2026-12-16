@@ -60,7 +60,7 @@ fn render(mut out:Value,start:&Value,limit:u64)->Value{
     let gib=|v:&Value|v.as_u64().map(|b|((b as f64/1073741824.)*100.).round()/100.);
     let fields=json!({"version":env!("CARGO_PKG_VERSION"),"gpu":gpu["name"],"gfx":gpu["gfx"],
         "vram_gib":gib(&gpu["vram_bytes"]),"ram_gib":gib(&sys["ram_bytes"]),"model_id":model,"quant":quant,
-        "context":start["context"],"dflash2":start["dflash2"],"wmma":wmma,"startup_ms":start["startup_total_ms"],
+        "context":start["context"],"mtp":start["mtp"],"dflash2":start["dflash2"],"wmma":wmma,"startup_ms":start["startup_total_ms"],
         "token_limit":limit,"temperature":0,"protocol":"count-v1"});
     out.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
     let mut md=String::from("## OmegaHIP benchmark\n\n| Metric | Value |\n|---|---:|\n");

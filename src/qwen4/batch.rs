@@ -32,6 +32,8 @@ impl<'a> Batch<'a>{
         attention:hip.alloc(x.heads*x.limit*width*4)?})
  }
 
+ pub fn residual(&self)->Ptr{ self.arena.offset(5*self.stride) }
+
  pub fn run(&self,layers:&[Layer],pl:&PleLayer,embed:Ptr,tokens:&[u32],features:Ptr,
             pos:usize,position:Ptr,events:&mut Option<PrefillEvents>)->Result<()>{
     let o=&self.ops;

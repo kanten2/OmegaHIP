@@ -257,7 +257,7 @@ These charts track experimental builds on the RX 7900 XTX. Each chart has its ow
 
 ## Performance and limitations
 
-These release measurements apply only to Windows x64 on the AMD Radeon RX 7900 XTX (`gfx1100`, 24 GiB). Speeds on other GPUs are unknown. Inkling reached 72.12 tok/s on uncached short256. Warm Qwen4 prefill at 1,293 inputs took 1.9209 s versus 0.8430 s for llama.cpp. WMMA can change rounding and generated text. See the Japanese guide for the full table and precision switches. Support for Qwen4 built-in MTP is planned for a future release.
+These release measurements apply only to Windows x64 on the AMD Radeon RX 7900 XTX (`gfx1100`, 24 GiB). Speeds on other GPUs are unknown. Inkling reached 72.12 tok/s on uncached short256. Warm Qwen4 prefill at 1,293 inputs took 1.9209 s versus 0.8430 s for llama.cpp. WMMA can change rounding and generated text. See the Japanese guide for the full table and precision switches. Qwen4 built-in MTP is experimental and off by default. Build with `cargo build --release --locked`. Set `$env:QWEN4_MTP="1"` in PowerShell before starting the server to test greedy decoding. Width 2 proposes one token. QWEN4_MTP_WIDTH accepts 2, 3 or 4. QWEN4_MTP_FALLBACK=0 disables automatic recovery for measurement. Sampling bypasses speculation. Restart with QWEN4_MTP=0 to free the extra allocations.
 
 We also verified loading and a first response with Qwen3.6-35B-A3B on the auto router.
 

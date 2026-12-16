@@ -221,6 +221,8 @@ macro_rules! go {
 }
 #[path="batch.rs"]
 mod batch;
+#[path="mtp.rs"]
+mod mtp;
 struct Ops<'a>{
     hc_fused:bool,
     hip:&'a QwenHip, _module:LoadedModule,funcs:BTreeMap<&'static str,Ptr>,
@@ -316,6 +318,27 @@ pub(crate) fn run()->Result<()>{
     let paths=args.map(PathBuf::from).collect::<Vec<_>>();
     let repeats=std::env::var("QWEN4_PLE_REPEAT").unwrap_or_else(|_|"1".into()).parse::<usize>()?;
     if !(1..=10).contains(&repeats) {return Err("expected QWEN4_PLE_REPEAT=1..10".into())}
+    // Local regression harness: one worker, multiple consecutive requests.
+    if let Some(path)=std::env::var_os("QWEN4_TEST_CASES"){
+        let cases:Vec<(Vec<u32>,usize)>=serde_json::from_slice(&std::fs::read(path)?)?;
+        return with_engine(runtime,&paths,CONTEXT,false,boot,|generate|{
+            let startup=boot.elapsed().as_secs_f64()*1000.;
+            let mut reports=Vec::new();
+            for (prompt,n) in cases{
+                let now=Instant::now();
+                let mut first=None;
+                let mut r=generate(prompt,n,&mut Sampler::new(0.,1.,None),&mut |id|{
+                    if id.is_some() && first.is_none(){first=Some(now.elapsed().as_secs_f64()*1000.)}
+                    Ok(true)
+                })?.report;
+                r["e2e_ms"]=json!(now.elapsed().as_secs_f64()*1000.);
+                r["ttft_ms"]=json!(first);
+                reports.push(r);
+            }
+            println!("{}",json!({"startup_ms":startup,"cases":reports}));
+            Ok(())
+        });
+    }
     let max_pos=history.len().saturating_add(count).saturating_sub(1);
     with_engine(runtime, &paths, max_pos, false, boot, |generate| {
         let mut trials=Vec::new();
@@ -370,10 +393,13 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
     if caps.wave_size!=32 || !caps.has_dp4a{
         return Err("need RDNA3/4 Wave32 and dp4a".into())
     }
-    crate::autoconfig::budget("qwen4exp",caps.vram_free_bytes,total,max_pos,true,false)?;
+    let use_mtp=std::env::var("QWEN4_MTP").as_deref()==Ok("1");
+    // Extra workspace covers HC rows, QSA, a recurrence checkpoint and a narrow batch.
+    let reserve=if use_mtp{mtp::inventory(m)?.iter().map(|s|s.1).sum::<usize>()+384*1024*1024}else{0};
+    crate::autoconfig::budget("qwen4exp",caps.vram_free_bytes,total+reserve,max_pos,true,false)?;
     let mut regions=Vec::new();
     for (off,len) in spans { regions.push((off,hip.upload_file_region(m.path(),off,len)?)); }
-    let trunk=Trunk{model:m,regions};
+    let mut trunk=Trunk{model:m,regions};
     let layers=(0..x.layers).map(|i|layer(&trunk,&hip,&x,i)).collect::<Result<Vec<_>>>()?;
     let d=x.d;
     let h=x.hidden;
@@ -403,8 +429,8 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
     } else {None};
     let arena=hip.alloc(18*stride)?;
     let [state,packed,normed,low,gates,mixed,qz,k,v,qn,kn,gate,branch,scores,ids,weights,up,down]=std::array::from_fn(|i|arena.offset(i*stride));
-    let hc_fused=std::env::var("QWEN4_HC_FUSED").map_or(server,|v|v=="1");
-    let moe_wave=std::env::var("QWEN4_MOE_WAVE").map_or(server,|v|v=="1");
+    let hc_fused=std::env::var("QWEN4_HC_FUSED").map_or(server||use_mtp,|v|v=="1");
+    let moe_wave=std::env::var("QWEN4_MOE_WAVE").map_or(server||use_mtp,|v|v=="1");
     let o=Ops{hc_fused,hip:&hip,x:&x,_module:module,funcs,packed,normed,low,gates,mixed};
     let pos_buf=hip.alloc(x.limit*4)?;
     hip.copy_h2d_sync(pos_buf.ptr(),&(0..x.limit as u32).flat_map(u32::to_le_bytes).collect::<Vec<_>>())?;
@@ -480,11 +506,11 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
         }
         Some(batch::Batch::new(&hip,&x,width,stride)?)
     }else{None};
-    let gpu=PleGpu::new(&hip,t,ple.sizes.len()*width)?;
+    let gpu=PleGpu::new(&hip,t,ple.sizes.len()*if use_mtp{width.max(4)}else{width})?;
     // Keep the single launch for short histories. Reuse one FP32 score
     // buffer across all attention layers and positions on this stream.
     const SPLIT_AFTER: usize = 64;
-    let parallel=max_pos>=FIRST_SPARSE || std::env::var("QWEN4_GQA_PARALLEL").map_or(server,|v|v=="1");
+    let parallel=max_pos>=FIRST_SPARSE || std::env::var("QWEN4_GQA_PARALLEL").map_or(server||use_mtp,|v|v=="1");
     let attention=if parallel && max_pos>SPLIT_AFTER {
         Some(hip.alloc(x.heads*x.limit*4)?)
     }else{None};
@@ -526,6 +552,22 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
         Some(Snapshot::new(&hip, buffers)?)
     } else { None };
     crate::startup::add("weight_transfer_ms",weights_at.elapsed());
+    let mtp_start=Instant::now();
+    let draft=if use_mtp{Some(mtp::Draft::load(&mut trunk,&hip,&x)?)}else{None};
+    let mut valid=0usize;
+    let verify=if let Some(a)=&draft{
+        let mut bufs=vec![&pl.history];
+        for l in &layers{
+            if let Mixer::Delta{history,state,..}=&l.mix{bufs.extend([history,state]);}
+            if [&l.attn,&l.ffn].iter().any(|h|h.down.fmt!=8 || h.up.fmt!=8){
+                return Err("NextN verification requires Q8 HC".into())
+            }
+        }
+        Some((batch::Batch::new(&hip,&x,a.width,stride)?,Snapshot::new(&hip,bufs)?))
+    }else{None};
+    let load_ms=if use_mtp{hip.sync()?;mtp_start.elapsed().as_secs_f64()*1000.}else{0.};
+    crate::startup::set("mtp_load_ms",load_ms);
+    crate::startup::set("mtp",use_mtp);
     let mut calls=0usize;
     serve(&mut |mut history:Vec<u32>,count:usize,sampler:&mut Sampler,emit:&mut dyn FnMut(Option<usize>)->Result<bool>| {
     let n=history.len();
@@ -553,11 +595,25 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
             // Causal attention overwrites KV at the current position before reading it.
         }
     }
+    valid=valid.min(cache_n);
+    let enabled=use_mtp && sampler.greedy() && hc_fused && moe_wave;
+    let recover=std::env::var("QWEN4_MTP_FALLBACK").as_deref()!=Ok("0");
+    let oracle=std::env::var("QWEN4_MTP_ORACLE").ok().filter(|_|!server && enabled)
+        .map(|s|s.split(',').map(str::parse::<u32>).collect::<std::result::Result<Vec<_>,_>>()).transpose()?;
+    if oracle.as_ref().is_some_and(|ids|ids.iter().any(|&id|id as usize>=vocab)){return Err("bad oracle IDs".into())}
+    let mut draft_trace=std::env::var_os("QWEN4_MTP_TRACE").filter(|_|!server && enabled).map(std::fs::File::create).transpose()?;
+    let (mut rounds,mut accepts,mut proposals,mut replay)=(0usize,0usize,0usize,0usize);
+    let (mut draft_ms,mut verify_ms,mut catchup_ms,mut base_ms)=(0.,0.,0.,0.);
+    let mut recovered=false;
     let mut sums=[BTreeMap::<&str,f64>::new(),BTreeMap::new()];
 
     hip.sync()?;
     // Raw FP32 checkpoint rows for verification without layer callbacks.
-    let mut output_rows=std::env::var_os("QWEN4_LOGITS").filter(|_|!server).map(std::fs::File::create).transpose()?;
+    let mut output_rows=std::env::var_os("QWEN4_LOGITS").filter(|_|!server).map(|path|{
+        if std::env::var_os("QWEN4_TEST_CASES").is_some(){
+            std::fs::File::create(PathBuf::from(path).join(format!("{trial}.bin")))
+        }else{std::fs::File::create(path)}
+    }).transpose()?;
     let trace_history=std::env::var_os("QWEN4_HISTORY").is_some() && n<=64;
     let mut trace=std::env::var_os("QWEN4_TRACE").filter(|_|!server).map(std::fs::File::create).transpose()?.map(std::io::BufWriter::new);
     let trial_before=sample()?;
@@ -584,6 +640,9 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
             if let Some(ev)=&mut events{ev.restart()?;}
             let features=gpu.upload(&bytes)?;
             b.run(&layers,&pl,embed,&history[cursor..end],features,cursor,pos_buf.offset(cursor*4),&mut events)?;
+            if let Some(a)=&draft{
+                mtp::copy(&hip,a.hc.offset((cursor+1)*h*4),b.residual(),(end-cursor)*h*4)?;
+            }
             if let Some(ev)=&events{
                 for (label,ms) in ev.totals()?{*sums[0].entry(label).or_default()+=f64::from(ms);}
             }
@@ -595,7 +654,82 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
             }
         }
     }
-    for pos in cursor..n+count-1{
+    let mut next=cursor;
+    let mut baseline_steps=0;
+    'decode: for pos in cursor..n+count-1{
+        if pos<next{continue}
+        let mut single=None;
+        if let Some(a)=draft.as_ref().filter(|_|enabled && !recovered && (!recover || baseline_steps>=3) && pos>=n && n+count-1-pos>=2){
+            let (b,undo)=verify.as_ref().unwrap();
+            let begin=Instant::now();
+            while valid<pos{
+                if valid%64==0 && server && !emit(None)?{finish="cancelled";hip.sync()?;break 'decode}
+                a.step(&o,&arena,stride,embed,output,&pos_buf,attention.as_ref(),valid,history[valid],
+                    a.hc.offset(valid*h*4),logits.ptr(),&mut host,false,if valid<2{draft_trace.as_mut()}else{None})?;
+                valid+=1;
+            }
+            hip.sync()?;
+            catchup_ms+=begin.elapsed().as_secs_f64()*1000.;
+            let start_round=Instant::now();
+            let m=a.width.min(n+count-1-pos);
+            let mut inputs=vec![history[pos]];
+            for j in 0..m-1{
+                let hidden=if j==0{a.hc.offset(pos*h*4)}else{state};
+                let predicted=a.step(&o,&arena,stride,embed,output,&pos_buf,attention.as_ref(),pos+j,inputs[j],
+                    hidden,logits.ptr(),&mut host,true,if j==0 && pos<2{draft_trace.as_mut()}else{None})?;
+                inputs.push(oracle.as_ref().and_then(|v|v.get(pos+j+1-n)).copied().unwrap_or(predicted));
+            }
+            // Chained rows used draft residuals. Only the first row used target HC.
+            valid=pos+1;
+            draft_ms+=start_round.elapsed().as_secs_f64()*1000.;
+            let verifying=Instant::now();
+            undo.transfer(&hip,false)?;
+            let mut staged=history.clone();
+            staged.extend_from_slice(&inputs[1..]);
+            bytes.clear();
+            for j in pos..pos+m{
+                ple.indices(&staged[..j],staged[j],&mut rows);
+                for &row in &rows{
+                    let off=row*t.row_bytes;
+                    bytes.extend_from_slice(&data[off..off+t.row_bytes]);
+                }
+            }
+            let features=gpu.upload(&bytes)?;
+            b.run(&layers,&pl,embed,&inputs,features,pos,pos_buf.offset(pos*4),&mut None)?;
+            let mut predicted=Vec::new();
+            let mut saved=Vec::new();
+            for j in 0..m{
+                o.hc(b.residual().wrapping_byte_add(j*h*4),&head)?;
+                o.dense(output,packed,logits.ptr())?;
+                hip.sync()?;
+                hip.copy_d2h_sync(&mut host,logits.ptr())?;
+                predicted.push(mtp::argmax(&host)?);
+                if output_rows.is_some(){saved.push(host.clone());}
+            }
+            let mut keep=mtp::accepted(&inputs,&predicted)+1;
+            if let Some(end)=predicted[..keep].iter().position(|&v|v as u64==ple.eos||ends.contains(&(v as usize))){keep=end+1;}
+            if keep<m{
+                // Append-only KV and pooled keys above the cursor are never read before overwrite.
+                undo.transfer(&hip,true)?;
+                b.run(&layers,&pl,embed,&inputs[..keep],features,pos,pos_buf.offset(pos*4),&mut None)?;
+                replay+=1;
+            }
+            mtp::copy(&hip,a.hc.offset((pos+1)*h*4),b.residual(),keep*h*4)?;
+            hip.sync()?;
+            verify_ms+=verifying.elapsed().as_secs_f64()*1000.;
+            rounds+=1; proposals+=m-1; accepts+=keep-1;
+            if recover && mtp::fallback(rounds,accepts,draft_ms+verify_ms+catchup_ms,base_ms/3.){recovered=true;}
+            for (j,&token) in predicted[..keep].iter().enumerate(){
+                if let Some(file)=&mut output_rows{use std::io::Write;file.write_all(&saved[j])?;}
+                history.push(token);
+                if !emit(Some(token as usize))?{finish="cancelled";break 'decode}
+                if token as u64==ple.eos || ends.contains(&(token as usize)){finish="eog";break 'decode}
+            }
+            next=pos+keep;
+            continue;
+        }
+        if enabled && pos>=n && baseline_steps<3{single=Some(Instant::now());}
+
         if pos+1==n {
             if let Some(saved) = &snapshot { saved.transfer(&hip,false)?; }
         }
@@ -748,6 +882,7 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
             dump!(format!("l_last-{idx}"),state,h);
             dump!(format!("ffn_out-{idx}"),branch,d);
         }
+        if let Some(a)=&draft{mtp::copy(&hip,a.hc.offset((pos+1)*h*4),state,h*4)?;}
         if pos+1>=n{
             o.hc(state,&head)?;
             mark!("head");
@@ -789,6 +924,7 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
                 return Err(format!("invalid sampled token {picked} at {pos}").into());
             };
             history.push(token);
+            if let Some(timer)=single{baseline_steps+=1;base_ms+=timer.elapsed().as_secs_f64()*1000.;}
         }
         if let Some(ev)=&events{
             for (label,ms) in ev.totals()?{*sums[part].entry(label).or_default()+=f64::from(ms);}
@@ -807,6 +943,12 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
     let decode_ms=start.elapsed().as_secs_f64()*1000.-prompt_ms;
     let mut report=json!({"tiles":width>1 && std::env::var("QWEN4_PREFILL_TILES").as_deref()!=Ok("0"),"batch":width,"cache_n":cache_n,"prompt":n,"finish_reason":finish,"generated":&history[n..],"prompt_ms":prompt_ms,"decode_ms":decode_ms,
         "decode_steps":history.len()-n-1,"profile":profile,"moe_wave":moe_wave,"hc_fused":hc_fused,"parallel":parallel,"split_steps":if parallel{(history.len()-1).saturating_sub(SPLIT_AFTER)}else{0},"hip_ms":sums,"gather_ms":gather_ms,"trunk_bytes":total});
+    if let Some(a)=&draft{
+        report["mtp"]=json!({"enabled":enabled,"width":a.width,"mtp_load_ms":load_ms,"draft_ms":draft_ms,
+            "verify_ms":verify_ms,"catchup_ms":catchup_ms,"accepted":accepts,"proposals":proposals,
+            "rounds":rounds,"replays":replay,"fallback":recovered,"base_ms":base_ms});
+        if server{eprintln!("{}",json!({"event":"qwen4_mtp","stats":report["mtp"]}));}
+    }
     if bench {
         report["ple"]=json!({"mode":mode,"trial":trial,"bytes":data.len(),"startup_ms":startup_ms,
             "preload_ms":preload_ms,"before":before,"ready":ready,"trial_before":trial_before,

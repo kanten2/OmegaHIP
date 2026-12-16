@@ -45,7 +45,7 @@ pub fn route(app:Router,c:Arc<control::Control>,addr:SocketAddr)->Router{
             }
             if c.blocked(){state="stopping"}
             let body=json!({"version":env!("CARGO_PKG_VERSION"),"state":state,"model":live.model,
-                "gpu":live.boot["gpu"],"context":live.boot["context"],"dflash2":live.boot["dflash2"],
+                "gpu":live.boot["gpu"],"context":live.boot["context"],"mtp":live.boot["mtp"],"dflash2":live.boot["dflash2"],
                 "system":system,"vram_mib":memory,"last":latest});
             ([(axum::http::header::CACHE_CONTROL,"no-store")],Json(body)).into_response()
         }
