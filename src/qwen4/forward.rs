@@ -76,7 +76,7 @@ mod qsa_tests {
         assert_eq!(index_grid(2050,1),(false,false));
         assert_eq!(index_grid(2051,1),(true,true));
         assert_eq!(index_grid(2052,1),(false,true));
-        for width in [1,32,64] {
+        for width in [1,32,64,128] {
             for start in 0..=CONTEXT-width {
                 let visible=start+1..=start+width;
                 assert_eq!(index_grid(start,width),(
@@ -396,16 +396,23 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
     let auto=setting.is_none() && server && crate::autoconfig::autoconfig_enabled()
         && crate::autoconfig::qwen4_mtp_default(&caps)
         && ["QWEN4_HC_FUSED","QWEN4_MOE_WAVE"].iter().all(|key|std::env::var(key).map_or(true,|v|v=="1"));
-    // HC rows, QSA, 64-row scratch and up to three DeltaNet snapshots.
+    let batch_override=std::env::var("QWEN4_PREFILL_BATCH");
+    let requested=std::env::var("QWEN4_PREFILL_FAST");
+    let fast=requested.as_deref().map_or_else(
+        |_| server && crate::autoconfig::autoconfig_enabled() && crate::autoconfig::verified_xtx(&caps),
+        |v|v=="1");
+    // Extra prompt scratch and transposed V. No change to the verification journal.
+    let wide=batch_override.as_deref()==Ok("128") || (batch_override.is_err() && fast);
+    let total_budget=total+if wide {160<<20} else if fast {8<<20} else {0};
     let extra=||mtp::inventory(m).map(|spans|spans.iter().map(|s|s.1).sum::<usize>()+640*1024*1024);
     let reserve=if setting.as_deref()==Some(std::ffi::OsStr::new("1")){
         extra()?
     }else if auto{
         extra().ok().filter(|n|crate::autoconfig::budget("qwen4exp",caps.vram_free_bytes,
-            total+n,max_pos,true,false).is_ok()).unwrap_or(0)
+            total_budget+n,max_pos,true,false).is_ok()).unwrap_or(0)
     }else{0};
     let use_mtp=reserve!=0;
-    crate::autoconfig::budget("qwen4exp",caps.vram_free_bytes,total+reserve,max_pos,true,false)?;
+    crate::autoconfig::budget("qwen4exp",caps.vram_free_bytes,total_budget+reserve,max_pos,true,false)?;
     let mut regions=Vec::new();
     for (off,len) in spans { regions.push((off,hip.upload_file_region(m.path(),off,len)?)); }
     let mut trunk=Trunk{model:m,regions};
@@ -501,19 +508,20 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
     let mut host=vec![0u8;vocab*4];
     let mut rows=Vec::new();
     let mut bytes=Vec::new();
-    let width=match std::env::var("QWEN4_PREFILL_BATCH").as_deref(){
-        Ok("32")=>32, Ok("64")=>64,
+    let width=match batch_override.as_deref(){
+        Ok("32")=>32, Ok("64")=>64, Ok("128")=>128,
+        Err(_) if fast && hc_fused && moe_wave=>128,
         Err(_) if server && crate::autoconfig::autoconfig_enabled()
             && hc_fused && moe_wave && caps.name.eq_ignore_ascii_case("AMD Radeon RX 7900 XTX")
             && layers.iter().all(|l| [&l.attn,&l.ffn].iter().all(|a|a.down.fmt==8 && a.up.fmt==8))=>64,
         Ok("0"|"1")|Err(_)=>1,
-        _=>return Err("expected QWEN4_PREFILL_BATCH=0|1|32|64".into())
+        _=>return Err("expected QWEN4_PREFILL_BATCH=0|1|32|64|128".into())
     };
     let batch=if width>1 && max_pos>2{
         if !layers.iter().all(|l| [&l.attn,&l.ffn].iter().all(|a|a.down.fmt==8 && a.up.fmt==8)){
             return Err("batch HC requires Q8_0".into())
         }
-        Some(batch::Batch::new(&hip,&x,width,stride)?)
+        Some(batch::Batch::new(&hip,&x,width,stride,fast)?)
     }else{None};
     let gpu=PleGpu::new(&hip,t,ple.sizes.len()*if use_mtp{width.max(4)}else{width})?;
     // Keep the single launch for short histories. Reuse one FP32 score

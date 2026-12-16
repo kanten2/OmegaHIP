@@ -44,9 +44,23 @@ __device__ __forceinline__ Group expand(const uint8_t* p,int g) {
     return {__builtin_convertvector(a,Half),__builtin_convertvector(b,Half),d,offset};
 }
 
-template<int F>
+// One expansion per activation block, shared across all output rows.
+// Group the same K block across adjacent tokens for contiguous wave loads.
+struct Expanded {
+    Half a,b;
+};
+extern "C" __global__ void dense_pack_half(const Q8ActBlock* src, Expanded* dst, int blocks, int m) {
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=m*blocks) return;
+    Bytes a,b;
+    __builtin_memcpy(&a,src[i].qs,16);
+    __builtin_memcpy(&b,src[i].qs+4,16);
+    dst[(i%blocks)*m+i/blocks]={__builtin_convertvector(a,Half),__builtin_convertvector(b,Half)};
+}
+
+template<int F,bool packed=false>
 __device__ __forceinline__ void project(const uint8_t* w,const Q8ActBlock* x,float* out,
-    int cols,int rows,const float* residual,int op,int m) {
+    int cols,int rows,const float* residual,int op,int m,const Expanded* half_x=nullptr) {
     constexpr int stride=F==23?136:F==12?144:176;
     const int lane=threadIdx.x%32, wave=threadIdx.x/32;
     const int row=blockIdx.x*16+lane%16, start=blockIdx.y*32;
@@ -59,11 +73,17 @@ __device__ __forceinline__ void project(const uint8_t* w,const Q8ActBlock* x,flo
             #pragma unroll
             for(int t=0;t<2;t++) {
                 const auto& src=x[min(start+t*16+lane%16,m-1)*(cols/32)+block*8+g];
-                Bytes a,b;
-                __builtin_memcpy(&a,src.qs,16);
-                __builtin_memcpy(&b,src.qs+4,16);
-                Vec dot=__builtin_amdgcn_wmma_f32_16x16x16_f16_w32(__builtin_convertvector(a,Half),v.a,Vec{});
-                dot=__builtin_amdgcn_wmma_f32_16x16x16_f16_w32(__builtin_convertvector(b,Half),v.b,dot);
+                Expanded h;
+                if constexpr(packed) {
+                    h=half_x[(block*8+g)*m+min(start+t*16+lane%16,m-1)];
+                } else {
+                    Bytes a,b;
+                    __builtin_memcpy(&a,src.qs,16);
+                    __builtin_memcpy(&b,src.qs+4,16);
+                    h={__builtin_convertvector(a,Half),__builtin_convertvector(b,Half)};
+                }
+                Vec dot=__builtin_amdgcn_wmma_f32_16x16x16_f16_w32(h.a,v.a,Vec{});
+                dot=__builtin_amdgcn_wmma_f32_16x16x16_f16_w32(h.b,v.b,dot);
                 #pragma unroll
                 for(int i=0;i<8;i++) {
                     int j=2*i+lane/16;
@@ -91,6 +111,16 @@ __device__ __forceinline__ void project(const uint8_t* w,const Q8ActBlock* x,flo
 extern "C" __global__ DENSE_BLOCK_LIMIT void dense_wmma_##F(const uint8_t* w,const Q8ActBlock* x,float* out, \
         int cols,int rows,const float* residual,int op,int m) { \
     q38::project<F>(w,x,out,cols,rows,residual,op,m); \
+}
+Q38_WMMA(12)
+Q38_WMMA(13)
+Q38_WMMA(23)
+#undef Q38_WMMA
+
+#define Q38_WMMA(F) \
+extern "C" __global__ DENSE_BLOCK_LIMIT void dense_half_##F(const uint8_t* w,const Q8ActBlock* x,float* out, \
+        int cols,int rows,const float* residual,int op,int m,const q38::Expanded* expanded) { \
+    q38::project<F,true>(w,x,out,cols,rows,residual,op,m,expanded); \
 }
 Q38_WMMA(12)
 Q38_WMMA(13)

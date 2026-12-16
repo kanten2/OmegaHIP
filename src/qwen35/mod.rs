@@ -267,6 +267,7 @@ struct Scratch {
     gate: DeviceBuffer,
     split_meta: DeviceBuffer,
     split_acc: DeviceBuffer,
+    half_input: Option<DeviceBuffer>,
     scores_moe: DeviceBuffer,
     top_ids: DeviceBuffer,
     top_w: DeviceBuffer,
@@ -625,6 +626,9 @@ impl Qwen35Engine {
             q: hip.alloc(m * d.n_head * d.head_dim * f)?,
             gate: hip.alloc(m * d.n_head * d.head_dim * f)?,
             split_meta: hip.alloc(splits * 2 * f)?,
+            half_input: if hip.kernels.pack_half.is_some() {
+                Some(hip.alloc(m*d.n_embd.max(d.ffn).max(d.val_dim).max(d.n_head*d.head_dim)*2)?)
+            }else{None},
             split_acc: hip.alloc((splits * d.head_dim).max(m*d.ffn) * f)?,
             scores_moe: hip.alloc(m * (d.n_expert + 1) * f)?,
             top_ids: hip.alloc(m * d.top_k.max(1) * 4)?,
@@ -696,10 +700,22 @@ impl Qwen35Engine {
             match fmt { 12 => Some(funcs[0]), 13 => Some(funcs[1]), 23 => Some(funcs[2]), _ => None }
         };
         macro_rules! wmma_project {
-            ($f:expr,$w:expr,$x:expr,$y:expr,$cols:expr,$rows:expr,$res:expr,$op:expr) => {
-                launch!(hip,$f,((($rows)/16) as u32,mi.div_ceil(32),1),(128,1,1),0,stream;
-                    $w,$x,$y,($cols) as i32,($rows) as i32,$res,$op as i32,mi as i32)?
-            };
+            ($f:expr,$w:expr,$x:expr,$y:expr,$cols:expr,$rows:expr,$res:expr,$op:expr) => {{
+                let grid=((($rows)/16) as u32,mi.div_ceil(32),1);
+                if let (Some(pack),Some(input))=(k.pack_half,&s.half_input) {
+                    let nb=($cols)/32;
+                    // The up projection immediately follows gate on the same stream.
+                    if $op!=2 {
+                        launch!(hip,pack,(((m*nb).div_ceil(128)) as u32,1,1),(128,1,1),0,stream;
+                            $x,input.ptr(),nb as i32,mi as i32)?;
+                    }
+                    launch!(hip,$f,grid,(128,1,1),0,stream;
+                        $w,$x,$y,($cols) as i32,($rows) as i32,$res,$op as i32,mi as i32,input.ptr())?;
+                }else{
+                    launch!(hip,$f,grid,(128,1,1),0,stream;
+                        $w,$x,$y,($cols) as i32,($rows) as i32,$res,$op as i32,mi as i32)?;
+                }
+            }};
         }
         let mixer=k.mixer_batch.as_ref().filter(|_| m>=16);
         // The score workspace is free both before QKV and after the value reduction.
@@ -1019,8 +1035,9 @@ impl Qwen35Engine {
                 let up=wmma(layer.up_fmt,d.n_embd,d.ffn,false);
                 if let Some((a,b))=gate.zip(up) {
                     wmma_project!(a,layer.gate_exps,s.xq8.ptr(),tmp,d.n_embd,d.ffn,null,0);
+                    mark!("ffn_gate");
                     wmma_project!(b,layer.up_exps,s.xq8.ptr(),tmp,d.n_embd,d.ffn,null,2);
-                    mark!("ffn_fused");
+                    mark!("ffn_up");
                 } else {
                     if let Some(v)=inputs {
                         launch!(hip,v.pack,((d.n_embd/8).div_ceil(256) as u32,mi,1),(256,1,1),0,stream;

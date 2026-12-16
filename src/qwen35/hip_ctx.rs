@@ -377,6 +377,7 @@ pub(crate) struct QwenKernels {
     pub moe_probe: Option<[*mut c_void; 2]>,
     pub gdn_probe: Option<*mut c_void>,
     _sample_mod: LoadedModule,
+    pub pack_half: Option<*mut c_void>,
     pub wmma: Option<([*mut c_void; 3], usize)>,
     pub mixer_batch: Option<MixerBatch>,
     pub shared_k: Option<SharedK>,
@@ -562,14 +563,18 @@ impl QwenKernels {
         let output = if matches!(mode, Ok("order-mixer")) { alt } else { &qm };
         let moe = if matches!(mode, Ok("order-moe")) { alt } else { &qm };
         let sm = LoadedModule::from_image(api, sample_img)?;
+        let prepack = std::env::var("QWEN38_PREFILL_FAST").as_deref() == Ok("1");
         Ok(Self {
+            pack_half: if prepack && api.target.wmma() {
+                dm.as_ref().map(|module|module.func(c"dense_pack_half")).transpose()?
+            }else{None},
             wmma: match (&dm, std::env::var("QWEN35_DENSE_WMMA").as_deref()) {
                 _ if !api.target.wmma() => None,
                 (None, _) | (_, Ok("0") | Err(std::env::VarError::NotPresent)) => None,
                 (Some(module), Ok(mode @ ("ffn" | "all" | "auto"))) => Some(([
-                    module.func(c"dense_wmma_12")?,
-                    module.func(c"dense_wmma_13")?,
-                    module.func(c"dense_wmma_23")?,
+                    module.func(if prepack {c"dense_half_12"} else {c"dense_wmma_12"})?,
+                    module.func(if prepack {c"dense_half_13"} else {c"dense_wmma_13"})?,
+                    module.func(if prepack {c"dense_half_23"} else {c"dense_wmma_23"})?,
                 ], match mode { "all" => 16, "auto" => 64, _ => usize::MAX })),
                 _ => return Err("QWEN35_DENSE_WMMA requires 0, ffn, auto or all".into()),
             },
@@ -1046,8 +1051,11 @@ impl<'a> PrefillEvents<'a> {
     pub fn totals(&self) -> Result<std::collections::BTreeMap<&'static str, f32>> {
         let mut sums = std::collections::BTreeMap::<_, f32>::new();
         let events = &self.events[..self.labels.len()];
+        let wait=std::time::Instant::now();
         unsafe {
             check("hipEventSynchronize", (self.api.event_sync)(events[events.len()-1]))?;
+            // Host wait overlaps the events above. Never add it to GPU time.
+            sums.insert("host_event_wait",wait.elapsed().as_secs_f32()*1000.);
             for (pair,label) in events.windows(2).zip(&self.labels[1..]) {
                 let mut ms = 0.0;
                 check("hipEventElapsedTime", (self.api.event_elapsed)(&mut ms, pair[0], pair[1]))?;

@@ -829,8 +829,8 @@ async fn serve_with_options(
                     qwen_context = profile.context_length;
                     if architecture == "qwen35" {
                         opts.draft_path=profile.draft_path;
-                        if device.as_ref().is_some_and(|d| d.name.eq_ignore_ascii_case("AMD Radeon RX 7900 XTX")) {
-                            crate::autoconfig::apply_qwen_dense_defaults();
+                        if let Some(dev)=device.as_ref().filter(|d| d.name.eq_ignore_ascii_case("AMD Radeon RX 7900 XTX")) {
+                            crate::autoconfig::apply_qwen_dense_defaults(dev);
                             eprintln!("QWEN35_DENSE_WMMA={}", std::env::var("QWEN35_DENSE_WMMA").unwrap_or_default());
                         }
                     }

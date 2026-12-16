@@ -13,6 +13,7 @@ pub(super) struct Batch<'a> {
     paired:DeviceBuffer,
     gathered:DeviceBuffer,
     attention:DeviceBuffer,
+    value_pairs:Option<DeviceBuffer>,
     journal:Option<Journal>,
 }
 // The last row stays live. Earlier rows are saved directly by the
@@ -23,8 +24,8 @@ struct Journal {
     width:usize,
 }
 impl<'a> Batch<'a>{
- pub fn new(hip:&'a QwenHip,x:&'a Dims,width:usize,stride:usize)->Result<Self>{
-    Self::allocate(hip,x,width,stride,None)
+ pub fn new(hip:&'a QwenHip,x:&'a Dims,width:usize,stride:usize,fast:bool)->Result<Self>{
+    Self::allocate(hip,x,width,stride,None,fast)
  }
  pub fn verifier(hip:&'a QwenHip,x:&'a Dims,width:usize,stride:usize,layers:&[Layer],pl:&PleLayer)->Result<Self>{
     let mut delta=Vec::new();
@@ -33,14 +34,21 @@ impl<'a> Batch<'a>{
             delta.push((hip.alloc((width-1)*history.len())?,hip.alloc((width-1)*state.len())?));
         }
     }
-    Self::allocate(hip,x,64,stride,Some(Journal{delta,ple:hip.alloc(pl.history.len())?,width}))
+    Self::allocate(hip,x,64,stride,Some(Journal{delta,ple:hip.alloc(pl.history.len())?,width}),false)
  }
- fn allocate(hip:&'a QwenHip,x:&'a Dims,width:usize,stride:usize,journal:Option<Journal>)->Result<Self>{
+ fn allocate(hip:&'a QwenHip,x:&'a Dims,width:usize,stride:usize,journal:Option<Journal>,fast:bool)->Result<Self>{
     let module=LoadedModule::from_image(&hip.api,if journal.is_some(){crate::hip_core::hip_images!("qwen4-mtp")}else{crate::hip_core::hip_images!("qwen4-batch")})?;
     let mut funcs=BTreeMap::new();
     for name in "dense_batch_8_8 dense_batch_8_14 batch_embed batch_ple_conv batch_split batch_group batch_gather batch_pair batch_shared batch_scatter hc_norm hc_norm_pack hc_down_act hc_up_wave hc_mix_pack hc_add ple_bf16 ple_gate qwen_pack_q8 dense_proj qwen_gdn_conv_silu_l2 qwen_gdn_state_step qwen_gdn_norm_gate_pack qwen_gqa_qknorm_rope_kv qsa_store qsa_norm qsa_score qsa_select qsa_mask qwen_gqa_scores qwen_gqa_probs qwen4_gqa_values q4_router_rows q4_router_select q4_product_pack q4_merge_add".split_whitespace(){
         funcs.insert(name,module.func(&CString::new(name)?)?);
     }
+    debug_assert!(!fast || journal.is_none());
+    let value_pairs=if fast && x.limit%2==0 {
+        for name in ["batch_v_pairs","batch_v_reduce"]{
+            funcs.insert(name,module.func(&CString::new(name)?)?);
+        }
+        Some(hip.alloc(x.limit*x.kv*x.hd*2)?)
+    } else { None };
     if journal.is_some(){
         for name in ["mtp_pair","mtp_rank","mtp_groups","qwen_vocab_argmax","dense_batch_8_12"]{
             funcs.insert(name,module.func(&CString::new(name)?)?);
@@ -51,7 +59,7 @@ impl<'a> Batch<'a>{
     let [packed,normed,low,gates,mixed]=std::array::from_fn(|i|arena.offset(i*stride));
     let ops=Ops{hip,x,hc_fused:true,funcs,_module:module,packed,normed,low,gates,mixed};
     let slots=x.top*width;
-    Ok(Self{journal,tiles:std::env::var("QWEN4_PREFILL_TILES").as_deref()!=Ok("0"),ops,width,arena,stride,groups:hip.alloc((4*slots+1)*4)?,
+    Ok(Self{journal,value_pairs,tiles:std::env::var("QWEN4_PREFILL_TILES").as_deref()!=Ok("0"),ops,width,arena,stride,groups:hip.alloc((4*slots+1)*4)?,
         paired:hip.alloc((2*slots+width)*x.d.max(x.ff)*4)?,
         gathered:hip.alloc((2*slots+width)*x.d.max(x.ff)/32*40)?,
         attention:hip.alloc(x.heads*x.limit*width*4)?})
@@ -107,7 +115,9 @@ impl<'a> Batch<'a>{
         Ok(())
     };
     let project=|w:Matrix,shared:Matrix,out:Ptr,is_down:bool|->Result<()>{
-        go!(o,"batch_pair",(grid(w.n,4).0,1,slots as u32),128,0;w.w,w.fmt,gathered,paired,w.k,w.n,groups,w.stride);
+        // At most one unmatched slot per expert.
+        let pairs=if self.value_pairs.is_some(){pair_bound(slots,x.ne)}else{slots};
+        go!(o,"batch_pair",(grid(w.n,4).0,1,pairs as u32),128,0;w.w,w.fmt,gathered,paired,w.k,w.n,groups,w.stride,slots);
         if tile{
             let input=if is_down{gathered.wrapping_byte_add(2*slots*(w.k/32)*40)}else{packed};
             matrix(shared,input,paired.wrapping_byte_add(2*slots*w.n*4))?;
@@ -118,9 +128,11 @@ impl<'a> Batch<'a>{
         go!(o,"batch_scatter",(grid(w.n,256).0,count as u32,1),256,0;paired,out,inverse,w.n,x.top,slots);
         Ok(())
     };
+    if let Some(ev)=events.as_mut(){ev.mark("ple_upload_unpack")?;}
     o.hip.copy_h2d_sync(tok,&tokens.iter().flat_map(|t|t.to_le_bytes()).collect::<Vec<_>>())?;
     go!(o,"batch_embed",(grid(d,256).0,x.h as u32,z),256,0;embed,state,tok,d);
     macro_rules! stage {($s:expr)=>{if let Some(ev)=events.as_mut(){ev.mark($s)?;}}}
+    stage!("tokens_embed");
     for (idx,l) in layers.iter().enumerate(){
         if idx==pl.layer{
             go!(o,"ple_bf16",gz(h,4),128,0;pl.key,features,k,d,h);
@@ -168,7 +180,13 @@ impl<'a> Batch<'a>{
                 go!(o,"qwen_gqa_scores",((pos+m).min(128) as u32,heads,z),x.hd/2,0;qn,kc.ptr(),position,buf,x.kv,x.hd,x.limit,scale);
                 o.mask(buf,ids,pos,m)?;
                 go!(o,"qwen_gqa_probs",(heads,1,z),x.hd,0;buf,position,x.limit);
-                go!(o,"qwen4_gqa_values",((x.hd/32) as u32,heads,z),256,0;buf,gate,vc.ptr(),position,packed,x.kv,x.hd,x.limit);
+                stage!("gqa_scores");
+                let (kernel,values)=if let Some(tmp)=self.value_pairs.as_ref().filter(|_|m>=16) {
+                    let stride=x.kv*x.hd;
+                    go!(o,"batch_v_pairs",(grid(stride,256).0,(pos+m).div_ceil(2) as u32,1),256,0;vc.ptr(),tmp.ptr(),stride,pos+m,x.limit);
+                    ("batch_v_reduce",tmp.ptr())
+                }else{("qwen4_gqa_values",vc.ptr())};
+                go!(o,kernel,((x.hd/32) as u32,heads,z),256,0;buf,gate,values,position,packed,x.kv,x.hd,x.limit);
                 dense(*out,branch)?;
                 stage!("gqa");
             }
@@ -180,13 +198,16 @@ impl<'a> Batch<'a>{
         go!(o,"q4_router_select",gz(1,1),32,0;scores,ids,weights,x.ne,x.top);
         go!(o,"batch_group",grid(1,1),x.ne,0;ids,groups,inverse,slots,x.ne);
         gather(d,false)?;
+        stage!("moe_route_gather");
         project(l.gate,l.sg,gate,false)?;
         project(l.up,l.su,up,false)?;
+        stage!("moe_gate_up");
         go!(o,"q4_product_pack",grid(m*(x.top+1)*x.ff,256),256,0;gate,up,packed);
         gather(x.ff,true)?;
+        stage!("moe_pack_gather");
         project(l.down,l.sd,down,true)?;
         go!(o,"q4_merge_add",gz(d,128),128,0;branch,down,weights,state,inject,d,x.top,x.h);
-        stage!("moe");
+        stage!("moe_down_merge");
     }
     Ok(())
  }
@@ -282,4 +303,21 @@ impl<'a> Batch<'a>{
     go!(o,"qwen_gqa_qknorm_rope_kv",(x.kv as u32,z,1),256,0;q,k,v,*nq,*nk,position,qn,gate,kc.ptr(),vc.ptr(),0,x.kv,x.rope,x.theta.to_bits(),eps);
     Ok(())
  }
+}
+
+
+// Each full pair consumes two slots. Only an odd expert count can leave
+// a singleton, so the number of groups never exceeds this bound.
+fn pair_bound(slots: usize, experts: usize) -> usize {
+    slots.min((slots + experts) / 2)
+}
+
+#[test]
+fn grouped_prefill_launch_covers_every_singleton() {
+    for counts in [[0,0,1,0], [1,1,1,1], [5,0,2,3], [127,1,0,0]] {
+        let slots = counts.iter().sum();
+        let groups: usize = counts.into_iter().map(|n: usize| n.div_ceil(2)).sum();
+        assert!(groups <= pair_bound(slots, counts.len()));
+    }
+    assert_eq!(pair_bound(1024,256),640);
 }

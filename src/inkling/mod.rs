@@ -1948,9 +1948,13 @@ pub fn run(generate: bool) -> Result<()> {
             return Ok(());
         }
         if let Some(path) = std::env::var_os("QWEN35_DFLASH_GGUF") {
-            let result = engine.generate_dflash(Path::new(&args[1]),Path::new(&path),&prompt,max_new_tokens,&end)?;
-            serde_json::to_writer_pretty(std::fs::File::create(&args[2])?,&result)?;
-            return Ok(());
+            if std::env::var_os("QWEN35_DENSE_TRIALS").is_some() {
+                engine.preload_dflash(Path::new(&args[1]), Path::new(&path))?;
+            } else {
+                let result = engine.generate_dflash(Path::new(&args[1]),Path::new(&path),&prompt,max_new_tokens,&end)?;
+                serde_json::to_writer_pretty(std::fs::File::create(&args[2])?,&result)?;
+                return Ok(());
+            }
         }
         if let Ok(mode) = std::env::var("QWEN35_DENSE_TRIALS") {
             let prefix = match mode.as_str() {

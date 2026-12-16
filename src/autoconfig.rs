@@ -45,6 +45,10 @@ pub(crate) fn autoconfig_enabled() -> bool {
 // Restrict speculative defaults to the measured card. Explicit opt-in still
 // goes through the caller's VRAM budget check on every device.
 pub(crate) fn qwen4_mtp_default(dev: &DeviceInfo) -> bool {
+    verified_xtx(dev)
+}
+
+pub(crate) fn verified_xtx(dev: &DeviceInfo) -> bool {
     dev.name.eq_ignore_ascii_case("AMD Radeon RX 7900 XTX")
         && dev.gcn_arch_name.split(':').next() == Some("gfx1100")
         && (24_064 * MIB..=25_088 * MIB).contains(&dev.vram_total_bytes)
@@ -413,7 +417,11 @@ impl RuntimeProfile {
 }
 
 /// Startup only. Qwen35Engine validates the Dense dimensions and tensor types.
-pub(crate) fn apply_qwen_dense_defaults() {
+pub(crate) fn apply_qwen_dense_defaults(device: &DeviceInfo) {
+    if verified_xtx(device) && std::env::var_os("QWEN38_PREFILL_FAST").is_none() {
+        // SAFETY: applied by the same Windows startup thread as the dense defaults.
+        unsafe { std::env::set_var("QWEN38_PREFILL_FAST", "1"); }
+    }
     let ordered = std::env::var("QWEN35_DENSE_ORDER").map_or(true, |v| v=="1");
     for (key,value) in dense_defaults(ordered) {
         let name = format!("QWEN35_{key}");

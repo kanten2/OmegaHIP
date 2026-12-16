@@ -267,6 +267,15 @@ Four readers fill two 32 MiB pinned slots for large weights. The worker caches u
 
 For troubleshooting, set `$env:OMEGA_REUSE_WORKER="0"` before launching the router for a fresh process per model, or `$env:OMEGA_FAST_LOAD="0"` for the original sequential loader and fresh processes. Rebuild with `cargo build --release --locked`. The child health response and router `model_ready` log include startup timings. `weight_wall_ms` covers the main load. `file_read_ms` measures staging reads and `gpu_upload_ms` measures transfer submission and exposed waits, excluding time overlapped with reads. Allocation time includes draft allocations. The fields overlap and should not be summed.
 
+### Long prompt processing on the RX 7900 XTX
+
+The automatic server profile on the verified 24 GiB card uses two independent switches. Set them in PowerShell before launching the router or server.
+
+- `$env:QWEN38_PREFILL_FAST="0"` disables activation prepacking. Qwen3.8 retains the existing FP16 WMMA shapes and FP32 accumulation. Wide projections share converted Q8 inputs across output rows. Gate and Up reuse the same conversion.
+- `$env:QWEN4_PREFILL_FAST="0"` restores width 64 and the original value reads. The fast path uses width 128, bounds the expert pair grid and reads time-adjacent V pairs. `QWEN4_PREFILL_BATCH` overrides the automatic width. The authoritative KV layout and the MTP verifier stay independent of this optimization.
+
+Use `"1"` to explicitly enable either path. Existing WMMA eligibility checks still apply. RDNA4 uses the non-WMMA path. To rebuild the changed modules run `python tools/build_hip_targets.py --rocm <ROCm> --ggml <ggml-src> --nvfp4 <nvfp4-src> --only qwen38 qwen4-forward qwen4-batch qwen4-mtp`, repeat with `--verify` and without `--only` or module names, then run `cargo build --release --locked`.
+
 ### Qwen4 built-in MTP
 
 The router and `serve` enable width 2 for Qwen4 greedy generation on the Radeon RX 7900 XTX (gfx1100, 24 GiB) when the draft weights and free memory are available. Sampling uses ordinary decoding. A short output budget can bypass history construction. Low acceptance or slow verification can switch generation back to the 40-layer path. Draft memory remains allocated until unload.

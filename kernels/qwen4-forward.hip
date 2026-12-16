@@ -153,7 +153,7 @@ extern "C" __global__ void moe_merge(float* out,const float* down,const float* w
 
 // One workgroup per Q8 block. Each wave reads four contiguous V channels.
 // Preserve the reference's two half accumulators and both XOR reductions.
-extern "C" __global__ void qwen4_gqa_values(
+template<bool Paired> __device__ __forceinline__ void q4_values(
         const float* probs, const float* gate, const __half* v, const int* pos,
         Q8ActBlock* output, int kv_heads, int dim, int capacity) {
 #ifdef Q4_MULTI
@@ -178,7 +178,7 @@ extern "C" __global__ void qwen4_gqa_values(
             const __half2 prob=__floats2half2_rn(p[t],t+1<n?p[t+1]:0.f);
             #pragma unroll
             for(int r=0;r<4;++r){
-                const __half2 pair=__halves2half2(v[off+r],t+1<n?v[off+stride+r]:__float2half(0.f));
+                const __half2 pair=Paired ? reinterpret_cast<const __half2*>(v)[(kvh*dim+first+r)*(capacity/2)+t/2] : __halves2half2(v[off+r],t+1<n?v[off+stride+r]:__float2half(0.f));
                 acc[r]=__hfma2(pair,prob,acc[r]);
             }
         }
@@ -196,6 +196,18 @@ extern "C" __global__ void qwen4_gqa_values(
     __syncthreads();
     pack_gqa_head(row,output,h*gridDim.x+blockIdx.x,d,32);
 }
+extern "C" __global__ void qwen4_gqa_values(
+        const float* probs, const float* gate, const __half* v, const int* pos,
+        Q8ActBlock* output, int kv_heads, int dim, int capacity) {
+    q4_values<false>(probs,gate,v,pos,output,kv_heads,dim,capacity);
+}
+#ifdef Q4_MULTI
+extern "C" __global__ void batch_v_reduce(
+        const float* probs, const float* gate, const __half* v, const int* pos,
+        Q8ActBlock* output, int kv_heads, int dim, int capacity) {
+    q4_values<true>(probs,gate,v,pos,output,kv_heads,dim,capacity);
+}
+#endif
 
 // Preserve the HC float4 reduction and quantize the same normalized rows.
 extern "C" __global__ void hc_norm_pack(const float* x,const float* w,float* out,

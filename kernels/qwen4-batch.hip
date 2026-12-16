@@ -84,9 +84,9 @@ extern "C" __global__ void batch_gather(const Q8ActBlock* in,Q8ActBlock* grouped
 }
 
 extern "C" __global__ void batch_pair(const uint8_t* w,int fmt,const Q8ActBlock* in,
-        float* out,int cols,int rows,const int* pairs,int stride){
+        float* out,int cols,int rows,const int* pairs,int stride,int slots){
     const int p=blockIdx.z;
-    if(p>=pairs[3*gridDim.z])return;
+    if(p>=pairs[3*slots])return;
     w+=size_t(pairs[3*p])*stride;
     int nb=cols/32;
     in+=size_t(p)*2*nb;
@@ -143,4 +143,13 @@ extern "C" __global__ void batch_shared(const uint8_t* w,int fmt,const Q8ActBloc
     int r=blockIdx.y,slot=r*(top+1)+top;
     float v=dot_row_any(fmt,w,row,in+(down?slot:r)*(cols/32),cols,lane);
     if(!lane)out[slot*rows+row]=v;
+}
+
+// Convert V to contiguous time pairs only for wide prompt batches.
+// The original KV layout remains authoritative for decode and restoration.
+extern "C" __global__ void batch_v_pairs(const __half* v,__half2* pairs,
+                                       int stride,int n,int capacity){
+    const int j=blockIdx.x*blockDim.x+threadIdx.x,t=2*blockIdx.y;
+    if(j<stride) pairs[j*(capacity/2)+t/2]=__halves2half2(
+        v[t*stride+j],t+1<n?v[(t+1)*stride+j]:__float2half(0.f));
 }

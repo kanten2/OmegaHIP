@@ -300,6 +300,15 @@ RX 7900 XTX で開発段階の実装を比較した記録です。図ごとに�
 
 切り分けにはルーター起動前に PowerShell で `$env:OMEGA_REUSE_WORKER="0"` を指定すると毎回新しい子プロセスを使えます。`$env:OMEGA_FAST_LOAD="0"` では従来の逐次読込と子プロセス再起動に戻せます。再ビルドは `cargo build --release --locked`。子のヘルス応答とルーターの `model_ready` に、本体ロード実時間 `weight_wall_ms`、ステージング読込 `file_read_ms`、転送発行と読込に隠れなかった待ち時間 `gpu_upload_ms` を記録します。確保時間はドラフト分を含みます。各値に重なりがあるため単純加算はできません。
 
+### RX 7900 XTX の長文 Prefill
+
+実機検証した 24 GiB 版のサーバーでは、自動設定で次の 2 経路を使います。個別に戻す場合はルーターまたはサーバーの起動前に PowerShell で設定します。
+
+- `$env:QWEN38_PREFILL_FAST="0"` で入力の事前変換を無効化します。高速経路は従来の FP16 WMMA の適用幅と FP32 累算を維持し、Q8 入力の変換結果を複数の出力行と Gate・Up で再利用します。
+- `$env:QWEN4_PREFILL_FAST="0"` で従来の幅 64 と V 読込に戻します。高速経路は幅 128 で expert のペア数に応じて起動範囲を制限し、時系列に隣り合う V をまとめて読みます。`QWEN4_PREFILL_BATCH` の明示指定が幅の自動設定より優先されます。KV の保存形式と MTP 検証幅は維持します。
+
+明示的に有効化する場合は各変数を `"1"` にします。WMMA の適用条件は従来どおりで、RDNA4 は非 WMMA 経路を使います。再ビルドは `python tools/build_hip_targets.py --rocm <ROCm> --ggml <ggml-src> --nvfp4 <nvfp4-src> --only qwen38 qwen4-forward qwen4-batch qwen4-mtp` を実行し、続けて `--only` 以降を `--verify` に置き換えて全体を検査し、`cargo build --release --locked` を実行します。
+
 ### Qwen4 内蔵 MTP
 
 ルーターと `serve` は Radeon RX 7900 XTX（gfx1100・24 GiB）で追加重みと空きメモリがある場合、温度 0 の生成に幅 2（1 候補）を使います。サンプリングは通常生成です。長文に対して生成上限が小さい場合などは履歴構築を省きます。採択率が低い場合や検証が遅い場合は通常 40 層に戻ります。追加メモリはモデル解放まで保持します。
