@@ -3,13 +3,13 @@
 use super::*;
 use std::{path::{Path,PathBuf},process::Command};
 
-const FAMILIES:[&str;4]=["Inkling 2 Mini","Qwen3.6","Qwen3.8","Qwen4"];
+const FAMILIES:[&str;5]=["Inkling 2 Mini","Qwen3.6","Qwen3.8","Qwen4","Qwen3.5-9B"];
 const DLLS:[&str;10]=["amdhip64_7.dll","amdhip64_6.dll","amdhip64.dll","amd_comgr.dll",
     "rocm_kpack.dll","llama.dll","ggml.dll","ggml-base.dll","libomp.dll","nvfp4_hip.dll"];
 
 fn family(name:&str)->&'static str{
     let lower=name.to_ascii_lowercase().replace(['-','_',' '],"");
-    FAMILIES.into_iter().find(|s|lower.starts_with(&s.to_lowercase().replace(' ',""))).unwrap_or("Other GGUF")
+    FAMILIES.into_iter().find(|s|lower.starts_with(&s.to_lowercase().replace([' ','-'],""))).unwrap_or("Other GGUF")
 }
 pub fn quant(name:&str)->&'static str{
     let upper=name.to_ascii_uppercase();
@@ -79,7 +79,16 @@ fn probe(bin:&Path)->Value {
         let Ok(_library)=load_hip_library(bin) else{return json!({"error":"HIP DLL load failed. Install matching x64 dependencies."})};
         let Ok(info)=select_rdna_device(&_library) else{return json!({"error":"No supported HIP device. Check Radeon driver, ROCM_DEVICE and Wave32 target."})};
         let mut v=gpu(&info);
-        v["nvfp4_abi"]=match load_optional_nvfp4_library(bin){Ok(Some(_))=>json!(1),Ok(None)=>Value::Null,Err(_)=>json!("invalid")};
+        if matches!(v["tier"].as_str(),Some("8"|"12"|"16")){
+        v["suggestion"]=json!({
+            "name":"Qwen3.5-9B","quant":"Q4_K_M","bytes":5680522464u64,
+            "url":"https://huggingface.co/unsloth/Qwen3.5-9B-GGUF",
+            "command":"hf download unsloth/Qwen3.5-9B-GGUF Qwen3.5-9B-Q4_K_M.gguf --revision 3885219b6810b007914f3a7950a8d1b469d598a5 --local-dir models",
+            "sha256":"03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8",
+            "validation":"simulated_on_rx7900xtx"
+        });
+    }
+    v["nvfp4_abi"]=match load_optional_nvfp4_library(bin){Ok(Some(_))=>json!(1),Ok(None)=>Value::Null,Err(_)=>json!("invalid")};
         v
     }
     #[cfg(not(windows))]
@@ -146,7 +155,10 @@ fn report(dlls:Value,device:Value,models:Vec<Value>,missing:usize,ports:Value)->
         if device["wmma_supported"]==false{md.push_str("- WARN: WMMA disabled (RDNA4).\n")}
     }
     let low=device["vram_bytes"].as_u64().is_some_and(|n|nominal_gib(n)<24) && !models.is_empty();
-    if low{md.push_str("- WARN: VRAM below 24 GiB. Reduce context or disable draft for large models.\n")}
+    if let Some(cmd)=device["suggestion"]["command"].as_str(){
+        let _=writeln!(md,"- Qwen3.5-9B Q4_K_M (5.68 GB, ctx 2048, no draft). Tested with simulated VRAM limits on RX 7900 XTX. Physical 8/12/16 GiB cards unverified. [Model]({})\n\n`{}`\n",txt(&device["suggestion"]["url"]),cmd);
+    }
+    if low && device["suggestion"].is_null(){md.push_str("- WARN: VRAM below 24 GiB. Reduce context or disable draft for large models.\n")}
     let common=hip_ok && DLLS[..3].iter().any(|k|dlls[*k]==true)
         && DLLS[3..9].iter().all(|k|dlls[*k]==true) && dlls["ggml-cpu-*.dll"]==true;
     let abi=device["nvfp4_abi"].as_u64()==Some(1);
@@ -154,6 +166,7 @@ fn report(dlls:Value,device:Value,models:Vec<Value>,missing:usize,ports:Value)->
     md.push_str("\n| Model | Prerequisites | GGUF / DFlash 2 |\n|---|---|---|\n");
     let mut matrix=json!({});
     for name in FAMILIES{
+        if name=="Qwen3.5-9B" && !models.iter().any(|m|m["family"]==name){continue}
         let found:Vec<_>=models.iter().filter(|v|v["family"]==name).map(|v|format!("{} / {}",txt(&v["quant"]),if v["draft"]==true{"paired"}else{"off"})).collect();
         let runtime_ok=common && (name!=FAMILIES[0] || abi) && device["nvfp4_abi"]!="invalid";
         let ok=runtime_ok && models.iter().any(|m|m["family"]==name && matches!(m["fitness"]["status"].as_str(),Some("recommended"|"fits_reduced")));

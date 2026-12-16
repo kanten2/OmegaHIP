@@ -884,12 +884,28 @@ function renderCatalog(){
   const warn=ram.ram_bytes && (ram.ram_bytes<=32*2**30 || ram.available_ram_bytes<8*2**30);
   $("fitEnv").textContent=tr("@fitEnv",{gpu:g.name||"—",v:gib(g.vram_bytes),r:gib(ram.ram_bytes)})+(warn?" · "+tr("@fitRAM"):"");
   $("fitAdvice").textContent=tr(!g.tier?"@fitUnknown":large?"@fitSteps":"@fitSmall",{n:Math.max(0,Math.round(g.vram_bytes/2**30)-3)});
+  const card=$("liteCard"), pick=g.suggestion;
+  card.hidden=!pick;
+  card.replaceChildren();
+  if(pick){
+    $("fitAdvice").textContent=tr("@liteNotice");
+    const a=el("a","",pick.name+" · "+pick.quant+" · 5.68 GB");
+    a.href=pick.url;
+    a.target="_blank";
+    a.rel="noopener noreferrer";
+    const copy=el("button","",tr("@fitCopy"));
+    copy.onclick=async()=>{
+      try{await navigator.clipboard.writeText(pick.command);setLabel(copy,"@copied")}
+      catch{setLabel(copy,"@could_not_copy")}
+    };
+    card.append(a,el("p","",tr("@liteInfo")),copy);
+  }
   const sources=$("sources");
   sources.replaceChildren();
   for(const [name,quant,owner] of [
     ["Qwen4-35B-A3B","UD-IQ3_XXS"],["Qwen3.8-27B","UD-Q4_K_M"],["Qwen3.8-27B-DFlash2","Q4_K_M","incoai"],
     ["Qwen3.6-35B-A3B","UD-Q4_K_XL"],["Inkling-2-Mini","UD-Q4_K_M"],["Inkling-2-Mini-DFlash2","Draft-Q8_0","maternion"]]){
-    if(owner&&!large)continue;
+    if(!large)continue;
     const repo=(owner||"unsloth")+"/"+name+"-GGUF";
     const row=el("div"), link=el("a","",name+(large?" · "+quant:""));
     link.href="https://huggingface.co/"+repo;

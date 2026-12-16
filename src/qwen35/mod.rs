@@ -86,10 +86,12 @@ impl Dims {
         };
         // The compiled RDNA kernels are specialized for these shapes.
         let ok = if dense {
-            d.n_embd == 5120 && d.ffn == 17408 && d.h_k == 16 && d.h_v == 48
-                && d.s == 128 && d.val_dim == d.h_v*d.s && d.n_head == 24
+            // Both dense layouts use the same head dimensions and DeltaNet kernels.
+            matches!((d.n_layer,d.n_embd,d.ffn,d.h_v,d.n_head),
+                (64,5120,17408,48,24) | (32,4096,12288,32,16))
+                && d.h_k == 16 && d.s == 128 && d.val_dim == d.h_v*d.s
                 && d.n_head_kv == 4 && d.head_dim == 256 && d.rope_dim == 64
-                && d.interval == 4 && d.n_layer == 64 && d.vocab == 248320
+                && d.interval == 4 && d.vocab == 248320
         } else { d.n_embd == 2048 && d.h_k > 0 && d.n_head_kv > 0 && d.interval > 0
             && d.s == 128
             && d.h_v % d.h_k == 0
@@ -105,7 +107,7 @@ impl Dims {
             && d.conv_dim % 128 == 0 };
         if !ok {
             return Err(format!(
-                "qwen35moe shape not supported by RDNA kernels (n_embd={}, S={}, H_k={}, H_v={}, head_dim={}, experts={}x{}, ffn={})",
+                "Qwen35 shape not supported by RDNA kernels (n_embd={}, S={}, H_k={}, H_v={}, head_dim={}, experts={}x{}, ffn={})",
                 d.n_embd, d.s, d.h_k, d.h_v, d.head_dim, d.n_expert, d.top_k, d.ffn
             )
             .into());
@@ -116,6 +118,12 @@ impl Dims {
     fn is_recurrent(&self, il: usize) -> bool {
         (il + 1) % self.interval != 0
     }
+}
+
+pub(crate) fn validate_small(m:&GgufModel)->Result<()>{
+    let d=Dims::from_gguf(m)?;
+    if d.n_layer!=32{return Err("Expected Qwen3.5-9B layout".into())}
+    validate_dense(m,&d)
 }
 
 fn validate_dense(m: &GgufModel, d: &Dims) -> Result<()> {
@@ -446,7 +454,7 @@ impl Qwen35Engine {
         let hip = crate::startup::timed("hip_init_ms",||QwenHip::new(runtime_bin,dense))?;
         let weight_start=Instant::now();
         let (path, region_start, region_len) = m.trunk_region_source(d.n_layer)?;
-        crate::autoconfig::budget(m.architecture(), hip.api.free_at_load, region_len, context, true, false)?;
+        crate::autoconfig::budget(if dense && d.n_layer==32{"qwen35-9b"}else{m.architecture()}, hip.api.free_at_load, region_len, context, true, false)?;
         let weights = crate::startup::timed("main_upload_ms",||hip.upload_file_region(path, region_start, region_len))?;
         let base = weights.ptr();
         let dev = |name: &str| -> Result<*mut c_void> {

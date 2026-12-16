@@ -14,11 +14,22 @@ Local GET `/api/status` exposes state, resource use and the last completed chat'
 
 ### Check memory before loading
 
-Start the folder router even with an empty `models/`. The guide links to the model repositories. On the 24 GiB tier, review and copy an `hf` command, then run it yourself in the application directory. OmegaHIP does not download weights. Place all shards together and keep DFlash 2 beside its base. Unload any active model, choose **Rescan models** and check the badges in all tabs. The local router also accepts a same-origin JSON POST with `{}` at `/api/models/rescan`.
+Start the folder router even with an empty `models/`. The guide links to the model repositories. Review and copy an `hf` command, then run it yourself in the application directory. OmegaHIP does not download weights. Place all shards together and keep DFlash 2 beside its base. Unload any active model, choose **Rescan models** and check the badges in all tabs. The local router also accepts a same-origin JSON POST with `{}` at `/api/models/rescan`.
 
-The RX 7900 XTX (24 GiB) is the tested configuration. Other cards are experimental. Check `doctor --json` for the per-model `fitness`. Estimates include the uploaded GGUF regions, workspace, context, optional draft and a 1 GiB WDDM reserve. The worker checks current free memory again. `recommended` uses normal settings. `fits_reduced` drops the draft or MTP first, then reduces cache and supported prefill widths, then limits automatic context. Explicit context stays fixed. `insufficient_vram` blocks the load. The four standard files exceed the 16, 12 and 8 GiB budgets even at minimum settings. Look for smaller weights of a supported architecture and verify the tensor types. No smaller configuration is certified. Unknown means the file or device could not be assessed.
+The RX 7900 XTX (24 GiB) is the tested configuration. Other cards are experimental. Check `doctor --json` for the per-model `fitness`. Estimates include the uploaded GGUF regions, workspace, context, optional draft and a 1 GiB WDDM reserve. The worker checks current free memory again. `recommended` uses normal settings. `fits_reduced` drops the draft or MTP first, then reduces cache and supported prefill widths, then limits automatic context. Explicit context stays fixed. `insufficient_vram` blocks the load. The four standard files exceed the 16, 12 and 8 GiB budgets even at minimum settings. Use the exact smaller quantization below. Unknown means the file or device could not be assessed.
 
 Qwen4 maps PLE in system memory. Prefer 64 GiB or more and check available RAM before switching. At 32 GiB or less, or below 8 GiB free, expect a warning. For testing only, `OMEGA_VRAM_LIMIT_GIB` and `OMEGA_RAM_LIMIT_GIB` cap reported capacities at positive whole GiB. Unset both to use physical values. These caps do not emulate slower hardware or constrain OS allocations. Rebuild with `cargo build --release --locked`.
+
+### Candidate for 8 / 12 / 16 GiB
+
+Use [Qwen3.5-9B Q4_K_M](https://huggingface.co/unsloth/Qwen3.5-9B-GGUF) (5.68 GB, text only) with 2,048 context and no draft. We tested simulated capacity limits on the RX 7900 XTX. Physical 8 / 12 / 16 GiB cards, other 9B quantizations and image input remain unverified.
+
+Check available space and get approval before downloading. Copy the command from the empty model guide, run it in the application directory, then select **Rescan models**. Check the recommendation and `fitness` in `doctor --json`.
+
+    hf download unsloth/Qwen3.5-9B-GGUF Qwen3.5-9B-Q4_K_M.gguf --revision 3885219b6810b007914f3a7950a8d1b469d598a5 --local-dir models
+
+SHA-256 `03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8`
+
 
 
 ## Before downloading

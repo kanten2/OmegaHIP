@@ -46,13 +46,14 @@ async fn stream<F:Future<Output=Response>>(call:F)->Result<Value,&'static str>{
 }
 fn render(mut out:Value,start:&Value,limit:u64)->Value{
     let model=match start["architecture"].as_str(){
+        Some("qwen35") if start["fitness"]["variant"]=="Qwen3.5-9B"=>"Qwen3.5-9B",
         Some("qwen35")=>"Qwen3.8-27B",Some("qwen35moe")=>"Qwen3.6-35B-A3B",
         Some("qwen4exp")=>"Qwen4-35B-A3B",Some("inkling2_loop")=>"Inkling-2-Mini",_=>"Other GGUF"
     };
     let gpu=&start["gpu"];
     let wmma=if gpu["wmma_supported"]==false{"disabled"}else if model=="Inkling-2-Mini"{
         if ["INKLING_PREFILL_NVFP4_GATE_WMMA","INKLING_PREFILL_NVFP4_DOWN_WMMA","INKLING_PREFILL_Q_GATE_WMMA","INKLING_PREFILL_O_WMMA"].iter().any(|k|std::env::var(k).as_deref()==Ok("1")){"enabled"}else{"off"}
-    }else if model=="Qwen3.8-27B"{
+    }else if start["architecture"]=="qwen35"{
         match std::env::var("QWEN35_DENSE_WMMA").as_deref(){Ok("auto")=>"auto",Ok("all")=>"all",Ok("ffn")=>"ffn",_=>"off"}
     }else{"n/a"};
     let sys=doctor::system();

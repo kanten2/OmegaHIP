@@ -208,3 +208,8 @@ dialog h3 {font-size:13px;margin:0;color:#bcb6ff}
 #onboarding button,#scanModels {border:1px solid var(--line);border-radius:8px;padding:5px 10px;background:#292c36;color:#fff}
 #onboarding button:hover,#scanModels:hover {background:#434958}
 #onboarding:not([hidden]) ~ #welcome {display:none}
+
+#liteCard {padding:16px;border:1px solid #39645e;border-radius:12px;background:#172725}
+#liteCard a {color:#9adbd0;font-weight:600;overflow-wrap:anywhere}
+#liteCard button {background:#a6e3d5;color:#13201f;border:0}
+#liteCard button:hover {background:#c3f5e8}

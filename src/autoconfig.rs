@@ -59,6 +59,9 @@ pub(crate) fn verified_xtx(dev: &DeviceInfo) -> bool {
 // space for the live and checkpoint DeltaNet states plus the DFlash journal.
 fn required_bytes(arch:&str, weight:usize, ctx:usize, draft:bool) -> usize {
     let (workspace,kv,draft_bytes)=match arch {
+        // 9B has 8 GQA layers, 4 KV heads of 256 elements, shared FP16 K and V.
+        // 576 MiB covers recurrent snapshots, scratch and runtime overhead.
+        "qwen35-9b" => (576*MIB,ctx.saturating_mul(8*4*256*4),0),
         "inkling2_loop" => (INKLING_WORKSPACE_OVERHEAD_BYTES,
             ctx.div_ceil(1024).saturating_mul(INKLING_KV_BYTES_PER_1K),INKLING_DRAFT_OVERHEAD_BYTES),
         "qwen4exp" => (512*MIB,ctx.max(2048).saturating_mul(96*1024),0),
@@ -623,6 +626,11 @@ fn weights(gguf:&GgufModel)->Result<usize>{
 use serde_json::{Value,json};
 pub fn estimate(m:&GgufModel,draft:Option<&Path>,gpu:&Value,sys:&Value,requested:Option<usize>,free:Option<usize>)->Result<Value>{
     let arch=m.architecture();
+    let small=arch=="qwen35" && m.meta_u64("embedding_length")==Some(4096);
+    if small {
+        crate::qwen35::validate_small(m)?;
+        if draft.is_some(){return Err("Qwen3.5-9B requires standalone generation without DFlash".into())}
+    }
     let weight=weights(m)?;
     let total=gpu["vram_bytes"].as_u64().ok_or("No GPU")? as usize;
     let cap=free.unwrap_or(total).min(total);
@@ -646,10 +654,11 @@ pub fn estimate(m:&GgufModel,draft:Option<&Path>,gpu:&Value,sys:&Value,requested
             _=>0,
         };
     }
-    let mut plan=select(arch,weight,optional,cap,requested.unwrap_or(default),requested.is_some());
+    let mut plan=select(if small{"qwen35-9b"}else{arch},weight,optional,cap,requested.unwrap_or(default),requested.is_some());
     plan["ram_warning"]=json!(ram_warning(sys));
     plan["vram_bytes"]=json!(total);
     plan["architecture"]=json!(arch);
+    if small {plan["variant"]=json!("Qwen3.5-9B");}
     plan["weights_bytes"]=json!(weight);
     Ok(plan)
 }
@@ -669,7 +678,7 @@ fn select(arch:&str, weight:usize, extra:usize, cap:usize, mut ctx:usize, fixed:
         let scratch=match arch{
             "qwen4exp" if !compact=>160*MIB,
             "inkling2_loop"=>ctx.min(4096).saturating_mul(360*1024),
-            "qwen35" if !compact=>64*MIB,
+            "qwen35"|"qwen35-9b" if !compact=>64*MIB,
             _=>0,
         };
         let required=required_bytes(arch,weight,ctx,false).saturating_add(scratch)
@@ -690,6 +699,16 @@ fn select(arch:&str, weight:usize, extra:usize, cap:usize, mut ctx:usize, fixed:
     }
 }
 
+#[test]
+fn small_dense_budget(){
+    for cap in [8usize,12,16,24]{
+        let plan=select("qwen35-9b",5_669_554_176,0,cap<<30,2048,false);
+        assert_eq!(plan["status"],"recommended");
+        assert_eq!(plan["required_bytes"],5_669_554_176u64+(576+64+64+1024)*1048576);
+        assert_eq!(plan["draft"],false);
+    }
+    assert_eq!(select("qwen35-9b",5_669_554_176,0,6<<30,2048,false)["status"],"insufficient_vram");
+}
 #[test]
 fn capacity_matrix(){
     for v in [24usize,16,12,8]{

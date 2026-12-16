@@ -6,6 +6,7 @@ const [exe,runtime,models,tier="24"]=process.argv.slice(2);
 async function test(){
   const dir=models||fs.mkdtempSync(path.join(os.tmpdir(),"omega-fit-"));
   const env={...process.env};
+  const expected=env.OMEGA_TEST_SMALL_GGUF?env.OMEGA_VRAM_LIMIT_GIB:tier;
   if(tier!=="24")Object.assign(env,{OMEGA_VRAM_LIMIT_GIB:tier,OMEGA_RAM_LIMIT_GIB:"32"});
   const args=["--models-dir",dir,"--runtime-bin",runtime];
   const proc=spawn(exe,["router",...args,"--listen","127.0.0.1:0"],{env,windowsHide:true});
@@ -28,8 +29,24 @@ async function test(){
     }
     const cat=async()=> (await (await fetch(url+"api/status")).json()).catalog;
     const data=await cat();
-    assert.equal(data.gpu.tier,tier==="24"?"24+":tier);
-    if(!models){
+    assert.equal(data.gpu.tier,expected==="24"?"24+":expected);
+    if(!models && env.OMEGA_TEST_SMALL_GGUF){
+      await a.waitForSelector("#liteCard:visible");
+      assert.equal(data.models.length,0);
+      assert.match(await a.innerText("#fitAdvice"),/simulated/);
+      assert.equal(await a.getAttribute("#liteCard a","href"),"https://huggingface.co/unsloth/Qwen3.5-9B-GGUF");
+      await a.setViewportSize({width:375,height:760});
+      await a.click("#language");
+      assert.match(await a.innerText("#fitAdvice"),/未検証/);
+      await a.click("#liteCard button");
+      assert.match(await a.evaluate(()=>navigator.clipboard.readText()),/^hf download unsloth\/Qwen3\.5-9B-GGUF Qwen3\.5-9B-Q4_K_M\.gguf --revision [a-f0-9]{40} --local-dir models$/);
+      fs.linkSync(env.OMEGA_TEST_SMALL_GGUF,path.join(dir,"Qwen3.5-9B-Q4_K_M.gguf"));
+      await a.click("#scanAgain");
+      for(const page of [a,b])await page.waitForFunction(()=>document.querySelector("#model").options.length===2 && document.querySelector("#onboarding").hidden);
+      assert.match(await a.textContent("#model"),/推奨/);
+      assert.match(await b.textContent("#model"),/Recommended/);
+      assert.equal((await cat()).models[0].fitness.variant,"Qwen3.5-9B");
+    }else if(!models){
       await a.waitForSelector("#onboarding:visible");
       assert.equal(data.models.length,0);
       assert.equal(await a.locator("#sources a").count(),6);
@@ -56,6 +73,7 @@ async function test(){
       }else{
         await a.waitForSelector("#onboarding:visible");
         assert.equal(await a.locator("#sources button").count(),0);
+        assert(await a.isVisible("#liteCard button"));
         assert.equal(data.system.ram_bytes,32*2**30);
         for(const row of data.models){
           assert(row.fitness.ram_warning);
