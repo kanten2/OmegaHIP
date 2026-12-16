@@ -49,6 +49,8 @@
   </nav>
 </header>
 <section id="runtimeBar">
+  <button id="scanModels" type="button" hidden>@fitScan</button>
+  <span id="scanNote" role="status"></span><span id="fitNote"></span>
   <span id="runtimeState" role="status">@idle</span>
   <span id="device"></span><span id="memory"></span><span id="draft"></span>
   <span id="rates"></span><span id="context"></span>
@@ -56,6 +58,16 @@
   <small>v0.2.0</small>
 </section>
 <main id="scroll" tabindex="0" aria-label="@chat">
+  <section id="onboarding" hidden>
+    <h2>@fitTitle</h2>
+    <strong id="fitEnv"></strong>
+    <p>@fitLarge</p>
+    <p id="fitAdvice"></p>
+    <div id="sources"></div>
+    <p>@fitShards</p>
+    <button type="button" id="scanAgain">@fitScan</button>
+  </section>
+  <div id="missingFiles" role="alert" hidden></div>
   <section id="welcome">
     <svg id="wave" viewBox="0 0 760 180" aria-hidden="true" preserveAspectRatio="xMidYMid meet">
       <defs>

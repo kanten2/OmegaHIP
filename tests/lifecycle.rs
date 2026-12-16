@@ -153,7 +153,7 @@ async fn diagnostics_require_local_origin_and_json(){
     assert_eq!(f.client.get(&status).header("host","invalid.example").send().await.unwrap().status(),403);
     assert_eq!(f.client.get(&status).header("origin","https://invalid.example").send().await.unwrap().status(),403);
     assert_eq!(f.client.post(format!("{}/api/system/setup",f.base)).json(&json!({"apply":true,"download_hip":true})).send().await.unwrap().status(),400);
-    for path in ["/api/system/bench","/api/system/bench/cancel","/api/system/setup"]{
+    for path in ["/api/system/bench","/api/system/bench/cancel","/api/system/setup","/api/models/rescan"]{
         assert_eq!(f.client.post(format!("{}{path}",f.base)).send().await.unwrap().status(),415);
         let post=||f.client.post(format!("{}{path}",f.base)).json(&json!({}));
         assert_eq!(post().header("origin","https://invalid.example").send().await.unwrap().status(),403);

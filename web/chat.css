@@ -199,3 +199,12 @@ dialog h3 {font-size:13px;margin:0;color:#bcb6ff}
  #runtimeBar small {display:none}
  #diagnostics .row {flex-wrap:wrap;gap:6px}
 }
+
+#onboarding, #missingFiles {width:var(--content);margin:12px auto;flex:none;overflow-wrap:anywhere;font-size:14px;line-height:1.55}
+#onboarding h2 {margin:0 0 6px}
+#fitEnv,#sources a {color:#9adbd0}
+#missingFiles,#fitNote {color:#ffc391}
+#sources div {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px;padding:7px 0;border-bottom:1px solid var(--line)}
+#onboarding button,#scanModels {border:1px solid var(--line);border-radius:8px;padding:5px 10px;background:#292c36;color:#fff}
+#onboarding button:hover,#scanModels:hover {background:#434958}
+#onboarding:not([hidden]) ~ #welcome {display:none}

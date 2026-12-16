@@ -105,7 +105,6 @@ fn scan(opts:Options,quiet:bool)->Result<Config>{
         models.push(Model{upstream_model:id.clone(),id,base_url:"http://127.0.0.1:0/v1".into(),
             management:Some(Management::LocalServer{executable:None,args,env}),capabilities:None,automatic:true});
     }
-    if models.is_empty(){return Err("対象モデルがありません。本体 GGUF（分割時は全ファイル）を指定フォルダーに配置してください。".into())}
     models.sort_by_key(|m|m.id.to_ascii_lowercase());
     Ok(Config{listen:opts.listen,models})
 }
@@ -114,6 +113,38 @@ pub(super) fn load(args: impl Iterator<Item=String>)->Result<(Config,bool)>{
     let opts=parse(args)?;
     let open=opts.open;
     Ok((scan(opts,false)?,open))
+}
+
+pub fn initial(models:Vec<Model>)->Result<crate::catalog::Catalog>{
+    let opts=parse(std::env::args().skip(2))?;
+    Ok(crate::catalog::snapshot(models,&opts.dir,opts.runtime.as_deref(),1))
+}
+
+pub fn refresh(revision:u64)->Option<crate::catalog::Catalog>{
+    let opts=parse(std::env::args().skip(2)).ok()?;
+    let dir=opts.dir.clone();
+    let runtime=opts.runtime.clone();
+    Some(crate::catalog::snapshot(scan(opts,true).ok()?.models,&dir,runtime.as_deref(),revision))
+}
+
+pub fn missing(dir:&Path)->Vec<String>{
+    let mut paths=vec![];
+    let _=files(dir,true,&mut paths);
+    let mut missing=std::collections::BTreeSet::new();
+    let mut seen=HashSet::new();
+    for p in paths{
+        let Some((left,total))=p.file_stem().and_then(|s|s.to_str()).and_then(|s|s.rsplit_once("-of-")) else{continue};
+        let Some((name,index))=left.rsplit_once('-') else{continue};
+        let Ok(count)=total.parse::<usize>() else{continue};
+        if index.len()!=5 || index.parse::<usize>().is_err() || !(2..=99999).contains(&count)
+            || !seen.insert((p.with_file_name(name),count)){continue}
+        for i in 1..=count{
+            let file=format!("{name}-{i:05}-of-{total}.gguf");
+            if !p.with_file_name(&file).is_file(){missing.insert(file);}
+            if missing.len()>=64{break}
+        }
+    }
+    missing.into_iter().collect()
 }
 
 pub(crate) fn inventory(dir:PathBuf)->(Vec<Model>,usize){
@@ -156,12 +187,13 @@ mod tests {
     #[test]
     fn filters_shards_and_pairs_matching_draft(){
         let f=Fixture::new();
-        assert!(f.config().is_err());
+        assert!(f.config().unwrap().0.models.is_empty());
         f.add("Broken-00001-of-00003.gguf");
         f.add("Broken-00003-of-00003.gguf");
         f.add("Qwen3.8-27B-DFlash2-Q4_K_M.gguf");
         f.add("Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf");
-        assert!(f.config().is_err());
+        assert!(f.config().unwrap().0.models.is_empty());
+        assert_eq!(missing(&f.0),["Broken-00002-of-00003.gguf"]);
         f.add("Qwen3.8-27B-UD.gguf");
         f.add("Qwen4-00001-of-00002.gguf");
         f.add("Qwen4-00002-of-00002.gguf");

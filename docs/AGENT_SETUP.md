@@ -12,6 +12,15 @@ For Radeon Adrenalin systems without the HIP SDK, inspect `hip_source` in the pr
 
 Local GET `/api/status` exposes state, resource use and the last completed chat's timings without prompts. POST `/api/system/setup` accepts JSON `{"offline":true}` for a local preview or `{"managed_only":true}` for the pinned download preview. Installation additionally requires both `"apply":true` and `"confirm":true`. For AMD alone preview {"download_hip":true,"hip_only":true} as application/json and include the approved amd.sha256 as amd_sha256 on apply. Poll GET `/api/system/setup/progress` for stages. Use the built-in confirmation dialog where possible. Keep Host and Origin on the server's loopback origin.
 
+### Check memory before loading
+
+Start the folder router even with an empty `models/`. The guide links to the model repositories. On the 24 GiB tier, review and copy an `hf` command, then run it yourself in the application directory. OmegaHIP does not download weights. Place all shards together and keep DFlash 2 beside its base. Unload any active model, choose **Rescan models** and check the badges in all tabs. The local router also accepts a same-origin JSON POST with `{}` at `/api/models/rescan`.
+
+The RX 7900 XTX (24 GiB) is the tested configuration. Other cards are experimental. Check `doctor --json` for the per-model `fitness`. Estimates include the uploaded GGUF regions, workspace, context, optional draft and a 1 GiB WDDM reserve. The worker checks current free memory again. `recommended` uses normal settings. `fits_reduced` drops the draft or MTP first, then reduces cache and supported prefill widths, then limits automatic context. Explicit context stays fixed. `insufficient_vram` blocks the load. The four standard files exceed the 16, 12 and 8 GiB budgets even at minimum settings. Look for smaller weights of a supported architecture and verify the tensor types. No smaller configuration is certified. Unknown means the file or device could not be assessed.
+
+Qwen4 maps PLE in system memory. Prefer 64 GiB or more and check available RAM before switching. At 32 GiB or less, or below 8 GiB free, expect a warning. For testing only, `OMEGA_VRAM_LIMIT_GIB` and `OMEGA_RAM_LIMIT_GIB` cap reported capacities at positive whole GiB. Unset both to use physical values. These caps do not emulate slower hardware or constrain OS allocations. Rebuild with `cargo build --release --locked`.
+
+
 ## Before downloading
 
 1. Confirm the repository, tag and destination. Prefer its Windows x64 release over a source build. For v0.2.0 look for `omega-hip-v0.2.0-windows-x64.zip` and `omega-hip-v0.2.0-windows-x64.zip.sha256`. Compare the ZIP hash with the first field of the sidecar. Stop on mismatch. If assets are missing, check for a user-provided local copy and report what is missing. Do not substitute an unrelated binary.

@@ -45,15 +45,32 @@ pub fn system()->Value{
             v["cpu"]=json!(hardware_label(String::from_utf8_lossy(&bytes).trim_end_matches('\0')));
         }
     }
+    if let Some(n)=v["ram_bytes"].as_u64(){
+        let limit=limit_bytes("OMEGA_RAM_LIMIT_GIB",n);
+        v["ram_bytes"]=json!(limit);
+        v["available_ram_bytes"]=json!(v["available_ram_bytes"].as_u64().unwrap_or(0).min(limit));
+    }
     v
+}
+
+fn limit_bytes(key:&str,n:u64)->u64{
+    std::env::var(key).ok().and_then(|v|v.parse::<u64>().ok()).filter(|v|*v>0)
+        .map_or(n,|v|n.min(v.saturating_mul(1<<30)))
+}
+pub fn device(runtime:Option<&Path>)->Value{
+    #[cfg(windows)]
+    if let Ok(bin)=crate::hip_core::resolve_runtime_bin(runtime){return isolated_probe(&bin)}
+    json!({"error":"HIP unavailable"})
 }
 #[cfg(windows)]
 pub fn gpu(info:&crate::hip_core::DeviceInfo)->Value{
     let name=hardware_label(&info.name);
     let gfx=hardware_label(info.gcn_arch_name.split(':').next().unwrap_or(""));
     let verified=name.contains("RX 7900 XTX") && gfx=="gfx1100" && nominal_gib(info.vram_total_bytes as u64)==24;
-    json!({"name":name,"gfx":gfx,"vram_bytes":info.vram_total_bytes,
-        "wmma_supported":info.has_wmma,"support":if verified{"verified"}else{"experimental"}})
+    let total=limit_bytes("OMEGA_VRAM_LIMIT_GIB",info.vram_total_bytes as u64);
+    let tier=match nominal_gib(total){24.. =>"24+",16.. =>"16",12.. =>"12",8.. =>"8",_=>"<8"};
+    json!({"name":name,"gfx":gfx,"vram_bytes":total,"tier":tier,"physical_vram_bytes":info.vram_total_bytes,"verified_xtx":verified,
+        "wmma_supported":info.has_wmma,"support":if verified && nominal_gib(total)==24{"verified"}else{"experimental"}})
 }
 fn probe(bin:&Path)->Value {
     #[cfg(windows)]
@@ -99,12 +116,13 @@ fn files(bin:&Path)->Value{
     }));
     dlls
 }
-fn inventory(dir:PathBuf)->(Vec<Value>,usize){
+fn inventory(dir:PathBuf,gpu:&Value)->(Vec<Value>,usize){
     let (models,missing)=crate::discovery::inventory(dir);
     let mut found=vec![];
+    let sys=system();
     for m in models{
         let draft=matches!(m.management,Some(Management::LocalServer{ref args,..}) if args.iter().any(|s|s=="--draft"));
-        found.push(json!({"family":family(&m.id),"quant":quant(&m.id),"draft":draft}));
+        found.push(json!({"fitness":crate::catalog::fitness(&m,gpu,&sys),"family":family(&m.id),"quant":quant(&m.id),"draft":draft}));
     }
     (found,missing)
 }
@@ -138,11 +156,16 @@ fn report(dlls:Value,device:Value,models:Vec<Value>,missing:usize,ports:Value)->
     for name in FAMILIES{
         let found:Vec<_>=models.iter().filter(|v|v["family"]==name).map(|v|format!("{} / {}",txt(&v["quant"]),if v["draft"]==true{"paired"}else{"off"})).collect();
         let runtime_ok=common && (name!=FAMILIES[0] || abi) && device["nvfp4_abi"]!="invalid";
-        let ok=runtime_ok && !found.is_empty();
+        let ok=runtime_ok && models.iter().any(|m|m["family"]==name && matches!(m["fitness"]["status"].as_str(),Some("recommended"|"fits_reduced")));
         matrix[name]=json!({"runtime_ok":runtime_ok,"ready":ok});
         let _=writeln!(md,"| {name} | {} | {} |",if ok{"OK"}else{"FAIL"},if found.is_empty(){"missing: add base GGUF".into()}else{found.join(", ")});
     }
     for m in &models{if m["family"]=="Other GGUF"{let _=writeln!(md,"- WARN: Other GGUF ({}) — check architecture.",txt(&m["quant"]));}}
+    let _=writeln!(md,"\nVRAM tier {} GiB (effective budget before WDDM reserve)",txt(&device["tier"]));
+    for m in &models{
+        let p=&m["fitness"];
+        let _=writeln!(md,"- {} {} · {} · {} incl. reserve · ctx {} · {} {}",txt(&m["family"]),txt(&m["quant"]),txt(&p["status"]),gib(&p["required_bytes"]),p["context"],p["adjustments"],if p["ram_warning"]==true{"WARN ram_warning: close apps before loading, especially PLE"}else{""});
+    }
     if missing>0 {let _=writeln!(md,"- WARN: {missing} incomplete split GGUF entries. Put all shards together including 00002-of-00002.");}
     md.push_str("\n### Runtime DLLs\n\n");
     for (name,ok) in dlls.as_object().unwrap(){
@@ -164,7 +187,7 @@ pub fn collect(runtime:Option<PathBuf>,models:Option<PathBuf>)->Value{
     let bin:Option<PathBuf>=None;
     let device=bin.as_deref().map(isolated_probe).unwrap_or_else(||json!({"error":"HIP DLL missing. Check --runtime-bin or runtime/bin."}));
     let dlls=files(&bin.or(runtime).unwrap_or_else(||root.join("runtime/bin")));
-    let (models,missing)=inventory(models.unwrap_or_else(||root.join("models")));
+    let (models,missing)=inventory(models.unwrap_or_else(||root.join("models")),&device);
     let mut ports=json!({});
     for port in [19488,19486]{
         ports[port.to_string()]=json!(std::net::TcpListener::bind(("127.0.0.1",port)).is_ok());
@@ -213,7 +236,7 @@ fn doctor_missing_shards_dll_privacy_and_low_vram(){
     for name in ["Qwen4-00001-of-00002.gguf","Inkling-2-Mini-private-user-Q4_K_M.gguf","Inkling-2-Mini-DFlash2.gguf"]{
         std::fs::write(root.join(name),[]).unwrap();
     }
-    let (models,missing)=inventory(root.clone());
+    let (models,missing)=inventory(root.clone(),&Value::Null);
     let value=report(files(&root),json!({"gfx":"gfx1101","vram_bytes":16u64<<30}),models,missing,json!({}));
     assert_eq!(value["missing_shards"],1);
     assert_eq!(value["models"][0]["draft"],true);

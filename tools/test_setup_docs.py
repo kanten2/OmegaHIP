@@ -89,8 +89,20 @@ def verify():
             args = ["--models-dir", "models"] if cmd == "router" else ["missing.gguf"]
             result = run(cmd, *args, "--listen", "0.0.0.0:19488")
             assert result.returncode and b"requires a loopback address" in result.stderr
-        empty = run("router", "--models-dir", "models")
-        assert empty.returncode and b"GGUF" in empty.stderr
+        import urllib.request
+        with subprocess.Popen([exe,"router","--models-dir","models","--listen","127.0.0.1:0"],
+                              cwd=folder, stderr=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW) as proc:
+            try:
+                base = next(line.split()[2].decode().removesuffix("/v1") for line in proc.stderr
+                            if line.startswith(b"Listening on "))
+                http=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                assert json.load(http.open(base+"/v1/models", timeout=5))["data"]==[]
+                for action in ("models/rescan","system/shutdown"):
+                    request=urllib.request.Request(base+"/api/"+action,b"{}",{"Content-Type":"application/json"})
+                    assert http.open(request, timeout=10).status==200
+                assert proc.wait(timeout=10)==0
+            finally:
+                if proc.poll() is None: proc.kill()
         invalid = run("serve", "missing.gguf", "--runtime-bin", "runtime/bin")
         assert invalid.returncode and b"amdhip64 DLL not found" in invalid.stderr
         print("Verified guide examples, ZIP paths, local links, default ports, loopback and missing inputs", digest)

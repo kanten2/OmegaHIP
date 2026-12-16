@@ -126,7 +126,8 @@ pub fn router(app:Router,state:Shared,addr:SocketAddr)->Router{
         async move{
             if !control::allowed(&headers,addr){return error(StatusCode::FORBIDDEN,"Local origin required")}
             let Some(n)=tokens(&body) else{return error(StatusCode::BAD_REQUEST,"Expected 64 to 128 tokens")};
-            let Some(model)=state.models.iter().find(|m|m.automatic && Some(m.id.as_str())==body["model"].as_str())
+            let cat=state.control.catalog();
+            let Some(model)=cat.models.iter().find(|m|m.automatic && Some(m.id.as_str())==body["model"].as_str())
                 else{return error(StatusCode::BAD_REQUEST,"Select a local model")};
             let Ok(guard)=state.control.manager.clone().try_lock_owned() else{return error(StatusCode::CONFLICT,"Router busy")};
             exclusive(&state.control,async {

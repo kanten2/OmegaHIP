@@ -222,6 +222,10 @@ macro_rules! go {
 mod batch;
 #[path="mtp.rs"]
 mod mtp;
+
+pub(crate) fn mtp_bytes(m:&Model)->Option<usize>{
+    mtp::inventory(m).ok()?.iter().try_fold(640usize<<20,|n,s|n.checked_add(s.1))
+}
 struct Ops<'a>{
     hc_fused:bool,
     hip:&'a QwenHip, _module:LoadedModule,funcs:BTreeMap<&'static str,Ptr>,

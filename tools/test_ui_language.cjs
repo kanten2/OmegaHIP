@@ -60,6 +60,15 @@ async function test(url) {
       const streaming=new Promise(resolve => releaseChat=resolve);
       await page.route("**/*", async route => {
         const req=route.request();
+        // The zero-byte fixture cannot supply a valid GGUF header. Pair the
+        // simulated successful load below with a matching capacity assessment.
+        if(req.url()===url+"v1/models"){
+          const response=await route.fetch();
+          const json=await response.json();
+          assert.equal(json.catalog.models[0].fitness.status,"unknown");
+          json.catalog.models[0].fitness=json.data[0].fitness={status:"recommended"};
+          return route.fulfill({response,json});
+        }
         if (req.method()==="GET") return route.continue();
         if (req.url()===url+"api/models/load") {
           loads++;

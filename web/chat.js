@@ -72,6 +72,7 @@ $("language").onclick = () => {
   while (walker.nextNode()) bindings.get(walker.currentNode)?.forEach(render => render());
   parameters();
   if (snapshot) drawStatus(snapshot);
+  renderCatalog();
   if (follow) scrollEnd();
 };
 languageControl();
@@ -270,8 +271,16 @@ const loadState = $("loadState");
 model.onchange = async () => {
   $("think").setAttribute("aria-pressed", String(thinkingByModel.get(model.value) ?? false));
   if (!preload || !model.value || (active && !loading)) return;
+  const plan=fitness(model.value);
+  if(plan?.status==="insufficient_vram"){
+    model.value=respondingModel||"";
+    syncControls();
+    describe(plan);
+    return;
+  }
   active?.abort();
   const id = model.value;
+  describe(plan);
   const controller = new AbortController();
   active = controller;
   loading = true;
@@ -342,6 +351,7 @@ function requestFor(question) {
 }
 
 function scrollEnd() {
+  if(!$("onboarding").hidden && !turns.length)return;
   scrollBox.scrollTop = scrollBox.scrollHeight;
   follow = true;
   $("latest").hidden = true;
@@ -618,9 +628,10 @@ async function loadModels() {
   try {
     const response = await fetch("/v1/models",{cache:"no-store"});
     if (!response.ok) throw new Error();
-    const {data} = await response.json();
+    const {data,catalog:updated} = await response.json();
+    catalog=updated;
     const ids = data.map(m => m.id).filter(id => typeof id === "string" && id);
-    if (!ids.length) throw new Error();
+    if (!ids.length && !catalog) throw new Error();
     preload = response.headers.get("x-rocm-model-load") === "1";
     const options = ids.map(id => new Option(id,id));
     if (preload) {
@@ -630,6 +641,7 @@ async function loadModels() {
       options.unshift(placeholder);
     }
     model.replaceChildren(...options);
+    renderCatalog();
     $("status").className = "ready";
     setLabel($("connection"),"@connected");
   } catch {
@@ -786,6 +798,11 @@ function reconcile(s) {
   snapshot=s;
   drawStatus(s);
   if(active)return;
+  if(s.catalog && catalog?.revision!==s.catalog.revision){
+    previous=null;
+    loadModels().then(()=>{if(catalog?.revision===snapshot?.catalog?.revision)reconcile(snapshot)});
+    return;
+  }
   const current=s.state+"|"+s.model;
   if(current===previous)return;
   previous=current;
@@ -803,6 +820,8 @@ function reconcile(s) {
   if(s.state==="ready"||s.state==="idle"||s.state==="error"||s.model){
     model.value=s.state==="error"?"":s.model||"";
     respondingModel=s.state==="ready"?s.model:null;
+    if(s.model)describe(s.fitness||fitness(s.model));
+    else describe(null);
     $("think").setAttribute("aria-pressed",String(thinkingByModel.get(model.value)??false));
     if(s.state==="ready"){
       loadState.hidden=false;
@@ -832,5 +851,71 @@ async function poll(){
   setTimeout(poll,700);
 }
 parameters();
+let catalog;
+const fitness=id=>catalog?.models.find(row=>row.id===id)?.fitness;
+const gib=n=>n?(n/2**30).toFixed(2):"—";
+const fitLabels={recommended:"@fitOK",fits_reduced:"@fitReduced",insufficient_vram:"@fitLow",unknown:"@fitCheck"};
+function describe(p) {
+  const parts=[];
+  if(p?.required_bytes){
+    parts.push(tr(fitLabels[p.status]),tr("@fitWhy",{n:gib(p.required_bytes),v:gib(p.vram_bytes)}));
+    if(p.status==="insufficient_vram")parts.push(tr("@fitTry"));
+    else if(p.compact||p.adjustments.length){
+      parts.push(tr("@fitLimited"));
+      for(const a of p.adjustments)parts.push(tr(({mtp_off:"@noMtp",dflash_off:"@noDraft",batch32:"@fitBatch",cache_one:"@fitCache",context_limit:"@fitCtx"})[a],{n:p.context}));
+    }
+    if(p.ram_warning)parts.push(tr("@fitRAM"));
+  }
+  $("fitNote").textContent=parts.join(" · ");
+}
+function renderCatalog(){
+  if(!catalog)return;
+  $("scanModels").hidden=false;
+  for(const option of model.options){
+    const p=fitness(option.value);
+    if(p)option.textContent=option.value+" · "+tr(fitLabels[p.status])+(catalog.models.find(m=>m.id===option.value)?.paired?" · "+tr("@fitPaired"):"")+(p.ram_warning?" · "+tr("@fitRAMShort"):"");
+  }
+  describe(fitness(model.value));
+  $("missingFiles").hidden=!catalog.missing.length;
+  $("missingFiles").replaceChildren(...catalog.missing.map(name=>el("div","",tr("@fitMissing")+" · "+name)));
+  $("onboarding").hidden=catalog.models.some(m=>["recommended","fits_reduced"].includes(m.fitness.status));
+  const g=catalog.gpu, large=g.tier==="24+";
+  const ram=catalog.system;
+  const warn=ram.ram_bytes && (ram.ram_bytes<=32*2**30 || ram.available_ram_bytes<8*2**30);
+  $("fitEnv").textContent=tr("@fitEnv",{gpu:g.name||"—",v:gib(g.vram_bytes),r:gib(ram.ram_bytes)})+(warn?" · "+tr("@fitRAM"):"");
+  $("fitAdvice").textContent=tr(!g.tier?"@fitUnknown":large?"@fitSteps":"@fitSmall",{n:Math.max(0,Math.round(g.vram_bytes/2**30)-3)});
+  const sources=$("sources");
+  sources.replaceChildren();
+  for(const [name,quant,owner] of [
+    ["Qwen4-35B-A3B","UD-IQ3_XXS"],["Qwen3.8-27B","UD-Q4_K_M"],["Qwen3.8-27B-DFlash2","Q4_K_M","incoai"],
+    ["Qwen3.6-35B-A3B","UD-Q4_K_XL"],["Inkling-2-Mini","UD-Q4_K_M"],["Inkling-2-Mini-DFlash2","Draft-Q8_0","maternion"]]){
+    if(owner&&!large)continue;
+    const repo=(owner||"unsloth")+"/"+name+"-GGUF";
+    const row=el("div"), link=el("a","",name+(large?" · "+quant:""));
+    link.href="https://huggingface.co/"+repo;
+    link.target="_blank";
+    link.rel="noopener noreferrer";
+    row.append(link);
+    if(large){
+      const copy=el("button","",tr("@fitCopy"));
+      copy.onclick=async()=>{
+        const pattern=name.startsWith("Qwen4")?quant+"/"+name+"-"+quant+"-0000*-of-00002.gguf":name+"-"+quant+".gguf";
+        try{await navigator.clipboard.writeText('hf download '+repo+' --include "' +pattern+ '" --local-dir models');setLabel(copy,"@copied")}
+        catch{setLabel(copy,"@could_not_copy")}
+      };
+      row.append(copy);
+    }
+    sources.append(row);
+  }
+}
+$("scanModels").onclick=$("scanAgain").onclick=async()=>{
+  setLabel($("scanNote"),"@fitBusy");
+  try{
+    await manage("models/rescan");
+    previous=null;
+    await loadModels();
+    setLabel($("scanNote"),"@fitDone");
+  }catch{setLabel($("scanNote"),"@fitFail")}
+};
 loadModels().then(poll);
 

@@ -142,6 +142,9 @@ impl Manager {
     }
 
     pub async fn prepare(&mut self, app: &App, id: &str) -> Result<String, String> {
+        let cat=app.control.catalog();
+        if let Some(row)=cat.summary["models"].as_array().and_then(|rows|rows.iter().find(|r|r["id"]==id))
+            && let Some(msg)=crate::catalog::refusal(&row["fitness"]){return Err(msg)}
         self.live=app.control.live.clone();
         let result = timeout(TRANSITION, self.switch(app, id)).await
             .unwrap_or_else(|_| Err(format!("Timed out preparing {id}")));
@@ -158,7 +161,8 @@ impl Manager {
         let started = std::time::Instant::now();
         let mut timings = None;
         let mut startup=Value::Null;
-        let model = app.models.iter().find(|m| m.id == id).ok_or("Unknown model")?;
+        let cat=app.control.catalog();
+        let model = cat.models.iter().find(|m| m.id == id).ok_or("Unknown model")?;
         let reuse=model.automatic && crate::weight_io::fast() && std::env::var("OMEGA_REUSE_WORKER").as_deref()!=Ok("0");
         let mut recycled=false;
         if let Some(server) = &mut self.local {
@@ -217,7 +221,7 @@ impl Manager {
                         None => return Err("Missing executable for local model server".into()),
                     };
                     if !executable.is_file() { return Err(format!("Missing executable {}", executable.display())); }
-                    for other in &app.models {
+                    for other in &cat.models {
                         if matches!(other.management, Some(Management::Strata { .. })) {
                             strata(app, other, false, None).await?;
                         }

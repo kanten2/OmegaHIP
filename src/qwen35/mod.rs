@@ -303,6 +303,7 @@ pub(crate) struct Qwen35Engine {
     active: Option<Qwen35State>,
     parked: Vec<CacheEntry>,
     max_slots: usize,
+    prefill_width: usize,
     clock: u64,
     ctrl_host: PinnedBox<DecodeControl>,
     out_host: PinnedBox<i32>,
@@ -555,7 +556,10 @@ impl Qwen35Engine {
         check_fmt("output.weight", &[8, 12, 13, 14])?;
         check_fmt("output_norm.weight", &[0])?;
 
-        let scratch = Self::alloc_scratch(&hip, &d)?;
+        let compact=std::env::var("QWEN35_COMPACT").as_deref()==Ok("1");
+        let cache_slots=if compact{1}else{cache_slots};
+        let prefill_width=if compact{32}else{MAX_BATCH};
+        let scratch = Self::alloc_scratch(&hip, &d,prefill_width)?;
         let ctrl_host = hip.pinned(DecodeControl {
             token_id: 0,
             pos: 0,
@@ -588,6 +592,7 @@ impl Qwen35Engine {
             scratch,
             active: Some(active),
             parked: Vec::new(),
+            prefill_width,
             max_slots: cache_slots.clamp(1, 16),
             clock: 0,
             ctrl_host,
@@ -600,12 +605,11 @@ impl Qwen35Engine {
         })
     }
 
-    fn alloc_scratch(hip: &QwenHip, d: &Dims) -> Result<Scratch> {
-        let m = MAX_BATCH;
+    fn alloc_scratch(hip: &QwenHip, d: &Dims,m:usize) -> Result<Scratch> {
         let f = 4usize;
         let groups = d.vocab.div_ceil(16);
         let split_batch = std::env::var("QWEN35_SPLIT_PREFILL").as_deref() == Ok("1");
-        let splits = d.n_head * DECODE_SPLITS as usize * if split_batch || hip.kernels.gqa_batch.is_some() { MAX_BATCH } else { 1 };
+        let splits = d.n_head * DECODE_SPLITS as usize * if split_batch || hip.kernels.gqa_batch.is_some() { m } else { 1 };
         Ok(Scratch {
             split_batch,
             tokens: hip.alloc(m * 4)?,
@@ -1208,7 +1212,7 @@ impl Qwen35Engine {
         let mut i = 0;
         while i < n {
             if cancelled(){return Ok(())}
-            let m = (n - i).min(MAX_BATCH);
+            let m = (n - i).min(self.prefill_width);
             let ids: Vec<i32> = tokens[i..i + m].iter().map(|&t| t as i32).collect();
             let bytes: Vec<u8> = ids.iter().flat_map(|v| v.to_le_bytes()).collect();
             self.hip.sync()?;

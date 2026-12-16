@@ -5,6 +5,7 @@ use std::sync::atomic::AtomicBool;
 
 #[derive(Default)]
 pub struct Control {
+    pub catalog:std::sync::RwLock<Arc<catalog::Catalog>>,
     pub live:status::SharedStatus,
     pub workload: Arc<tokio::sync::RwLock<()>>,
     pub bench_cancel: watch::Sender<()>,
@@ -179,6 +180,7 @@ pub fn routes(app:Router,c:Arc<Control>,addr:SocketAddr,local:bool)->Router {
             }
         }));
     }
+    let admin=catalog::route(admin,c.clone(),addr);
     let admin=status::route(admin,c.clone(),addr);
     #[cfg(windows)]
     let admin=setup::route(admin,addr,c);

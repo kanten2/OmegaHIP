@@ -8,6 +8,7 @@ mod bench_memory;
 mod doctor;
 mod control;
 mod status;
+mod catalog;
 #[cfg(windows)]
 mod setup;
 mod discovery;
@@ -61,7 +62,6 @@ struct Config {
 }
 
 struct App {
-    models: Vec<Model>,
     client: reqwest::Client,
     control: Arc<control::Control>,
     request_id: AtomicU64,
@@ -74,15 +74,19 @@ fn error(status: StatusCode, message: &str) -> Response {
 }
 
 async fn list(State(app): State<Shared>) -> Response {
-    let data: Vec<_> = app.models.iter().map(|m| {
+    let cat=app.control.catalog();
+    let data: Vec<_> = cat.models.iter().enumerate().map(|(i,m)| {
         let mut model = json!({"id": m.id, "object": "model", "created": 0, "owned_by": "local"});
+        if !cat.summary.is_null(){model["fitness"]=cat.summary["models"][i]["fitness"].clone()}
         if let Some(capabilities) = &m.capabilities {
             model["info"] = json!({"meta":{"capabilities":capabilities}});
         }
         model
     }).collect();
-    let mut response = Json(json!({"object":"list", "data":data})).into_response();
-    if app.models.iter().any(|m| m.automatic) {
+    let mut body=json!({"object":"list", "data":data});
+    if !cat.summary.is_null(){body["catalog"]=cat.summary.clone()}
+    let mut response = Json(body).into_response();
+    if !cat.summary.is_null() || cat.models.iter().any(|m| m.automatic) {
         response.headers_mut().insert("x-rocm-model-load", "1".parse().unwrap());
     }
     response
@@ -149,7 +153,8 @@ async fn load_model(State(app): State<Shared>, Json(body): Json<Value>) -> Respo
     let Some(id) = body["model"].as_str() else {
         return error(StatusCode::BAD_REQUEST, "A model ID is required");
     };
-    let Some(model) = app.models.iter().find(|m| m.automatic && m.id == id) else {
+    let cat=app.control.catalog();
+    let Some(model) = cat.models.iter().find(|m| m.automatic && m.id == id) else {
         return error(StatusCode::NOT_FOUND, "Unknown local model ID");
     };
     match acquire(&app, model).await {
@@ -162,7 +167,8 @@ async fn chat(State(app): State<Shared>, Json(mut body): Json<Value>) -> Respons
     let Some(id) = body["model"].as_str() else {
         return error(StatusCode::BAD_REQUEST, "A model ID is required");
     };
-    let Some(model) = app.models.iter().find(|m| m.id == id) else {
+    let cat=app.control.catalog();
+    let Some(model) = cat.models.iter().find(|m| m.id == id) else {
         return error(StatusCode::NOT_FOUND, "Unknown model ID");
     };
     body["model"] = json!(model.upstream_model);
@@ -300,7 +306,8 @@ fn router(config: Config) -> Result<Router, Box<dyn Error>> {
 }
 
 fn build_router(config:Config,c:Arc<control::Control>,addr:SocketAddr)->Result<Router,Box<dyn Error>>{
-    let local=config.models.iter().any(|m|matches!(m.management,Some(Management::LocalServer{..})));
+    let automatic=std::env::args_os().nth(1).as_deref()==Some(std::ffi::OsStr::new("router"));
+    let local=automatic || config.models.iter().any(|m|matches!(m.management,Some(Management::LocalServer{..})));
     let mut ids = HashSet::new();
     for model in &config.models {
         if model.id.is_empty() || model.upstream_model.is_empty() || !ids.insert(&model.id) {
@@ -309,7 +316,9 @@ fn build_router(config:Config,c:Arc<control::Control>,addr:SocketAddr)->Result<R
         reqwest::Url::parse(&model.base_url)?;
     }
     let client = reqwest::Client::builder().no_proxy().connect_timeout(Duration::from_secs(5)).build()?;
-    let state=Arc::new(App { models: config.models, client, control:c.clone(), request_id: AtomicU64::new(1) });
+    let catalog=if automatic{discovery::initial(config.models)?}else{catalog::Catalog{models:config.models,summary:Value::Null}};
+    *c.catalog.write().unwrap()=Arc::new(catalog);
+    let state=Arc::new(App { client, control:c.clone(), request_id: AtomicU64::new(1) });
     let app = Router::new().route("/v1/models", get(list)).route("/v1/chat/completions", post(chat))
         .route("/api/models/load", post(load_model))
         .with_state(state.clone())

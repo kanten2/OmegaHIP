@@ -382,7 +382,9 @@ mod tests {
             assert_eq!(response.headers()["content-type"], format!("{mime}; charset=utf-8"));
             assert!(response.headers()["content-security-policy"].to_str().unwrap().contains("connect-src 'self'"));
             let source = response.text().await.unwrap();
-            assert!(!source.contains("https://") && !source.contains("http://"));
+            // Only explicit anchor navigation to the guide repository is external.
+            let local=source.replace(r#"link.href="https://huggingface.co/"+repo;"#,"");
+            assert!(!local.contains("https://") && !source.contains("http://"));
             assert!(!source.contains("innerHTML") && !source.contains("insertAdjacentHTML"));
             if path == "/" {
                 assert!(source.contains("/assets/chat.js") && source.contains("/assets/chat.css"));
@@ -818,6 +820,7 @@ async fn serve_with_options(
             match profile.architecture.as_str() {
                 "inkling2_loop" => {
                     if let Some(dev) = device.as_ref() {
+                        qwen_context=profile.context_length;
                         apply_inkling2_env_defaults(&profile, dev);
                     }
                 }
@@ -836,8 +839,8 @@ async fn serve_with_options(
                     }
                     if let Some(dev) = device.as_ref() {
                         eprintln!(
-                            "AUTOCONFIG arch={architecture} gpu=\"{}\" (gfx{}.{}) ctx={} cache_slots=4 gpu_sample=1 graph=1",
-                            dev.name, dev.major, dev.minor, qwen_context
+                            "AUTOCONFIG arch={architecture} gpu=\"{}\" (gfx{}.{}) ctx={} cache_slots={} gpu_sample=1 graph=1",
+                            dev.name, dev.major, dev.minor, qwen_context, if std::env::var("QWEN35_COMPACT").as_deref()==Ok("1"){1}else{4}
                         );
                     }
                 }

@@ -129,12 +129,6 @@ def test_discovery(engine, profile, flags):
     models = Path(profile) / "models with spaces"
     models.mkdir()
     command = [engine, "router", "--models-dir", models, "--listen", "127.0.0.1:0"]
-    empty = subprocess.run(command, capture_output=True, timeout=10,
-                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    assert empty.returncode and b"GGUF" in empty.stderr
-    for name in ("Qwen4-00001-of-00002", "Qwen4-00002-of-00002",
-                 "Qwen3.8-27B", "Qwen3.8-27B-DFlash2-Q4_K_M", "missing-00001-of-00002"):
-        (models / (name + ".gguf")).touch()
     with subprocess.Popen(command, stderr=subprocess.PIPE,
                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as router:
         try:
@@ -143,13 +137,25 @@ def test_discovery(engine, profile, flags):
                 log.append(line)
                 if line.startswith(b"Web UI: "):
                     break
-            assert any(b"Draft:" in line and b"DFlash2" in line for line in log), log
+            import urllib.request
             base = log[-1].decode().strip().split()[-1]
+            http=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            def catalog():
+                return json.load(http.open(base+"v1/models",timeout=10))["catalog"]
+            assert catalog()["models"]==[]
+            for name in ("Qwen4-00001-of-00002", "Qwen4-00002-of-00002",
+                         "Qwen3.8-27B", "Qwen3.8-27B-DFlash2-Q4_K_M", "missing-00001-of-00002"):
+                (models / (name + ".gguf")).touch()
+            request=urllib.request.Request(base+"api/models/rescan",b"{}",{"Content-Type":"application/json"})
+            assert json.load(http.open(request,timeout=15))["revision"]==2
+            data=catalog()
+            assert data["models"][0]["paired"] and not data["models"][1]["paired"]
+            assert data["missing"]==["missing-00002-of-00002.gguf"]
             dom = subprocess.run([*flags, "--dump-dom", base], timeout=45, check=True,
                                  capture_output=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
             assert b"<title>OmegaHIP</title>" in dom, dom[:500]
-            options = b'<option value="Qwen3.8-27B">Qwen3.8-27B</option><option value="Qwen4">Qwen4</option>'
-            assert "OmegaHIP でモデルを選択してください".encode() in dom and options in dom and dom.count(b"<option ") == 3, dom[:500]
+            assert b'<option value="Qwen3.8-27B">Qwen3.8-27B' in dom and b'<option value="Qwen4">Qwen4' in dom
+            assert "OmegaHIP でモデルを選択してください".encode() in dom and dom.count(b"<option ") == 3, dom[:500]
             print("auto router DOM and model list OK", flush=True)
         finally:
             router.terminate()

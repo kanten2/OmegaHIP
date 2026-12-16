@@ -216,17 +216,7 @@ impl RuntimeProfile {
                 }
             });
 
-        let total_blocks = gguf.meta_u64("block_count").unwrap_or(0) as usize;
-        let nextn = gguf.meta_u64("nextn_predict_layers").unwrap_or(0) as usize;
-        let active = total_blocks.saturating_sub(nextn);
-        let weight_bytes = match architecture.as_str() {
-            // Match the regions actually uploaded. Do not charge the mapped PLE table.
-            "qwen4exp" => crate::qwen4::iq3::segments(gguf, active)?
-                .iter().try_fold(0usize, |n, s| n.checked_add(s.1)).ok_or("weight size overflow")?,
-            "qwen35" | "qwen35moe" => gguf.trunk_region_source(active)?.2,
-            _ if nextn > 0 && active > 0 => usize::try_from(gguf.trunk_tensor_bytes(active))?,
-            _ => usize::try_from(gguf.total_tensor_bytes())?,
-        };
+        let weight_bytes = weights(gguf)?;
         let vram_free = device.map_or(0, |d| d.vram_free_bytes);
         let env_ctx = std::env::var("INKLING_CONTEXT_LENGTH")
             .ok()
@@ -249,8 +239,25 @@ impl RuntimeProfile {
         if let Some(dev)=device {
             let draft=draft_path.is_some() && (architecture=="qwen35" ||
                 (architecture=="inkling2_loop" && std::env::var("INKLING_SPEC_DFLASH2").as_deref()!=Ok("0")));
-            let (ctx,keep)=budget(&architecture,vram_free.min(dev.vram_total_bytes),weight_bytes,
-                context_length,requested.is_some(),draft)?;
+            let gpu=crate::doctor::gpu(dev);
+            let plan=estimate(gguf, draft_path.as_deref().filter(|_|draft), &gpu,
+                &crate::doctor::system(), requested,Some(vram_free))?;
+            eprintln!("AUTOCONFIG memory={plan}");
+            crate::startup::set("fitness",plan.clone());
+            if let Some(reason)=crate::catalog::refusal(&plan){return Err(reason.into())}
+            let ctx=plan["context"].as_u64().unwrap() as usize;
+            let keep=plan["draft"].as_bool().unwrap();
+            if !keep && architecture=="qwen4exp" {
+                unsafe{std::env::set_var("QWEN4_MTP","0");}
+            }
+            if plan["compact"]==true {
+                // Managed workers restore these model-specific variables between loads.
+                unsafe{match architecture.as_str(){
+                    "qwen4exp"=>for (k,v) in [("QWEN4_PREFIX_CACHE","0"),("QWEN4_PREFILL_BATCH","32"),("QWEN4_PREFILL_FAST","0")]{std::env::set_var(k,v);},
+                    "inkling2_loop"=>std::env::set_var("INKLING_PROMPT_CACHE_SLOTS","1"),
+                    _=>std::env::set_var("QWEN35_COMPACT","1"),
+                }}
+            }
             context_length=ctx;
             if draft && !keep {
                 eprintln!("AUTOCONFIG insufficient VRAM for {architecture} draft at ctx={ctx}, using normal generation");
@@ -596,4 +603,107 @@ fn rdna4_disables_all_wmma_overrides() {
             assert_eq!(disabled_wmma(&dev),WMMA_FLAGS);
         } else {assert!(disabled_wmma(&dev).is_empty());}
     }
+}
+
+fn weights(gguf:&GgufModel)->Result<usize>{
+        let total_blocks = gguf.meta_u64("block_count").unwrap_or(0) as usize;
+        let nextn = gguf.meta_u64("nextn_predict_layers").unwrap_or(0) as usize;
+        let active = total_blocks.saturating_sub(nextn);
+        let weight_bytes = match gguf.architecture() {
+            // Match the regions actually uploaded. Do not charge the mapped PLE table.
+            "qwen4exp" => crate::qwen4::iq3::segments(gguf, active)?
+                .iter().try_fold(0usize, |n, s| n.checked_add(s.1)).ok_or("weight size overflow")?,
+            "qwen35" | "qwen35moe" => gguf.trunk_region_source(active)?.2,
+            _ if nextn > 0 && active > 0 => usize::try_from(gguf.trunk_tensor_bytes(active))?,
+            _ => usize::try_from(gguf.total_tensor_bytes())?,
+        };
+    Ok(weight_bytes)
+}
+
+use serde_json::{Value,json};
+pub fn estimate(m:&GgufModel,draft:Option<&Path>,gpu:&Value,sys:&Value,requested:Option<usize>,free:Option<usize>)->Result<Value>{
+    let arch=m.architecture();
+    let weight=weights(m)?;
+    let total=gpu["vram_bytes"].as_u64().ok_or("No GPU")? as usize;
+    let cap=free.unwrap_or(total).min(total);
+    let default=match arch{
+        "qwen4exp"|"inkling2_loop"=>4096,
+        "qwen35"=>2048,
+        "qwen35moe"=>choose_generic_context(24<<30,weight,m),
+        _=>return Err("Unsupported architecture".into()),
+    };
+    let mut optional=0;
+    if arch=="qwen4exp" {
+        let auto=gpu["verified_xtx"]==true && ["QWEN4_HC_FUSED","QWEN4_MOE_WAVE"].iter().all(|k|std::env::var(k).map_or(true,|s|s=="1"));
+        if std::env::var("QWEN4_MTP").map_or(auto,|s|s=="1"){
+            optional=crate::qwen4::forward::mtp_bytes(m).unwrap_or(0);
+        }
+    }else if let Some(file)=draft {
+        let size=usize::try_from(file.metadata()?.len())?;
+        optional=match arch{
+            "inkling2_loop" if std::env::var("INKLING_SPEC_DFLASH2").as_deref()!=Ok("0")=>INKLING_DRAFT_OVERHEAD_BYTES.max(size.saturating_add(192*MIB)),
+            "qwen35"=> (1536*MIB).max(size.saturating_add(384*MIB)),
+            _=>0,
+        };
+    }
+    let mut plan=select(arch,weight,optional,cap,requested.unwrap_or(default),requested.is_some());
+    plan["ram_warning"]=json!(ram_warning(sys));
+    plan["vram_bytes"]=json!(total);
+    plan["architecture"]=json!(arch);
+    plan["weights_bytes"]=json!(weight);
+    Ok(plan)
+}
+
+pub fn ram_warning(sys:&Value)->bool{
+    sys["ram_bytes"].as_u64().is_some_and(|n|n<=32<<30) ||
+    sys["available_ram_bytes"].as_u64().is_some_and(|n|n<8<<30)
+}
+
+fn select(arch:&str, weight:usize, extra:usize, cap:usize, mut ctx:usize, fixed:bool)->Value{
+    let mut draft=extra>0;
+    let mut compact=false;
+    let mut adjustments=vec![];
+    let mut next=[8192,4096,2048,1024,512].into_iter();
+    loop{
+        // Keep the loader's minimum workspace and WDDM reserve even in compact mode.
+        let scratch=match arch{
+            "qwen4exp" if !compact=>160*MIB,
+            "inkling2_loop"=>ctx.min(4096).saturating_mul(360*1024),
+            "qwen35" if !compact=>64*MIB,
+            _=>0,
+        };
+        let required=required_bytes(arch,weight,ctx,false).saturating_add(scratch)
+            .saturating_add(if draft{extra}else{0});
+        let fits=required<=cap;
+        if !fits {
+            if draft {draft=false;adjustments.push(if arch=="qwen4exp"{"mtp_off"}else{"dflash_off"});continue}
+            if !compact {compact=true;adjustments.push(if arch=="inkling2_loop"{"cache_one"}else{"batch32"});continue}
+            if !fixed && let Some(n)=next.find(|n|*n<ctx && (arch!="qwen4exp" || *n>=2048)){
+                ctx=n;
+                if adjustments.last()!=Some(&"context_limit"){adjustments.push("context_limit")}
+                continue
+            }
+        }
+        return json!({"status":if !fits{"insufficient_vram"}else if compact||!adjustments.is_empty(){"fits_reduced"}else{"recommended"},
+            "required_bytes":required,"budget_bytes":cap,"context":ctx,"draft":draft,"compact":compact,
+            "adjustments":adjustments,"reserve_bytes":WDDM_SAFETY_MARGIN_BYTES})
+    }
+}
+
+#[test]
+fn capacity_matrix(){
+    for v in [24usize,16,12,8]{
+        for r in [128u64,64,32,16]{
+            assert_eq!(ram_warning(&json!({"ram_bytes":r<<30})),r<=32);
+            let cap=v<<30;
+            let p=select("qwen35",14<<30,1536*MIB,cap,2048,false);
+            assert_eq!(p["status"],match v{24=>"recommended",16=>"fits_reduced",_=>"insufficient_vram"});
+            let p=select("qwen4exp",cap-1856*MIB,1024*MIB,cap,4096,false);
+            assert_eq!(p["adjustments"],json!(["mtp_off","batch32","context_limit"]));
+            assert_eq!(p["context"],2048);
+            assert_eq!(p["status"],"fits_reduced");
+            assert!(crate::catalog::refusal(&select("qwen35",cap,0,cap,2048,false)).is_some());
+        }
+    }
+    assert!(ram_warning(&json!({"available_ram_bytes":1})));
 }
