@@ -292,6 +292,8 @@ RX 7900 XTX で開発段階の実装を比較した記録です。図ごとに�
 
 プリフィルの WMMA は浮動小数点の加算順や丸めが変わり、生成系列が分岐する場合があります。Qwen3.8 は起動前に PowerShell で `$env:QWEN35_DENSE_WMMA='0'` を設定できます。Inkling は `INKLING_PREFILL_NVFP4_GATE_WMMA`、`INKLING_PREFILL_NVFP4_DOWN_WMMA`、`INKLING_PREFILL_Q_GATE_WMMA`、`INKLING_PREFILL_O_WMMA` を各0にできます。Qwen4 内蔵 MTP は実験機能で既定オフです。`cargo build --release --locked` でビルドし、起動前に PowerShell で `$env:QWEN4_MTP="1"` を指定すると温度 0 で使用します。QWEN4_MTP_WIDTH は 2（1 候補）、3、4 に対応し、計測時は QWEN4_MTP_FALLBACK=0 で自動復帰を停止できます。サンプリング時は通常生成を使います。追加メモリを使わない場合は QWEN4_MTP=0 で再起動してください。
 
+RX 7900 XTX の同一バイナリ ABBA（CLI、各条件 2 回）で、幅 2・自動復帰ありの数列 64 生成は 105.52 → 133.41 tok/s でした。一方、4,081 入力・16 生成ではドラフト履歴の構築に平均 485 ms かかり、応答完了まで 0.491 秒増加しました。専用 VRAM の観測ピークは 16.17 → 16.81 GiB です。通常利用では既定オフを推奨します。
+
 配布物の権利表示は NOTICE.ja.txt と licenses/ にあります。本体は MIT OR Apache-2.0（[LICENSE-MIT](LICENSE-MIT) または [LICENSE-APACHE](LICENSE-APACHE)）です。モデルと外部 DLL には各提供元の条件が適用されます。
 
 <!-- source-only -->

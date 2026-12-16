@@ -6,14 +6,15 @@ import gguf
 import numpy as np
 
 
-def run(shard, tokens, trace):
+def run(shard, tokens, trace, fp32_norm=False):
     r = gguf.GGUFReader(str(shard), "r")
     table = {t.name: t for t in r.tensors}
     rows = [dict(name=t.name, type=t.tensor_type.name, shape=t.shape.tolist(),
                  bytes=int(t.n_bytes), offset=int(t.data_offset))
             for t in r.tensors if t.name.startswith("blk.40.")]
     assert len(rows) == 30 and sum(t["bytes"] for t in rows) == 486792192
-    result = dict(tensors=rows, shared=["token_embd.weight", "output.weight"], checks=[])
+    result = dict(tensors=rows, shared=["token_embd.weight", "output.weight"], checks=[],
+                  normalization="wave32" if fp32_norm else "fp64", tokens=tokens)
     if not trace and not tokens:
         return result
     eps = r.fields["qwen4exp.attention.layer_norm_rms_epsilon"].contents()
@@ -43,7 +44,25 @@ def run(shard, tokens, trace):
         return q8(x) @ weight(name, selection).T
 
     def norm(x, name):
+        if fp32_norm:
+            return wave_norm(x, name).astype(float)
         return x * weight(name).reshape(-1, x.shape[-1]) / np.sqrt((x*x).mean(-1, keepdims=True)+eps)
+
+    def wave_norm(x, name):
+        # Reproduce FP32 float4 lane accumulation and the two Wave32 reductions.
+        def reduce(a):
+            while a.shape[-1] > 1:
+                u,v = np.split(a,2,-1)
+                a = u+v
+            return a[...,0]
+        raw = x.astype(np.float32)
+        u,v,w,t = np.moveaxis(raw.reshape(len(x),-1,32,4),-1,0)
+        sums = v*v
+        for a in (u,w,t):
+            sums = (a.astype(float)**2 + sums).astype(np.float32)
+        mean = reduce(reduce(sums))/np.float32(x.shape[-1])
+        inv = (1/np.sqrt((mean+np.float32(eps)).astype(float))).astype(np.float32)
+        return raw*inv[:,None]*weight(name).reshape(-1,x.shape[-1]).astype(np.float32)
 
     def sigmoid(x):
         return 1/(1+np.exp(-x))
@@ -73,6 +92,11 @@ def run(shard, tokens, trace):
             checks[name] = dict(relative_l2=float(np.linalg.norm(delta)/np.linalg.norm(expected)),
                                 max_abs=float(np.abs(delta).max()))
         check("eh",x,eh)
+        if trace:
+            emb = wave_norm(weight("token_embd",slice(token,token+1)), "nextn.enorm")
+            carry = wave_norm(h.reshape(4,-1), "nextn.hnorm")
+            rounded = proj("nextn.eh_proj",np.hstack((emb.repeat(4,0),carry)))
+            check("eh_wave_norm",rounded,eh)
         a,inject = hc(x,"hc_attn")
         q,gate = np.split(proj("attn_q",a).reshape(16,512),2,1)
         k = proj("attn_k",a).reshape(2,256)
@@ -130,10 +154,12 @@ if __name__ == "__main__":
     p.add_argument("shard", type=Path)
     p.add_argument("--trace",type=Path)
     p.add_argument("--tokens",nargs="+",type=int)
+    p.add_argument("--fp32-norm", action="store_true",help="emulate Wave32 reduction before Q8 packing")
     args=p.parse_args()
-    result=run(args.shard,args.tokens,args.trace)
+    result=run(args.shard,args.tokens,args.trace,args.fp32_norm)
     print(json.dumps(result,indent=2))
     for c in result["checks"] if args.trace else []:
         assert c["cpu_top"]==c["gpu_top"]
+        assert c["eh_wave_norm"]["relative_l2"]<1e-5
         assert c["isolated_output"]["relative_l2"]<1e-5
         assert c["logits"]["relative_l2"]<.05
