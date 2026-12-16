@@ -159,13 +159,45 @@ impl Manager {
         let mut timings = None;
         let mut startup=Value::Null;
         let model = app.models.iter().find(|m| m.id == id).ok_or("Unknown model")?;
+        let reuse=model.automatic && crate::weight_io::fast() && std::env::var("OMEGA_REUSE_WORKER").as_deref()!=Ok("0");
+        let mut recycled=false;
         if let Some(server) = &mut self.local {
+            if reuse && server.model!=id && server.ready && server.child.stdin.is_some()
+                && server.child.try_wait().map_err(|e|e.to_string())?.is_none(){
+                if let Some(Management::LocalServer{args,..})=&model.management{
+                    server.ready=false;
+                    server.model=id.to_owned();
+                    *self.live.lock().unwrap()=crate::status::Live{state:"loading",model:id.into(),..Default::default()};
+                    let mut input=server.child.stdin.take().ok_or("Missing input pipe")?;
+                    let output=server.child.stdout.take().ok_or("Missing output pipe")?;
+                    let command=serde_json::to_string(&args[1..]).map_err(|e|e.to_string())?;
+                    let (input,output,elapsed,port)=tokio::task::spawn_blocking(move||->io::Result<_>{
+                        use std::io::{BufRead,BufReader,Write};
+                        writeln!(input,"{command}")?;
+                        let mut lines=BufReader::new(output);
+                        let mut line=String::new();
+                        lines.read_line(&mut line)?;
+                        if line.trim()!="released"{return Err(io::Error::other("Worker cleanup failed"))}
+                        let elapsed=started.elapsed();
+                        line.clear();
+                        lines.read_line(&mut line)?;
+                        let port=line.trim().parse::<std::num::NonZeroU16>().map_err(|_|io::Error::other("Worker port missing"))?;
+                        Ok((input,lines.into_inner(),elapsed,port))
+                    }).await.map_err(|e|e.to_string())?.map_err(|e|e.to_string())?;
+                    timings=Some(started+elapsed);
+                    server.child.stdin=Some(input);
+                    server.child.stdout=Some(output);
+                    server.base=format!("http://127.0.0.1:{port}/v1");
+                    eprintln!("model={id} action=start pid={}",server.child.id());
+                    recycled=true;
+                }
+            }
             if server.model != id || server.child.try_wait().map_err(|e| e.to_string())?.is_some() {
                 eprintln!("model={} action=release pid={}", server.model, server.child.id());
                 self.local.take();
             }
         }
-        let stopped = started.elapsed();
+        let stopped = timings.map_or_else(||started.elapsed(),|t|t.duration_since(started));
         let mut base = model.base_url.clone();
         match model.management.as_ref().ok_or("Missing management settings")? {
             Management::Strata { startup_task } => {
@@ -194,6 +226,17 @@ impl Manager {
                     command.args(args).envs(env).current_dir(executable.parent().ok_or("Missing executable directory")?)
                         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::inherit());
                     if model.automatic {
+                        command.env_remove("OMEGA_WORKER_PIPE");
+                        if reuse{
+                            // On Windows, retaining HIP's resource cache across different
+                            // weight banks can push the next model into shared memory.
+                            command.stdin(Stdio::piped()).env("OMEGA_WORKER_PIPE","1")
+                                .env("GPU_RESOURCE_CACHE_SIZE","0").env("GPU_MAX_RESOURCE_CACHE_SIZE","0");
+                            if env.contains_key("INKLING_SPEC_DFLASH2"){
+                                command.env_remove("INKLING_SPEC_DFLASH2");
+                                if let Some(value)=std::env::var_os("INKLING_SPEC_DFLASH2"){command.env("INKLING_SPEC_DFLASH2",value);}
+                            }
+                        }
                         command.stdout(Stdio::piped()).env("ROCM_ROUTER_REPORT_PORT", "1")
                             .env_remove("INKLING_SPEC_DRAFT_GGUF");
                     }
@@ -213,13 +256,16 @@ impl Manager {
                         // self.local while awaiting the pipe so timeout also kills the child.
                         let server = self.local.as_mut().unwrap();
                         let pipe = server.child.stdout.take().ok_or("Missing child pipe")?;
-                        let port = tokio::task::spawn_blocking(move || {
+                        let (port,pipe) = tokio::task::spawn_blocking(move || {
                             use std::io::{BufRead, BufReader};
                             let mut line = String::new();
-                            BufReader::new(pipe).read_line(&mut line).map_err(|e|e.to_string())?;
+                            let mut reader=BufReader::new(pipe);
+                            reader.read_line(&mut line).map_err(|e|e.to_string())?;
                             line.trim().parse::<std::num::NonZeroU16>()
+                                .map(|port|(port,reader.into_inner()))
                                 .map_err(|_| "Child did not report a listening port".to_string())
                         }).await.map_err(|e|e.to_string())??;
+                        server.child.stdout=Some(pipe);
                         server.base = format!("http://127.0.0.1:{port}/v1");
                     }
                 }
@@ -250,7 +296,7 @@ impl Manager {
             if let Some(server) = &mut self.local { server.ready = true; }
             *self.live.lock().unwrap()=crate::status::Live{state:"ready",model:id.into(),
                 child:model.automatic.then(||base.clone()),boot:startup.clone()};
-            eprintln!("{}", json!({"event":"model_ready","model":id,"startup":startup,
+            eprintln!("{}", json!({"event":"model_ready","worker_reused":recycled,"model":id,"startup":startup,
                 "stop_prev_ms":stopped.as_millis(),
                 "spawn_to_ready_ms":ready.duration_since(spawn).as_millis(),
                 "total_switch_ms":started.elapsed().as_millis()}));

@@ -259,6 +259,14 @@ These charts track experimental builds on the RX 7900 XTX. Each chart has its ow
 
 These release measurements apply only to Windows x64 on the AMD Radeon RX 7900 XTX (`gfx1100`, 24 GiB). Speeds on other GPUs are unknown. Inkling reached 72.12 tok/s on uncached short256. Warm Qwen4 prefill at 1,293 inputs took 1.9209 s versus 0.8430 s for llama.cpp. WMMA can change rounding and generated text. See the Japanese guide for the full table and precision switches.
 
+### Local model switching
+
+The automatic router reuses one local HIP worker during switches. Before loading the selected model it closes the old listener, joins the inference thread and releases the old allocations. **Unload model** exits the worker. A failed or cancelled load also discards the worker. Generation stop keeps the loaded model ready.
+
+Four readers fill two 32 MiB pinned slots for large weights. The worker caches up to ten GGUF header/index entries and checks file metadata and header bytes before reuse. It never retains a second weight bank or reads a future selection. Switch times depend on the Windows file cache.
+
+For troubleshooting, set `$env:OMEGA_REUSE_WORKER="0"` before launching the router for a fresh process per model, or `$env:OMEGA_FAST_LOAD="0"` for the original sequential loader and fresh processes. Rebuild with `cargo build --release --locked`. The child health response and router `model_ready` log include startup timings. `weight_wall_ms` covers the main load. `file_read_ms` measures staging reads and `gpu_upload_ms` measures transfer submission and exposed waits, excluding time overlapped with reads. Allocation time includes draft allocations. The fields overlap and should not be summed.
+
 ### Qwen4 built-in MTP
 
 The router and `serve` enable width 2 for Qwen4 greedy generation on the Radeon RX 7900 XTX (gfx1100, 24 GiB) when the draft weights and free memory are available. Sampling uses ordinary decoding. A short output budget can bypass history construction. Low acceptance or slow verification can switch generation back to the 40-layer path. Draft memory remains allocated until unload.

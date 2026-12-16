@@ -1,4 +1,7 @@
 mod startup;
+mod weight_io;
+#[path="qwen4/forward_mem.rs"]
+mod forward_mem;
 mod bench;
 #[cfg(windows)]
 mod bench_memory;

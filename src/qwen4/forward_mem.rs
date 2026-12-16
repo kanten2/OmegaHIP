@@ -6,8 +6,8 @@ use serde_json::{Value,json};
 
 #[repr(C)]
 #[derive(Default)]
-struct Counters {
-    size:u32, faults:u32, peak:usize, working:usize, quotas:[usize;4],
+pub(crate) struct Counters {
+    pub size:u32, pub faults:u32, peak:usize, working:usize, quotas:[usize;4],
     pagefile:usize, peak_pagefile:usize, private:usize,
 }
 

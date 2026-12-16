@@ -238,6 +238,22 @@ impl Tensor {
     }
 }
 
+// A cache entry owns parsed metadata only. A fresh read-only mapping and
+// cache_id are mandatory on every open, even on a hit. Header comparison
+// catches in-place replacements that preserve file size and timestamps.
+#[derive(Clone)]
+struct Index {
+    stamp:(PathBuf,u64,std::time::SystemTime,bool,Option<String>),
+    header:Vec<u8>,
+    tensors:BTreeMap<String,Tensor>,
+    meta:BTreeMap<String,Value>,
+    architecture:String,
+    vocab_len:usize,
+    vocab_hash:[u64;2],
+    endoftext_id:Option<usize>,
+    extra_eog_ids:Vec<usize>,
+}
+static INDEX:std::sync::Mutex<Vec<Index>>=std::sync::Mutex::new(Vec::new());
 pub struct Model {
     pub tensors: BTreeMap<String, Tensor>,
     pub meta: BTreeMap<String, Value>,
@@ -304,8 +320,21 @@ impl Model {
             .read(true)
             .share_mode(FILE_SHARE_READ)
             .open(path)?;
-        let size = file.metadata()?.len();
+        let attrs=file.metadata()?;
+        let size = attrs.len();
         let mapping = Mapping::new(file, size)?;
+        let stamp=attrs.modified().ok().filter(|_|crate::weight_io::fast())
+            .map(|mtime|(path.to_owned(),size,mtime,secondary,expected_arch.map(str::to_owned)));
+        if let Some(stamp)=&stamp{
+            let index=INDEX.lock().unwrap();
+            if let Some(i)=index.iter().find(|i|&i.stamp==stamp && mapping.bytes().starts_with(&i.header)){
+                crate::startup::hit();
+                return Ok(Self{mapping,path:path.to_owned(),architecture:i.architecture.clone(),
+                    vocab_len:i.vocab_len,vocab_hash:i.vocab_hash,endoftext_id:i.endoftext_id,
+                    extra_eog_ids:i.extra_eog_ids.clone(),cache_id:NEXT_CACHE_ID.fetch_add(1, Ordering::Relaxed),
+                    tensors:i.tensors.clone(),meta:i.meta.clone()});
+            }
+        }
         let mut r = Cursor { data: mapping.bytes(), pos: 0 };
         if &r.bytes::<4>()? != b"GGUF" || r.u32le()? != 3 {
             return Err("expected GGUF v3".into());
@@ -435,6 +464,14 @@ impl Model {
             {
                 return Err("truncated weights".into());
             }
+        }
+        if let Some(stamp)=stamp.filter(|_|r.pos<=16<<20){
+            let mut index=INDEX.lock().unwrap();
+            index.retain(|i|i.stamp.0!=stamp.0 || i.stamp.3!=secondary || i.stamp.4!=stamp.4);
+            if index.len()>=10{index.remove(0);}
+            index.push(Index{stamp,header:mapping.bytes()[..r.pos].to_vec(),tensors:tensors.clone(),
+                meta:meta.clone(),architecture:architecture.clone(),vocab_len,vocab_hash,endoftext_id,
+                extra_eog_ids:extra_eog_ids.clone()});
         }
         Ok(Self {
             mapping,
@@ -625,6 +662,34 @@ pub(crate) fn is_mtp_block_tensor(name: &str, active_layers: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::quant_block_layout;
+
+    #[test]
+    fn cached_index_reopens_mapping_and_invalidates_changed_header(){
+        let path=std::env::temp_dir().join(format!("omega-index-{}.gguf",std::process::id()));
+        let mut bytes=b"GGUF".to_vec();
+        bytes.extend(3u32.to_le_bytes());
+        bytes.extend(0u64.to_le_bytes());
+        bytes.extend(1u64.to_le_bytes());
+        bytes.extend(20u64.to_le_bytes());
+        bytes.extend(b"general.architecture");
+        bytes.extend(8u32.to_le_bytes());
+        bytes.extend(3u64.to_le_bytes());
+        bytes.extend(b"abc");
+        bytes.resize(96,0);
+        std::fs::write(&path,&bytes).unwrap();
+        let a=super::Model::open_any(&path).unwrap();
+        let b=super::Model::open_any(&path).unwrap();
+        assert_ne!(a.cache_id,b.cache_id);
+        assert_eq!(b.architecture(),"abc");
+        if crate::weight_io::fast(){
+            assert_eq!(super::INDEX.lock().unwrap().iter().filter(|i|i.stamp.0==path).count(),1);
+        }
+        drop((a,b));
+        bytes[64]=b'z';
+        std::fs::write(&path,&bytes).unwrap();
+        assert_eq!(super::Model::open_any(&path).unwrap().architecture(),"zbc");
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn supports_all_standard_and_inkling_quant_layouts() {

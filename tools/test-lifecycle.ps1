@@ -121,8 +121,12 @@ try {
         if($op -eq 'shutdown' -and (!$server.WaitForExit(10000) -or $server.ExitCode -ne 0)){throw 'Router did not exit cleanly'}
         $childId=[int]([regex]::Matches((Get-Content $log -Raw),'action=start pid=(\d+)')[-1].Groups[1].Value)
         if($op -in 'inkling','qwen'){
-            if(!$childId -or $childId -in $children){throw 'New child expected'}
+            if(!$childId){throw 'Missing worker'}
+            if($childId -in $children){
+                if($released -or $childId -ne $children[-1]){throw 'Unexpected worker reuse'}
+            }else{
             $children+=$childId
+            }
         } elseif($childId -ne $children[-1]){throw 'Unexpected child replacement'}
         $released=$op -in 'unload','shutdown'
         for($i=0;$i -lt 15;$i++){

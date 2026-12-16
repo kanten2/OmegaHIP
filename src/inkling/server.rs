@@ -609,11 +609,49 @@ fn infer(
 }
 
 pub async fn serve_auto() -> Result<()> {
-    let args = std::env::args_os().skip(2).collect::<Vec<_>>();
-    let (opts, address, open) = parse_serve(&args)?;
-    serve_with_options(opts, address, true, open).await
+    let mut args = std::env::args_os().skip(2).collect::<Vec<_>>();
+    if !managed_worker(){
+        let (opts,address,open)=parse_serve(&args)?;
+        return serve_with_options(opts,address,true,open).await;
+    }
+    let original:Vec<_>=std::env::vars_os().filter(|(k,_)|model_setting(k)).collect();
+    let mut keepalive=None;
+    loop{
+        let (opts,address,open)=parse_serve(&args)?;
+        if open || !address.ip().is_loopback() || address.port()!=0 || opts.cpu_only{
+            return Err("Invalid local worker options".into());
+        }
+        if keepalive.is_none(){
+            keepalive=Some(crate::hip_core::load_hip_library(&resolve_runtime_bin(opts.runtime_bin.as_deref())?)?);
+        }
+        if opts.draft_path.is_none(){
+            unsafe{std::env::set_var("INKLING_SPEC_DFLASH2","0");}
+        }
+        serve_with_options(opts,address,true,false).await?;
+        let Some(next)=NEXT_MODEL.lock().unwrap().take() else{return Ok(())};
+        // Windows only. The listener, vocabulary and inference thread have
+        // exited. Do not leak auto-configuration into a different model.
+        let keys:Vec<_>=std::env::vars_os().map(|(k,_)|k).filter(|k|model_setting(k)).collect();
+        unsafe{
+            for key in keys{std::env::remove_var(key);}
+            for (key,value) in &original{std::env::set_var(key,value);}
+        }
+        *crate::status::LAST.lock().unwrap()=Value::Null;
+        args=next.into_iter().map(Into::into).collect();
+        println!("released");
+        startup::begin();
+        startup::set("worker_reused",true);
+    }
 }
 
+static NEXT_MODEL:std::sync::Mutex<Option<Vec<String>>>=std::sync::Mutex::new(None);
+fn managed_worker()->bool{
+    std::env::var_os("ROCM_ROUTER_REPORT_PORT").is_some() && std::env::var_os("OMEGA_WORKER_PIPE").is_some()
+}
+fn model_setting(key:&std::ffi::OsStr)->bool{
+    let k=key.to_string_lossy().to_ascii_uppercase();
+    k.starts_with("INKLING_") || k.starts_with("QWEN")
+}
 fn parse_serve(args: &[std::ffi::OsString]) -> Result<(ServeOptions, SocketAddr, bool)> {
     let mut open = false;
     if args.is_empty() {
@@ -758,6 +796,7 @@ async fn serve_with_options(
         usize,
         Option<libloading::os::windows::Library>,
     ) = {
+        startup::track_volume(&model);
         let gguf = timed("gguf_open_ms",||GgufModel::open_any(&model))?;
         let vocab_size = gguf.vocab_size();
         let architecture = gguf.architecture().to_owned();
@@ -768,6 +807,7 @@ async fn serve_with_options(
             let device = if hip {
                 let (info, lib) = timed("hip_init_ms",||probe_device(&bin))?;
                 startup::set("gpu",crate::doctor::gpu(&info));
+                startup::set("free_before_load_bytes",info.vram_free_bytes);
                 crate::autoconfig::apply_safety(&info);
                 hip_keepalive = Some(lib);
                 Some(info)
@@ -837,7 +877,7 @@ async fn serve_with_options(
     }
     if matches!(architecture.as_str(), "qwen35moe" | "qwen35" | "qwen4exp") {
         let dense = architecture == "qwen35";
-        std::thread::Builder::new()
+        let worker=std::thread::Builder::new()
             .name("qwen-inference".into())
             .spawn(move || {
                 if architecture == "qwen4exp" {
@@ -850,9 +890,11 @@ async fn serve_with_options(
             .await?
             .map_err(|message: String| std::io::Error::other(message))?;
         let state = ServerState { dense, queue: sender, model_id };
-        return listen(listener, state, open).await;
+        let result=listen(listener,state,open).await;
+        if managed_worker(){worker.join().map_err(|_|"Qwen worker panic")?;}
+        return result;
     }
-    std::thread::Builder::new()
+    let worker=std::thread::Builder::new()
         .name("inkling-inference".into())
         .spawn(move || {
             let startup = || -> Result<_> {
@@ -878,7 +920,7 @@ async fn serve_with_options(
                 let t_engine = t0.elapsed();
                 let t_draft0 = std::time::Instant::now();
                 if fast {
-                    engine.preload_draft()?;
+                    startup::draft(||engine.preload_draft())?;
                 }
                 let t_draft = t_draft0.elapsed();
                 startup::set("context",engine.context);
@@ -951,7 +993,9 @@ async fn serve_with_options(
         queue: sender,
         model_id,
     };
-    listen(listener, state, open).await
+    let result=listen(listener,state,open).await;
+    if managed_worker(){worker.join().map_err(|_|"Inkling worker panic")?;}
+    result
 }
 
 fn routes(state: ServerState) -> Router {
@@ -987,6 +1031,17 @@ async fn listen(listener: tokio::net::TcpListener, state: ServerState, open: boo
             }
         }
     });
+    if managed_worker(){
+        // Only the parent owns the pipe. No HTTP request can select a local file.
+        let owner=control.clone();
+        std::thread::Builder::new().name("switch-command".into()).spawn(move||{
+            let mut line=String::new();
+            if std::io::stdin().read_line(&mut line).is_ok(){
+                *NEXT_MODEL.lock().unwrap()=serde_json::from_str(&line).ok();
+            }
+            owner.exit();
+        })?;
+    }
     crate::control::run(listener,routes(state).merge(bench),control,true).await?;
     Ok(())
 }
@@ -1156,7 +1211,7 @@ fn run_qwen_worker(
                 .map_err(|e| e.to_string())
         });
         let mut engine = crate::qwen35::Qwen35Engine::load(&bin, &model, context, 4)?;
-        if let Some(path)=draft { timed("draft_load_ms",||engine.preload_dflash(&model,&path))?; startup::set("dflash2",true); }
+        if let Some(path)=draft { timed("draft_load_ms",||startup::draft(||engine.preload_dflash(&model,&path)))?; startup::set("dflash2",true); }
         if std::env::var("QWEN_SAMPLE_CHECK").as_deref()==Ok("1"){engine.check_sampling()?;}
         let end_tokens = timed("gguf_open_ms",||GgufModel::open_any(&model))?.end_tokens()?;
         let wait=std::time::Instant::now();

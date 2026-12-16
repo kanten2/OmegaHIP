@@ -121,7 +121,7 @@ impl Control {
         self.loading.send_replace(None);
         self.generation.send_replace(());
     }
-    fn exit(&self) {
+    pub(crate) fn exit(&self) {
         self.shutdown.send_replace(true);
         self.cancel();
     }
@@ -187,7 +187,10 @@ pub fn routes(app:Router,c:Arc<Control>,addr:SocketAddr,local:bool)->Router {
 
 pub async fn run(listener:TcpListener,app:Router,c:Arc<Control>,standalone:bool)->std::io::Result<()>{
     #[cfg(windows)]
-    console()?;
+    {
+        static INSTALLED:AtomicBool=AtomicBool::new(false);
+        if !INSTALLED.swap(true,Ordering::AcqRel){console()?;}
+    }
     let app=if standalone {
         let owner=c.clone();
         let app=app.layer(middleware::from_fn(move |req:Request,next:Next|{

@@ -5,8 +5,6 @@ use libloading::os::windows::Library;
 use std::{
     error::Error,
     ffi::{CStr, c_char, c_void},
-    io::{Read, Seek, SeekFrom},
-    os::windows::fs::OpenOptionsExt,
     path::Path,
     ptr,
     rc::Rc,
@@ -19,8 +17,6 @@ const HIP_MEMCPY_H2D: i32 = 1;
 const HIP_MEMCPY_D2H: i32 = 2;
 const HIP_CAPTURE_MODE_THREAD_LOCAL: i32 = 1;
 const HIP_EVENT_DISABLE_TIMING: u32 = 2;
-const FILE_SHARE_READ: u32 = 1;
-const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
 
 type HipMallocFn = unsafe extern "C" fn(*mut *mut c_void, usize) -> i32;
 type HipFreeFn = unsafe extern "C" fn(*mut c_void) -> i32;
@@ -163,7 +159,7 @@ impl DeviceBuffer {
         let alloc_len = len.max(16);
         let mut ptr = ptr::null_mut();
         unsafe {
-            check("hipMalloc", (api.malloc)(&mut ptr, alloc_len))?;
+            check("hipMalloc", crate::startup::timed("vram_alloc_ms",||(api.malloc)(&mut ptr, alloc_len)))?;
         }
         Ok(Self {
             api: Rc::clone(api),
@@ -941,6 +937,7 @@ impl QwenHip {
         }
 
         let chunk_size = (32 * MIB).min(total_len.max(1));
+        let allocation=std::time::Instant::now();
         let mut slots = PinnedSlots {
             api: Rc::clone(&self.api),
             events: [ptr::null_mut(); 2],
@@ -959,46 +956,48 @@ impl QwenHip {
             }
         }
 
-        let mut file = std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ)
-            .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
-            .open(path)?;
-        file.seek(SeekFrom::Start(file_offset))?;
 
-        let mut in_flight = [false; 2];
-        let mut offset = 0usize;
-        let mut step = 0usize;
-        while offset < total_len {
-            let s = step & 1;
-            let len = (total_len - offset).min(chunk_size);
-            unsafe {
-                if in_flight[s] {
-                    check("hipEventSynchronize", (self.api.event_sync)(slots.events[s]))?;
+        crate::startup::add("vram_alloc_ms",allocation.elapsed());
+        crate::weight_io::pipeline(path,file_offset,total_len,|fill|{
+            let begin=std::time::Instant::now();
+            let mut read=std::time::Duration::ZERO;
+            let mut in_flight = [false; 2];
+            let mut offset = 0usize;
+            let mut step = 0usize;
+            while offset < total_len {
+                let s = step & 1;
+                let len = (total_len - offset).min(chunk_size);
+                unsafe {
+                    if in_flight[s] {
+                        check("hipEventSynchronize", (self.api.event_sync)(slots.events[s]))?;
+                    }
+                    let host_slice = std::slice::from_raw_parts_mut(slots.bufs[s].cast::<u8>(), len);
+                    let t=std::time::Instant::now();
+                    fill(host_slice)?;
+                    read+=t.elapsed();
+                    check(
+                        "preload hipMemcpyAsync",
+                        (self.api.memcpy_async)(
+                            dst.offset(offset),
+                            slots.bufs[s].cast_const(),
+                            len,
+                            HIP_MEMCPY_H2D,
+                            self.stream,
+                        ),
+                    )?;
+                    check(
+                        "hipEventRecord",
+                        (self.api.event_record)(slots.events[s], self.stream),
+                    )?;
                 }
-                let host_slice = std::slice::from_raw_parts_mut(slots.bufs[s].cast::<u8>(), len);
-                file.read_exact(host_slice)?;
-                check(
-                    "preload hipMemcpyAsync",
-                    (self.api.memcpy_async)(
-                        dst.offset(offset),
-                        slots.bufs[s].cast_const(),
-                        len,
-                        HIP_MEMCPY_H2D,
-                        self.stream,
-                    ),
-                )?;
-                check(
-                    "hipEventRecord",
-                    (self.api.event_record)(slots.events[s], self.stream),
-                )?;
+                in_flight[s] = true;
+                offset += len;
+                step += 1;
             }
-            in_flight[s] = true;
-            offset += len;
-            step += 1;
-        }
-        self.sync()?;
-        Ok(dst)
+            self.sync()?;
+            crate::startup::transfer(read,begin.elapsed().saturating_sub(read),total_len);
+            Ok(dst)
+        })
     }
 }
 

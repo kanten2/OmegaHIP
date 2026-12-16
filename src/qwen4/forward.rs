@@ -5,8 +5,7 @@ use crate::gguf::Model;
 use crate::qwen35::hip_ctx::PrefillEvents;
 use serde_json::json;
 use std::{collections::BTreeMap, ffi::{CString,c_void}, path::PathBuf, time::Instant};
-#[path="forward_mem.rs"]
-mod forward_mem;
+use crate::forward_mem;
 #[path="prefix.rs"]
 mod prefix;
 use prefix::{Prefix, Resume, Snapshot};
@@ -563,7 +562,7 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
     } else { None };
     crate::startup::add("weight_transfer_ms",weights_at.elapsed());
     let mtp_start=Instant::now();
-    let draft=if use_mtp{Some(mtp::Draft::load(&mut trunk,&hip,&x)?)}else{None};
+    let draft=if use_mtp{Some(crate::startup::draft(||mtp::Draft::load(&mut trunk,&hip,&x))?)}else{None};
     let mut valid=0usize;
     let verify=if let Some(a)=&draft{
         for l in &layers{

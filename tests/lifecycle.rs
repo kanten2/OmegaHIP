@@ -8,6 +8,7 @@ const BIN:&str=env!("CARGO_BIN_EXE_omega-hip");
 async fn mock_backend(){
     let Ok(folder)=std::env::var("OMEGA_TEST_BACKEND") else{return};
     let dir=PathBuf::from(folder);
+    if dir.join("fail").exists(){return}
     let listener=tokio::net::TcpListener::bind(std::env::var("MOCK_ADDR").unwrap()).await.unwrap();
     std::fs::write(dir.join("pid"),std::process::id().to_string()).unwrap();
     let health=dir.clone();
@@ -119,6 +120,24 @@ async fn cancel_reload_stop_unload_shutdown(){
     assert!(!alive(pid));
     during_exit.abort();
 }
+#[tokio::test]
+async fn failed_load_then_reopen_and_release_worker(){
+    let mut f=Fixture::start().await;
+    let fail=f.dir.join("fail");
+    std::fs::write(&fail,[]).unwrap();
+    assert!(f.post("/v1/chat/completions").send().await.unwrap().status().is_server_error());
+    std::fs::remove_file(fail).unwrap();
+    std::fs::write(f.dir.join("ready"),[]).unwrap();
+    let chat=tokio::spawn(f.post("/v1/chat/completions").send());
+    until(||f.dir.join("generation").exists()).await;
+    let pid=f.pid().await;
+    f.action("/api/models/unload").await;
+    assert!(!chat.await.unwrap().unwrap().status().is_success());
+    assert!(!alive(pid));
+    f.action("/api/system/shutdown").await;
+    f.exited().await;
+}
+
 #[tokio::test]
 async fn diagnostics_require_local_origin_and_json(){
     let mut f=Fixture::start().await;

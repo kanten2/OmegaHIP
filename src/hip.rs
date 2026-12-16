@@ -2008,7 +2008,7 @@ impl Runtime {
         }
         loop {
             let mut raw = ptr::null_mut();
-            let code = unsafe { (self.malloc)(&mut raw, bytes) };
+            let code = unsafe { crate::startup::timed("vram_alloc_ms",||(self.malloc)(&mut raw, bytes)) };
             if code == HIP_OUT_OF_MEMORY {
                 if self.weights.borrow_mut().evict_oldest() {
                     continue;
@@ -2111,10 +2111,6 @@ impl Runtime {
         if !fast_startup_enabled() || total_len == 0 {
             return Ok(None);
         }
-        use std::io::{Read, Seek, SeekFrom};
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_SHARE_READ: u32 = 1;
-        const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
         const HIP_EVENT_DISABLE_TIMING: u32 = 2;
 
         type HostMalloc = unsafe extern "C" fn(*mut *mut c_void, usize, u32) -> i32;
@@ -2158,18 +2154,9 @@ impl Runtime {
             (*hm, *hf, *sc, *ss, *sd, *ec, *er, *es, *ed)
         };
 
-        let mut file = match std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ)
-            .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
-            .open(path)
-        {
-            Ok(f) => f,
-            Err(_) => return Ok(None),
-        };
-        file.seek(SeekFrom::Start(file_offset))?;
 
         let chunk_size = (32 * MIB).min(total_len);
+        let allocation=std::time::Instant::now();
         let mut guard = PinnedGuard {
             host_free,
             event_destroy,
@@ -2186,44 +2173,52 @@ impl Runtime {
             }
         }
 
-        let mut in_flight = [false; 2];
-        let mut offset = 0usize;
-        let mut copies = 0usize;
-        while offset < total_len {
-            let slot = copies & 1;
-            let len = (total_len - offset).min(chunk_size);
-            unsafe {
-                if in_flight[slot] {
-                    status("preload wait pinned slot", event_sync(guard.events[slot]))?;
+        crate::startup::add("vram_alloc_ms",allocation.elapsed());
+        crate::weight_io::pipeline(path,file_offset,total_len,|fill|{
+            let begin=std::time::Instant::now();
+            let mut read=std::time::Duration::ZERO;
+            let mut in_flight = [false; 2];
+            let mut offset = 0usize;
+            let mut copies = 0usize;
+            while offset < total_len {
+                let slot = copies & 1;
+                let len = (total_len - offset).min(chunk_size);
+                unsafe {
+                    if in_flight[slot] {
+                        status("preload wait pinned slot", event_sync(guard.events[slot]))?;
+                    }
+                    let host_slice = std::slice::from_raw_parts_mut(guard.bufs[slot].cast::<u8>(), len);
+                    let t=std::time::Instant::now();
+                    fill(host_slice)?;
+                    read+=t.elapsed();
+                    status(
+                        "preload async H2D",
+                        (self.copy_async)(
+                            dst.cast::<u8>().add(offset).cast(),
+                            guard.bufs[slot].cast_const(),
+                            len,
+                            1,
+                            guard.stream,
+                        ),
+                    )?;
+                    status("preload record event", event_record(guard.events[slot], guard.stream))?;
                 }
-                let host_slice = std::slice::from_raw_parts_mut(guard.bufs[slot].cast::<u8>(), len);
-                file.read_exact(host_slice)?;
-                status(
-                    "preload async H2D",
-                    (self.copy_async)(
-                        dst.cast::<u8>().add(offset).cast(),
-                        guard.bufs[slot].cast_const(),
-                        len,
-                        1,
-                        guard.stream,
-                    ),
-                )?;
-                status("preload record event", event_record(guard.events[slot], guard.stream))?;
+                in_flight[slot] = true;
+                let mut c = self.copy_calls.get();
+                c[0] += 1;
+                self.copy_calls.set(c);
+                let mut b = self.transfer_bytes.get();
+                b[0] += len as u64;
+                self.transfer_bytes.set(b);
+                offset += len;
+                copies += 1;
             }
-            in_flight[slot] = true;
-            let mut c = self.copy_calls.get();
-            c[0] += 1;
-            self.copy_calls.set(c);
-            let mut b = self.transfer_bytes.get();
-            b[0] += len as u64;
-            self.transfer_bytes.set(b);
-            offset += len;
-            copies += 1;
-        }
-        unsafe {
-            status("preload sync stream", stream_sync(guard.stream))?;
-        }
-        Ok(Some(copies))
+            unsafe {
+                status("preload sync stream", stream_sync(guard.stream))?;
+            }
+            crate::startup::transfer(read,begin.elapsed().saturating_sub(read),total_len);
+            Ok(Some(copies))
+        })
     }
 
     pub(crate) fn preload(&mut self, model: u64, path: &Path, file_offset: u64, payload: &[u8]) -> Result<()> {

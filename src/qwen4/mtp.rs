@@ -29,7 +29,17 @@ impl Draft {
  pub fn load(t:&mut Trunk,hip:&QwenHip,x:&Dims)->Result<Self>{
     let width=std::env::var("QWEN4_MTP_WIDTH").unwrap_or_else(|_|"2".into()).parse::<usize>()?;
     if !(2..=4).contains(&width){return Err("QWEN4_MTP_WIDTH must be 2..4".into())}
-    let spans=inventory(t.model)?;
+    let mut spans=inventory(t.model)?;
+    if crate::weight_io::fast(){
+        // Merge adjacent NextN tensors, never bridge unrelated data.
+        let mut runs:Vec<(u64,usize)>=Vec::new();
+        for (off,len) in spans{
+            if let Some((_,size))=runs.last_mut().filter(|(s,n)|*s+*n as u64==off){
+                *size+=len;
+            }else{runs.push((off,len));}
+        }
+        spans=runs;
+    }
     for (off,len) in spans{
         t.regions.push((off,hip.upload_file_region(t.model.path(),off,len)?));
     }
