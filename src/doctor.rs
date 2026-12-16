@@ -169,7 +169,14 @@ pub fn collect(runtime:Option<PathBuf>,models:Option<PathBuf>)->Value{
     for port in [19488,19486]{
         ports[port.to_string()]=json!(std::net::TcpListener::bind(("127.0.0.1",port)).is_ok());
     }
-    report(dlls,device,models,missing,ports)
+    let mut result=report(dlls,device,models,missing,ports);
+    #[cfg(windows)]
+    if !DLLS[..3].iter().any(|name|result["dlls"][*name]==true) ||
+        DLLS[3..5].iter().any(|name|result["dlls"][*name]!=true){
+        let local=crate::setup::available();
+        result["hip_setup"]=json!({"local":local,"amd":(!local).then(crate::setup::amd_info)});
+    }
+    result
 }
 pub fn from_server()->Value{
     let args:Vec<_>=std::env::args_os().skip(2).collect();

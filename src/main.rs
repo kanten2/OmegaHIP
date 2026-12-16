@@ -241,7 +241,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         println!("OmegaHIP v{} - local chat and OpenAI-compatible API
 
 Usage:
-  omega-hip.exe setup [--detect-hip|--offline|--managed-only] [--skip-inkling] [--dry-run|--apply [--yes]]
+  omega-hip.exe setup [--detect-hip|--offline|--managed-only|--download-hip] [--hip-only] [--skip-inkling] [--dry-run|--apply [--yes]]
   omega-hip.exe doctor [--runtime-bin <folder>] [--models-dir <folder>] [--json|--report]
   omega-hip.exe bench --url http://127.0.0.1:19488 --model <id> [--tokens 64..128] [--json|--markdown]
   omega-hip.exe stop --port <port>

@@ -76,6 +76,10 @@ def verify():
         plan = json.loads(preview.stdout)
         assert preview.returncode == 0 and not plan["applied"]
         assert "llama.dll" in plan["files"] and "nvfp4_hip.dll" not in plan["files"]
+        amd = json.loads(run("setup", "--download-hip", "--dry-run").stdout)
+        assert amd["amd"]["bytes"] == 758050981 and len(amd["amd"]["files"]) == 3
+        assert not amd["applied"] and len(amd["files"]) == 9
+        assert run("setup", "--offline", "--download-hip", "--apply", "--yes").returncode != 0
         assert not list((folder / "runtime/bin").iterdir())
         for cmd, port in (("serve", 19488), ("router", 19486)):
             assert f"{cmd} 127.0.0.1:{port}".encode() in help_result.stdout

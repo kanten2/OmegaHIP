@@ -9,6 +9,14 @@ const path=require("node:path");
 const readline=require("node:readline");
 const [exe,models,runtime,output,mode]=process.argv.slice(2);
 const grants=readline.createInterface({input:process.stdin})[Symbol.asyncIterator]();
+const portable=process.env.OMEGA_TEST_PORTABLE==="1";
+const runtimeArgs=portable?[]:["--runtime-bin",runtime];
+const env={...process.env};
+if(portable){
+  for(const key of Object.keys(env)) if(/^(hip_path|rocm_path|path|programfiles)$/i.test(key)) delete env[key];
+  env.ProgramFiles=require("node:path").dirname(exe);
+  env.PATH=require("node:path").join(env.SystemRoot,"System32");
+}
 async function gate(step) {
   console.log(step);
   const {value}=await grants.next();
@@ -23,7 +31,7 @@ function safe(text) {
   }
 }
 async function cli(args) {
-  const {stdout,stderr}=await promisify(execFile)(exe,args,{windowsHide:true,timeout:300000});
+  const {stdout,stderr}=await promisify(execFile)(exe,args,{env,windowsHide:true,timeout:300000});
   safe(stdout); safe(stderr);
   return stdout;
 }
@@ -33,12 +41,12 @@ async function run() {
   try{
     if(mode==="on"){
       await gate("CLI-doctor");
-      const text=await cli(["doctor","--models-dir",models,"--runtime-bin",runtime,"--report"]);
+      const text=await cli(["doctor","--models-dir",models,...runtimeArgs,"--report"]);
       assert.match(text,/gfx1100/);
       save("doctor.md",text);
     }
     await gate("router");
-    router=spawn(exe,["router","--models-dir",models,"--runtime-bin",runtime,"--listen","127.0.0.1:0"],{windowsHide:true});
+    router=spawn(exe,["router","--models-dir",models,...runtimeArgs,"--listen","127.0.0.1:0"],{env,windowsHide:true});
     const lines=readline.createInterface({input:router.stderr});
     let url;
     lines.on("line",line=>{
@@ -152,6 +160,7 @@ async function run() {
       assert.equal(reply.status,200);
       const body=await reply.json();
       assert.equal(body.model,qwen);
+      assert(body.choices[0].message.content.trim());
       for(const tab of [page,other]){
         await tab.waitForFunction(id=>document.querySelector("#model").value===id &&
           document.querySelector("#runtimeState").dataset.state==="ready" &&

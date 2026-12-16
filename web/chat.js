@@ -665,6 +665,10 @@ async function runCheck(bench){
     }:{cache:"no-store"});
     const result=await r.json();
     if(!r.ok || !result.markdown)throw new Error(result.error?.message||r.statusText);
+    if(!bench && result.hip_setup) {
+      const info=result.hip_setup;
+      setLabel($("setupState"),info.local?"@localOffer":"@amdOffer",amdDetails(info.amd));
+    }
     report.textContent=result.markdown;
     report.hidden=copy.disabled=copy.hidden=false;
     setLabel(diagStatus,"@complete");
@@ -701,13 +705,29 @@ function guide(reason) {
 }
 $("help").onclick=()=>$("openDiagnostics").click();
 function lockDialog(value) {
-  for (const id of ["doctor","bench","closeDiagnostics","copyHip","getDll","detectHip","skipInkling"]) $(id).disabled=value;
+  for (const id of ["doctor","bench","closeDiagnostics","copyHip","downloadHip","getDll","detectHip","skipInkling"]) $(id).disabled=value;
+}
+function amdDetails(pkg){
+  return pkg?"\n"+pkg.url+"\n"+Math.ceil(pkg.bytes/1e6)+" MB · "+pkg.files.map(f=>f.name).join(", "):"";
 }
 async function setup(operation) {
   lockDialog(true);
   const note=$("setupState");
-  const local=operation!=="getDll";
-  const options={offline:local,managed_only:!local,skip_inkling:$("skipInkling").checked};
+  const amd=operation==="downloadHip";
+  const local=operation!=="getDll"&&!amd;
+  const options={offline:local,download_hip:amd,hip_only:amd,managed_only:operation==="getDll",skip_inkling:$("skipInkling").checked};
+  let done=false;
+  async function observe(){
+    const stages={download:"@downloadStage",verify:"@verifyStage",extract:"@extractStage",install:"@placeStage"};
+    while(!done){
+      try{
+        const r=await fetch("/api/system/setup/progress",{cache:"no-store",signal:AbortSignal.timeout(2500)});
+        const {stage}=await r.json();
+        if(!done && Object.hasOwn(stages,stage))setLabel(note,stages[stage]);
+      }catch{ /* The apply response is authoritative. */ }
+      await new Promise(resolve=>setTimeout(resolve,180));
+    }
+  }
   async function post(apply) {
     const response=await fetch("/api/system/setup",{method:"POST",headers:{"Content-Type":"application/json"},
       body:JSON.stringify({...options,apply,confirm:apply})});
@@ -726,19 +746,24 @@ async function setup(operation) {
         $("sdk").href=url.href;
         $("sdk").hidden=false;
       }
-      return setLabel(note,"@sdk");
+      const offer=await (await fetch("/api/system/setup",{method:"POST",headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({hip_only:true})})).json();
+      return setLabel(note,"@sdk",amdDetails(offer.amd));
     }
     if(!plan.files.length) return setLabel(note,"@setupDone");
-    const list="\n"+plan.files.join(", ");
-    setLabel(note,local?"@copyHip":"@getDll",list);
-    if(operation==="detectHip"||!confirm(tr(local?"@approveHip":"@approveNet")+list))return;
+    const list=amd?amdDetails(plan.amd):"\n"+plan.files.join(", ");
+    setLabel(note,amd?"@amdButton":local?"@copyHip":"@getDll",list);
+    if(operation==="detectHip"||!confirm(tr(amd?"@amdConfirm":local?"@approveHip":"@approveNet")+list))return;
     setLabel(note,local?"@copying":"@downloading");
-    await post(true);
+    if(amd)options.amd_sha256=plan.amd.sha256;
+    const applying=post(true);
+    if(!local)void observe();
+    await applying;
     setLabel(note,"@setupDone");
   } catch(e) {setLabel(note,guide(e.message));}
-  finally {lockDialog(false);}
+  finally {done=true;lockDialog(false);}
 }
-for(const id of ["detectHip","copyHip","getDll"]) $(id).onclick=()=>setup(id);
+for(const id of ["detectHip","copyHip","downloadHip","getDll"]) $(id).onclick=()=>setup(id);
 
 const statusFetch=window.fetch.bind(window);
 let snapshot=null, misses=0, previous="";
