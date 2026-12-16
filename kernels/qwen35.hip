@@ -962,6 +962,9 @@ extern "C" __global__ __launch_bounds__(128) void qwen_gdn_conv_silu_l2(
     int two_key_dim, // 2 * H_k * 128 = 4096 (channels < two_key_dim get 128-dim L2 norm!)
     int M,
     float eps
+#ifdef Q4_JOURNAL
+    ,float* saved
+#endif
 ) {
     __shared__ float warp_sq[4];
     const int ch = blockIdx.x * 128 + threadIdx.x;
@@ -1021,6 +1024,12 @@ extern "C" __global__ __launch_bounds__(128) void qwen_gdn_conv_silu_l2(
 #endif
             __syncthreads();
         }
+#ifdef Q4_JOURNAL
+        if(t+1<M){
+            float* dst=saved+3*(t*conv_dim+ch);
+            dst[0]=s0;dst[1]=s1;dst[2]=s2;
+        }
+#endif
         qkv_conv_out[size_t(t) * conv_dim + ch] = y;
     }
 
@@ -1047,6 +1056,9 @@ extern "C" __global__ __launch_bounds__(128) void qwen_gdn_state_step(
     int h_k,
     int h_v,
     int M
+#ifdef Q4_JOURNAL
+    ,float* saved
+#endif
 ) {
     const int h_idx = blockIdx.x;       // 0..31
     const int col_grp = blockIdx.y;     // 0..7 (16 cols each)
@@ -1108,6 +1120,13 @@ extern "C" __global__ __launch_bounds__(128) void qwen_gdn_state_step(
             s_reg[r] = fmaf(g_val, s_reg[r], k_reg[r] * delta_col);
             out_part = fmaf(s_reg[r], q_reg[r], out_part);
         }
+#ifdef Q4_JOURNAL
+        if(t+1<M){
+            float* dst=saved+size_t(t)*h_v*128*128+(head_state-ssm_state);
+            #pragma unroll
+            for(int r=0;r<16;r++)dst[r*8+lane_in_col]=s_reg[r];
+        }
+#endif
         const float out_col = sub8_reduce_sum(out_part) * scale;
         if (lane_in_col == 0) {
             raw_out[(size_t(t) * h_v + h_idx) * 128 + col] = out_col;

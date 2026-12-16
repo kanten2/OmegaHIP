@@ -18,11 +18,14 @@ def gate(label):
         raise RuntimeError("GPU not granted")
 
 
-def run(exe, model, runtime, out, enabled):
+def run(exe, model, runtime, out, enabled, test_default=False):
     root = Path(out)/str(enabled)
     root.mkdir()
     env={k:v for k,v in os.environ.items() if not k.startswith("QWEN")}
-    env["QWEN4_MTP"]=str(enabled)
+    if not (enabled and test_default):
+        env["QWEN4_MTP"]=str(enabled)
+    if test_default:
+        env.pop("INKLING_AUTOCONFIG",None)
     gate(f"start-{enabled}")
     worker=subprocess.Popen([exe,"serve",model,"--runtime-bin",runtime,"--model-id","qwen4",
                              "--listen","127.0.0.1:0","--ctx","4096"],env=env,stdout=subprocess.DEVNULL,
@@ -106,6 +109,8 @@ def run(exe, model, runtime, out, enabled):
 
 
 if __name__=="__main__":
-    a,b=[run(*sys.argv[1:],i) for i in (0,1)]
+    default=sys.argv[-1]=="--test-default"
+    args=sys.argv[1:5]
+    a,b=[run(*args,i,default) for i in (0,1)]
     assert a==b,[k for k in a if a[k]!=b[k]]
-    Path(sys.argv[-1],"passed.json").write_text(json.dumps(a))
+    Path(args[-1],"passed.json").write_text(json.dumps(a))

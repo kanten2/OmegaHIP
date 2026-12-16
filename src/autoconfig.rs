@@ -42,6 +42,14 @@ pub(crate) fn autoconfig_enabled() -> bool {
     std::env::var("INKLING_AUTOCONFIG").as_deref() != Ok("0")
 }
 
+// Restrict speculative defaults to the measured card. Explicit opt-in still
+// goes through the caller's VRAM budget check on every device.
+pub(crate) fn qwen4_mtp_default(dev: &DeviceInfo) -> bool {
+    dev.name.eq_ignore_ascii_case("AMD Radeon RX 7900 XTX")
+        && dev.gcn_arch_name.split(':').next() == Some("gfx1100")
+        && (24_064 * MIB..=25_088 * MIB).contains(&dev.vram_total_bytes)
+}
+
 // Include a WDDM reserve even when hipMemGetInfo reports the whole board free.
 // Qwen4 has a minimum 2048-row allocation; PLE is host mapped. Dense reserves
 // space for the live and checkpoint DeltaNet states plus the DFlash journal.
@@ -478,6 +486,25 @@ mod tests {
         assert_eq!(choose_inkling2_context(23_000 * MIB, weight, true), 4096);
         assert_eq!(choose_inkling2_context(20_500 * MIB, weight, true), 2048);
         assert_eq!(choose_inkling2_context(18_500 * MIB, weight, true), 512);
+    }
+
+    #[test]
+    fn qwen4_mtp_requires_verified_card() {
+        let mut dev = DeviceInfo {
+            gcn_arch_name: "gfx1100".into(), device_index: 0,
+            name: "AMD Radeon RX 7900 XTX".into(), major: 11, minor: 0,
+            wave_size: 32, has_dp4a: true, has_wmma: true, supports_graph: true,
+            vram_free_bytes: 23_000 * MIB, vram_total_bytes: 24_560 * MIB,
+        };
+        assert!(qwen4_mtp_default(&dev));
+        dev.vram_total_bytes = 20_480 * MIB;
+        assert!(!qwen4_mtp_default(&dev));
+        dev.vram_total_bytes = 24_576 * MIB;
+        dev.gcn_arch_name = "gfx1201".into();
+        assert!(!qwen4_mtp_default(&dev));
+        dev.gcn_arch_name = "gfx1100".into();
+        dev.name = "AMD Radeon RX 7900 XT".into();
+        assert!(!qwen4_mtp_default(&dev));
     }
 
     #[test]

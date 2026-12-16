@@ -31,7 +31,7 @@ def inspect(path, arch):
     sgpr = max(map(int,re.findall(r"\.sgpr_spill_count:\s+(\d+)",notes)))
     # SGPR moves to VGPRs are not scratch traffic. Only the existing O tile
     # has them. The 8-byte private frame is specific to Qwen4 GQA.
-    limit = 8 if path.name.startswith(("qwen4-batch-","qwen4-forward-")) else 0
+    limit = 8 if path.name.startswith(("qwen4-batch-","qwen4-forward-","qwen4-mtp-")) else 0
     if scratch>limit or spills or re.search(r"\.uses_dynamic_stack:\s+true",notes):
         raise ValueError(f"unexpected scratch or register spills: {path}, {scratch} bytes, {spills} spills")
     asm = run(llvm/"llvm-objdump.exe","-d",path)

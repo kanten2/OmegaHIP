@@ -257,9 +257,17 @@ These charts track experimental builds on the RX 7900 XTX. Each chart has its ow
 
 ## Performance and limitations
 
-These release measurements apply only to Windows x64 on the AMD Radeon RX 7900 XTX (`gfx1100`, 24 GiB). Speeds on other GPUs are unknown. Inkling reached 72.12 tok/s on uncached short256. Warm Qwen4 prefill at 1,293 inputs took 1.9209 s versus 0.8430 s for llama.cpp. WMMA can change rounding and generated text. See the Japanese guide for the full table and precision switches. Qwen4 built-in MTP is experimental and off by default. Build with `cargo build --release --locked`. Set `$env:QWEN4_MTP="1"` in PowerShell before starting the server to test greedy decoding. Width 2 proposes one token. QWEN4_MTP_WIDTH accepts 2, 3 or 4. QWEN4_MTP_FALLBACK=0 disables automatic recovery for measurement. Sampling bypasses speculation. Restart with QWEN4_MTP=0 to free the extra allocations.
+These release measurements apply only to Windows x64 on the AMD Radeon RX 7900 XTX (`gfx1100`, 24 GiB). Speeds on other GPUs are unknown. Inkling reached 72.12 tok/s on uncached short256. Warm Qwen4 prefill at 1,293 inputs took 1.9209 s versus 0.8430 s for llama.cpp. WMMA can change rounding and generated text. See the Japanese guide for the full table and precision switches.
 
-On the RX 7900 XTX, width 2 with automatic fallback improved a 64-token number sequence from 105.52 to 133.41 tok/s in a same-binary ABBA test. For 4,081 input tokens and 16 generated tokens, rebuilding draft history took 485 ms on average and end-to-end latency increased by 0.491 s. Observed peak dedicated memory rose from 16.17 to 16.81 GiB. Leave MTP disabled for general use. These are local CLI measurements with two runs per condition.
+### Qwen4 built-in MTP
+
+The router and `serve` enable width 2 for Qwen4 greedy generation on the Radeon RX 7900 XTX (gfx1100, 24 GiB) when the draft weights and free memory are available. Sampling uses ordinary decoding. A short output budget can bypass history construction. Low acceptance or slow verification can switch generation back to the 40-layer path. Draft memory remains allocated until unload.
+
+Set `$env:QWEN4_MTP="0"` in PowerShell before starting OmegaHIP to avoid the extra load and memory, or use `"1"` for explicit opt-in. Other GPUs are unverified. For testing, `QWEN4_MTP_WIDTH` accepts 2, 3 or 4 and `QWEN4_MTP_FALLBACK=0` disables both automatic guards. `QWEN4_MTP_SCALAR_HISTORY=1` selects the sequential reference in the diagnostic CLI only.
+
+On the RX 7900 XTX, eight CLI workloads (452 output tokens, same executable, ABBA, two runs per condition) took 4.185 → 3.401 s for decode and 18.081 → 17.336 s including prefill. Observed peak dedicated memory was 16.17 → 16.93 GiB. Startup took an extra 0.83 s, excluded from the generation timings.
+
+Rebuild using `cargo build --release --locked`. If changing the MTP kernel, first run `python tools/build_hip_targets.py --rocm <ROCm> --ggml <ggml-src> --nvfp4 <nvfp4-src> --only qwen4-mtp`.
 
 We also verified loading and a first response with Qwen3.6-35B-A3B on the auto router.
 

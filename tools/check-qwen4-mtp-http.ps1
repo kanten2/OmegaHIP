@@ -1,7 +1,8 @@
 param(
     [Parameter(Mandatory)][string]$RuntimeBin,
     [Parameter(Mandatory)][string]$Shard1,
-    [string]$Engine='target/release/omega-hip.exe'
+    [string]$Engine='target/release/omega-hip.exe',
+    [switch]$TestDefault
 )
 $ErrorActionPreference='Stop'
 . "$PSScriptRoot/gpu-availability.ps1"
@@ -21,6 +22,7 @@ try {
         foreach($arg in @('-X','utf8',"$PSScriptRoot/check_qwen4_mtp_http.py",$Engine,$Shard1,$RuntimeBin,$out)){
             $info.ArgumentList.Add([string]$arg)
         }
+        if($TestDefault){$info.ArgumentList.Add('--test-default')}
         while(($g=Get-InklingGpuState).Busy.Count){
             Write-Host "Waiting for $($g.Busy)"
             Start-Sleep -Seconds 4

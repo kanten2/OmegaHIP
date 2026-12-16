@@ -3,7 +3,7 @@ use super::*;
 use std::io::Write;
 
 pub(super) struct Draft {
-    block:Layer, head:Hc, enorm:Ptr, hnorm:Ptr, eh:Matrix,
+    pub block:Layer, head:Hc, pub enorm:Ptr, pub hnorm:Ptr, pub eh:Matrix,
     pub hc:DeviceBuffer, pub width:usize,
 }
 
@@ -46,7 +46,7 @@ impl Draft {
     hip.sync()?;
     Ok(Self{block,head,enorm,hnorm,eh,hc,width})
  }
- pub fn step(&self,o:&Ops,arena:&DeviceBuffer,stride:usize,embed:Ptr,output:Matrix,
+ pub fn step(&self,b:&batch::Batch,check:bool,o:&Ops,arena:&DeviceBuffer,stride:usize,embed:Ptr,output:Matrix,
     positions:&DeviceBuffer,attention:Option<&DeviceBuffer>,pos:usize,id:u32,prev:Ptr,
     logits:Ptr,host:&mut [u8],predict:bool,mut trace:Option<&mut std::fs::File>)->Result<u32>{
     let x=o.x;
@@ -104,10 +104,14 @@ impl Draft {
     o.hc(state,&self.head)?;
     save!(mixed,d);
     o.dense(output,packed,logits)?;
-    hip.sync()?;
-    hip.copy_d2h_sync(host,logits)?;
-    if let Some(f)=trace{f.write_all(host)?;}
-    argmax(host)
+    b.reduce(logits,output.n,0)?;
+    let id=b.read_ids(1,output.n)?[0];
+    if check || trace.is_some(){
+        hip.copy_d2h_sync(host,logits)?;
+        if argmax(host)?!=id{return Err("draft argmax mismatch".into())}
+        if let Some(f)=trace{f.write_all(host)?;}
+    }
+    Ok(id)
  }
 }
 pub fn argmax(host:&[u8])->Result<u32>{
@@ -124,8 +128,21 @@ pub fn argmax(host:&[u8])->Result<u32>{
 pub fn accepted(input:&[u32],pred:&[u32])->usize{
     input[1..].iter().zip(pred).take_while(|(a,b)|a==b).count()
 }
-pub fn fallback(rounds:usize,accepted:usize,ms:f64,base:f64)->bool{
-    rounds>=4 && (accepted*2<rounds || ms>base*(rounds+accepted) as f64*1.05)
+// Compare one-time setup only against the number of future opportunities.
+// A restored or live prefix does not pay for already valid rows.
+pub fn skip(missing:usize,limit:usize)->bool{
+    limit<8 || missing>limit.saturating_mul(64)
+}
+pub fn fallback(width:usize,rounds:usize,accepted:usize,ms:f64,base:f64)->bool{
+    // Width two breaks even at ~0.4 accepted tokens per round on gfx1100.
+    // Avoid deciding a mixed prompt on its first few misses, but bail out
+    // quickly on near-zero acceptance. Wider chains cost more per round.
+    let slow=accepted<rounds && ms>base*(rounds+accepted) as f64*1.03;
+    if width==2{
+        (rounds>=4 && accepted*4<rounds) || (rounds>=12 && (accepted*3<rounds || slow))
+    }else{
+        rounds>=4 && (accepted*2<rounds || slow)
+    }
 }
 
 #[cfg(test)]
@@ -138,11 +155,22 @@ mod tests{
     }
  }
  #[test]
+ fn guard(){
+    assert!(skip(4081,16));
+    assert!(!skip(2501,64));
+    assert!(!skip(8,16));
+    assert!(skip(1,4));
+ }
+ #[test]
  fn recovery(){
-    assert!(!fallback(3,0,90.,9.));
-    assert!(fallback(4,0,30.,9.));
-    assert!(fallback(4,3,90.,9.));
-    assert!(!fallback(4,4,60.,9.));
+    assert!(!fallback(2,3,0,90.,9.));
+    assert!(fallback(2,4,0,52.,9.));
+    assert!(!fallback(2,5,2,65.,9.));
+    assert!(!fallback(2,7,3,92.,9.));
+    assert!(fallback(2,12,4,156.,9.));
+    assert!(!fallback(2,12,7,156.,9.));
+    assert!(fallback(3,4,3,90.,9.));
+    assert!(!fallback(2,12,12,240.,9.));
  }
  #[test]
  #[ignore="requires Qwen4 GGUF shards"]
