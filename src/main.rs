@@ -4,6 +4,9 @@ mod bench;
 mod bench_memory;
 mod doctor;
 mod control;
+mod status;
+#[cfg(windows)]
+mod setup;
 mod discovery;
 mod lifecycle;
 mod web_ui;
@@ -227,6 +230,8 @@ fn main() -> Result<(),Box<dyn Error>> {
 async fn run() -> Result<(), Box<dyn Error>> {
     control::install();
     match std::env::args_os().nth(1).as_deref().and_then(std::ffi::OsStr::to_str){
+        #[cfg(windows)]
+        Some("setup") => return setup::cli(),
         Some("doctor") => return doctor::cli(),
         Some("bench") => return bench::cli().await,
         _=>{}
@@ -236,6 +241,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         println!("OmegaHIP v{} - local chat and OpenAI-compatible API
 
 Usage:
+  omega-hip.exe setup [--detect-hip|--offline|--managed-only] [--skip-inkling] [--dry-run|--apply [--yes]]
   omega-hip.exe doctor [--runtime-bin <folder>] [--models-dir <folder>] [--json|--report]
   omega-hip.exe bench --url http://127.0.0.1:19488 --model <id> [--tokens 64..128] [--json|--markdown]
   omega-hip.exe stop --port <port>

@@ -11,6 +11,40 @@ const assert = require("node:assert/strict");
 async function test(url) {
   const browser = await chromium.launch({channel:"chrome",args:["--disable-gpu"]});
   try {
+    const context=await browser.newContext({locale:"en-US"});
+    let live={state:"idle",model:""}, posts=0;
+    await context.route("**/api/**",async route=>{
+      const path=new URL(route.request().url()).pathname;
+      if(path==="/api/status")return route.fulfill({json:live});
+      posts++;
+      if(path==="/api/models/load"){
+        live={state:"ready",model:"Qwen4",context:4096,dflash2:false};
+        return route.fulfill({json:{model:live.model,status:"ready"}});
+      }
+      if(path==="/api/models/unload"){
+        live={state:"idle",model:""};
+        return route.fulfill({json:{status:"unloaded"}});
+      }
+      return route.abort();
+    });
+    const a=await context.newPage(),b=await context.newPage();
+    await b.setViewportSize({width:390,height:800});
+    await Promise.all([a.goto(url),b.goto(url)]);
+    await a.selectOption("#model","Qwen4");
+    await b.waitForFunction(()=>document.querySelector("#model").value==="Qwen4");
+    await b.click("#settings");
+    b.on("dialog",dialog=>dialog.accept());
+    await b.click("#unload");
+    await a.waitForFunction(()=>document.querySelector("#model").value==="");
+    for (const state of ["starting","loading","idle","error","ready","idle"]) {
+      live={state,model:state==="idle"?"":"Qwen4"};
+      await Promise.all([a,b].map(page=>page.waitForFunction(state=>
+        document.querySelector("#runtimeState").dataset.state===state &&
+        document.querySelector("#model").value===(["idle","error"].includes(state)?"":"Qwen4"),state)));
+    }
+    assert.equal(posts,2);
+    await context.close();
+    console.log("Two tabs: load/unload without duplicate requests OK");
     for (const [locale,width] of [["ja-JP",1280],["en-US",390],["fr-FR",320],["en-GB",1280]]) {
       const ja = locale.startsWith("ja");
       const page = await browser.newPage({locale,viewport:{width,height:800}});
@@ -52,6 +86,10 @@ async function test(url) {
       await ready();
       assert.equal(await lang(),ja?"ja":"en");
       if (ja) await toggle();
+      await page.click("#help");
+      assert.equal(await page.innerText("#getDll"),"Get verified DLLs");
+      assert(await page.evaluate(()=>document.querySelector("#diagnostics").scrollWidth<=document.querySelector("#diagnostics").clientWidth));
+      await page.click("#closeDiagnostics");
       assert.equal(await page.textContent("#welcome h1"),"How can I help?");
       assert.equal(await page.textContent("#model option:first-child"),"Select a model in OmegaHIP");
       const untranslated=await page.evaluate(()=>Array.from(document.body.querySelectorAll("*"))

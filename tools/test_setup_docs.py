@@ -10,7 +10,7 @@ import zipfile
 from package_release import check_paths, zip_readme
 
 ROOT = Path(__file__).resolve().parents[1]
-ZIP = ROOT / "dist/omega-hip-v0.1.2-windows-x64.zip"
+ZIP = ROOT / "dist/omega-hip-v0.2.0-windows-x64.zip"
 
 
 def verify_path_filter():
@@ -69,7 +69,14 @@ def verify():
                                   creationflags=subprocess.CREATE_NO_WINDOW)
 
         help_result = run("--help")
-        assert help_result.returncode == 0 and b"OmegaHIP v0.1.2" in help_result.stdout
+        assert help_result.returncode == 0 and b"OmegaHIP v0.2.0" in help_result.stdout
+        for command in ("setup", "doctor", "bench"):
+            assert f"omega-hip.exe {command}".encode() in help_result.stdout
+        preview = run("setup", "--dry-run", "--managed-only", "--skip-inkling")
+        plan = json.loads(preview.stdout)
+        assert preview.returncode == 0 and not plan["applied"]
+        assert "llama.dll" in plan["files"] and "nvfp4_hip.dll" not in plan["files"]
+        assert not list((folder / "runtime/bin").iterdir())
         for cmd, port in (("serve", 19488), ("router", 19486)):
             assert f"{cmd} 127.0.0.1:{port}".encode() in help_result.stdout
             source = "src/discovery.rs" if cmd == "router" else "src/inkling/server.rs"

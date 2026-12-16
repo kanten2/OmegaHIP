@@ -7,6 +7,7 @@ pub(crate) fn routes() -> Router {
     for (path, mime, source) in [
         ("/", "text/html; charset=utf-8", include_str!("../web/index.html")),
         ("/assets/chat.css", "text/css; charset=utf-8", include_str!("../web/chat.css")),
+        ("/assets/i18n.js", "text/javascript; charset=utf-8", include_str!("../web/i18n.js")),
         ("/assets/chat.js", "text/javascript; charset=utf-8", include_str!("../web/chat.js")),
     ] {
         app = app.route(path, get(move || async move {

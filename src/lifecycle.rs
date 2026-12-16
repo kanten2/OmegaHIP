@@ -21,6 +21,7 @@ pub enum Management {
 
 #[derive(Default)]
 pub struct Manager {
+    live:crate::status::SharedStatus,
     local: Option<OwnedServer>,
 }
 
@@ -128,6 +129,9 @@ async fn strata(app: &App, model: &Model, load: bool, task: Option<&str>) -> Res
 
 impl Manager {
     pub fn cancel_pending(&mut self) {
+        if matches!(self.live.lock().unwrap().state,"starting"|"loading"|"checking"){
+            *self.live.lock().unwrap()=Default::default();
+        }
         if self.local.as_ref().is_some_and(|s| !s.ready) {
             self.unload();
         }
@@ -138,10 +142,14 @@ impl Manager {
     }
 
     pub async fn prepare(&mut self, app: &App, id: &str) -> Result<String, String> {
+        self.live=app.control.live.clone();
         let result = timeout(TRANSITION, self.switch(app, id)).await
             .unwrap_or_else(|_| Err(format!("Timed out preparing {id}")));
         if result.is_err() && self.local.as_ref().is_some_and(|s| s.model == id) {
             self.local.take();
+        }
+        if result.is_err(){
+            *self.live.lock().unwrap()=crate::status::Live{state:"error",model:id.into(),..Default::default()};
         }
         result
     }
@@ -165,6 +173,7 @@ impl Manager {
             }
             Management::LocalServer { executable, args, env } => {
                 if self.local.is_none() {
+                    *self.live.lock().unwrap()=crate::status::Live{state:"starting",model:id.into(),..Default::default()};
                     let url = reqwest::Url::parse(&model.base_url).map_err(|e| e.to_string())?;
                     let address = (url.host_str().ok_or("Missing server host")?, url.port_or_known_default().ok_or("Missing port")?);
                     if !model.automatic && timeout(PROBE, tokio::net::TcpStream::connect(address)).await.map_err(|_| "Port probe timed out")?.is_ok() {
@@ -198,6 +207,7 @@ impl Manager {
                     })?;
                     eprintln!("model={id} action=start pid={}", child.id());
                     self.local = Some(OwnedServer { ready:false, base: base.clone(), model: id.to_owned(), child, #[cfg(windows)] _job: job });
+                    self.live.lock().unwrap().state="loading";
                     if model.automatic {
                         // The OS reserves the port in the child itself. Keep ownership in
                         // self.local while awaiting the pipe so timeout also kills the child.
@@ -222,6 +232,7 @@ impl Manager {
                     }
                     if let Ok(value) = read(app, format!("{}/health", base.trim_end_matches('/').trim_end_matches("/v1"))).await {
                         if value["status"] == "ok" {
+                            if timings.is_some(){self.live.lock().unwrap().state="checking";}
                             startup=value["startup"].clone();
                             break;
                         }
@@ -237,6 +248,8 @@ impl Manager {
         }
         if let Some(spawn) = timings {
             if let Some(server) = &mut self.local { server.ready = true; }
+            *self.live.lock().unwrap()=crate::status::Live{state:"ready",model:id.into(),
+                child:model.automatic.then(||base.clone()),boot:startup.clone()};
             eprintln!("{}", json!({"event":"model_ready","model":id,"startup":startup,
                 "stop_prev_ms":stopped.as_millis(),
                 "spawn_to_ready_ms":ready.duration_since(spawn).as_millis(),

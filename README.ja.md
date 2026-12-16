@@ -1,4 +1,4 @@
-# OmegaHIP v0.1.2｜Radeon でローカルチャット
+# OmegaHIP v0.2.0｜Radeon でローカルチャット
 
 ![OmegaHIP Windows x64 版 — Radeon RX 7900 XTX で Qwen4-35B-A3B が 110 tok/s 超（キャッシュ再利用時）](docs/images/OmegaHIP-social.jpg)
 
@@ -71,12 +71,21 @@ Qwen4 と Qwen3.6 は 35B-A3B、Qwen3.8 は 27B、Inkling は 2 Mini です。Qw
 
 ## 1. 内蔵 Web UI で始める
 
-**署名と検証**　この版の `omega-hip.exe` は未署名です。Windows が警告を表示する場合があります。[公式リリース](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.2) から ZIP と同名の `.sha256` を入手し、展開前にリリースページの手順で照合してください。入手元を確認できない場合やハッシュが一致しない場合は実行しないでください。
+**署名と検証**　この版の `omega-hip.exe` は未署名です。Windows が警告を表示する場合があります。[公式リリース](https://github.com/kanten2/OmegaHIP/releases/tag/v0.2.0) から ZIP と同名の `.sha256` を入手し、展開前にリリースページの手順で照合してください。入手元を確認できない場合やハッシュが一致しない場合は実行しないでください。
 
-1. **ZIP を展開します。** GitHub Releases の `omega-hip-v0.1.2-windows-x64.zip` と同名の `.sha256` を取得し、SHA-256 を照合してから新しい書き込み可能なフォルダーに全展開します。ソース ZIP に実行ファイルはありません。対応する AMD ドライバーと Microsoft Visual C++ x64 ランタイムを用意します。
-2. **DLL を `runtime/bin/` 直下に置きます。** 第3節の表で、使いたいモデルに必要なものを確認します。外部 DLL とモデルは同梱していません。
-3. **本体 GGUF を `models/` に置きます。** 最初は1機種で十分です。Qwen4 は2分割の両方が必要です。任意のドラフトは対応する本体と同じ場所に置きます。
+1. **ZIP を展開します。** GitHub Releases の `omega-hip-v0.2.0-windows-x64.zip` と同名の `.sha256` を取得し、SHA-256 を照合してから新しい書き込み可能なフォルダーに全展開します。ソース ZIP に実行ファイルはありません。対応する AMD ドライバーと Microsoft Visual C++ x64 ランタイムを用意します。
+2. **DLL を準備します。** 下記の `omega-hip.exe setup --dry-run` と `omega-hip.exe setup --apply`、または第3節の手動配置を使います。
+3. **本体 GGUF を `models/` に置きます。** 最初は1機種で十分です。Qwen4 は2分割の両方が必要です。任意のドラフトは対応する本体と同じ場所に置きます。 配置後に `omega-hip.exe doctor` を実行します。
 4. **`start-webui.bat` をダブルクリックします。** [内蔵チャット](http://127.0.0.1:19488/) でモデルを選び、「GPU へのロード完了」が表示されたら質問します。ブラウザーが開かない場合はコンソールの Web UI URL を開いてください。生成だけを中断するには画面の「停止」、サーバーの終了はコンソールで Ctrl+C を押します。確認が出たら Y を入力します。
+
+## ポータブル版のランタイム導入
+
+展開先で `omega-hip.exe setup --dry-run` を実行し、一覧を確認します。信頼できる場所で `omega-hip.exe setup --apply` を実行し、内容に同意する場合は `yes` と入力してください。モデル配置後に `omega-hip.exe doctor` で確認します。起動済みサーバーのポートには警告が出ます。
+
+- `setup --detect-hip` は配置先、HIP_PATH、ROCM_PATH、Program Files 内の AMD/ROCm、PATH を確認します。必要に応じて信頼できる SDK または bin を現在のシェルの HIP_PATH に指定します。`setup --offline --apply` はローカルの x64 HIP 一式だけをコピーします。未導入の場合は [AMD 公式 Windows 用 HIP SDK](https://rocm.docs.amd.com/projects/install-on-windows/en/latest/) を手動で導入してください。
+- `setup --managed-only --apply` は Windows の curl と tar を使い、GitHub から [gfx1100 版 v0.2.3 ZIP](https://github.com/kanten2/llama.cpp-inkling-rdna3/releases/tag/v0.2.3)（152 MB）を取得します。ZIP と選択した DLL の SHA-256 を固定値と照合し、llama、ggml、ggml-base、CPU に合う ggml-cpu、libomp、nvfp4_hip だけを配置します。`--skip-inkling` で nvfp4_hip を除外できます。他 GPU は実験的対応です。配布元の利用条件をご確認ください。
+- 配置先は実行ファイル横の runtime/bin です。起動時に --runtime-bin を指定するとそちらが優先されます。同一ファイルは保持し、差異があれば中止します。競合時は退避してローカル NTFS の新規フォルダーで再試行してください。`--apply --yes` で確認を省略できます。通常起動・事前確認・手動配置では外部通信を行いません。第3節の手動配置も引き続き利用できます。
+- **診断と導入** からブラウザーでも確認・配置できます。上部にはモデルと起動段階、子プロセスの専用 VRAM と GPU 容量、システム RAM、DFlash 2、直近の応答の速度・最初のテキストまでの時間・使用トークン数を表示します。会話はタブ別で、モデル切替・解放・終了は全クライアントに影響します。接続不可の表示は終了または通信断を示します。
 
 **表示言語**　初回はブラウザーの優先言語が日本語なら日本語、それ以外は英語で表示します。右上の **English** または **日本語** を押すと、会話、入力中の文章、選択モデル、生成設定を保ったまま切り替わります。回答言語は必要に応じて質問で指定してください。
 
@@ -189,7 +198,7 @@ RX 7900 XTX で生成停止後も Inkling 2 Mini がロードされたまま維�
 .\omega-hip.exe inspect-dflash .\models\Inkling-2-Mini-UD-Q4_K_M.gguf .\models\Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf
 ~~~
 
-ヘルプの先頭は `OmegaHIP v0.1.2`。検査成功時は終了コード0で `layers=`、`width=`、`block=`、`window=`、`mask=`、`tensors=`、`taps=` が表示されます。Qwen4・Qwen3.6 でこの検査は不要です。
+ヘルプの先頭は `OmegaHIP v0.2.0`。検査成功時は終了コード0で `layers=`、`width=`、`block=`、`window=`、`mask=`、`tensors=`、`taps=` が表示されます。Qwen4・Qwen3.6 でこの検査は不要です。
 
 **起動**　BAT 起動中なら次の2行は飛ばします。1行目はブラウザーを開かない自動ルーター、2行目は Qwen3.8 ペアの単体起動例です。どちらか1行だけ実行します。切り替えるときは自分で起動したサーバーを先に終了します。
 

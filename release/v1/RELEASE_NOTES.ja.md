@@ -1,6 +1,8 @@
-# OmegaHIP v0.1.2 Windows x64 版
+# OmegaHIP v0.2.0 Windows x64 版
 
 ## 今回の変更
+
+ランタイム導入は `omega-hip.exe setup --dry-run` で確認後、`setup --apply` で実行します。ローカル HIP と固定ハッシュ検証付き DLL の取得に対応しました。英日 UI でタブ間のモデル状態と性能表示を同期します。
 
 環境診断、共有用の匿名化レポート、簡易ベンチマークを追加しました。生成設定の「環境診断・ベンチマーク」から利用できます。CLI は `omega-hip.exe doctor --report` と `omega-hip.exe bench --url http://127.0.0.1:19488 --model <ID> --markdown` に対応します。
 
@@ -108,12 +110,12 @@ README のファイル名と量子化形式を確認し、各配布元の利用�
 
 ## ZIP の検証と起動
 
-**署名と検証**　この版の `omega-hip.exe` は未署名です。Windows が警告を表示する場合があります。[公式リリース](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.2) から ZIP と同名の `.sha256` を入手し、展開前に下記の手順で照合してください。入手元を確認できない場合やハッシュが一致しない場合は実行しないでください。
+**署名と検証**　この版の `omega-hip.exe` は未署名です。Windows が警告を表示する場合があります。[公式リリース](https://github.com/kanten2/OmegaHIP/releases/tag/v0.2.0) から ZIP と同名の `.sha256` を入手し、展開前に下記の手順で照合してください。入手元を確認できない場合やハッシュが一致しない場合は実行しないでください。
 
-このリリースから `omega-hip-v0.1.2-windows-x64.zip` と `omega-hip-v0.1.2-windows-x64.zip.sha256` をダウンロードします。展開前に保存先で PowerShell を開き、次を実行します。
+このリリースから `omega-hip-v0.2.0-windows-x64.zip` と `omega-hip-v0.2.0-windows-x64.zip.sha256` をダウンロードします。展開前に保存先で PowerShell を開き、次を実行します。
 
 ```powershell
-$zip = '.\omega-hip-v0.1.2-windows-x64.zip'
+$zip = '.\omega-hip-v0.2.0-windows-x64.zip'
 $expected = ((Get-Content -LiteralPath "$zip.sha256" -Raw).Trim() -split '\s+')[0]
 $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
 if ($expected -notmatch '^[0-9a-f]{64}$' -or $actual -ne $expected) {

@@ -7,6 +7,7 @@
   <title>OmegaHIP</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/assets/chat.css">
+  <script defer src="/assets/i18n.js"></script>
   <script defer src="/assets/chat.js"></script>
 </head>
 <body>
@@ -38,16 +39,23 @@
   <div class="identity"><svg><use href="#brand"/></svg>OmegaHIP</div>
   <label class="picker">
     <svg><use href="#chip"/></svg>
-    <select id="model" aria-label="モデルを選択" disabled><option value="">接続中…</option></select>
+    <select id="model" aria-label="@select_a_model" disabled><option value="">@connecting</option></select>
     <svg><use href="#chevron"/></svg>
   </label>
   <nav>
-    <button id="language" type="button" lang="en">English</button>
-    <button id="newChat" title="新規チャット" aria-label="新規チャット"><svg><use href="#plus"/></svg><span>新規チャット</span></button>
-    <button id="settings" title="生成設定" aria-label="生成設定" aria-haspopup="dialog"><svg><use href="#sliders"/></svg></button>
+    <button id="language" type="button" lang="en"></button>
+    <button id="newChat" title="@new_chat" aria-label="@new_chat"><svg><use href="#plus"/></svg><span>@new_chat</span></button>
+    <button id="settings" title="@generation_settings" aria-label="@generation_settings" aria-haspopup="dialog"><svg><use href="#sliders"/></svg></button>
   </nav>
 </header>
-<main id="scroll" tabindex="0" aria-label="チャット">
+<section id="runtimeBar">
+  <span id="runtimeState" role="status">@idle</span>
+  <span id="device"></span><span id="memory"></span><span id="draft"></span>
+  <span id="rates"></span><span id="context"></span>
+  <button type="button" id="help">@help</button>
+  <small>v0.2.0</small>
+</section>
+<main id="scroll" tabindex="0" aria-label="@chat">
   <section id="welcome">
     <svg id="wave" viewBox="0 0 760 180" aria-hidden="true" preserveAspectRatio="xMidYMid meet">
       <defs>
@@ -62,70 +70,84 @@
       </defs>
       <g stroke="url(#silk)" id="threads"></g>
     </svg>
-    <h1>何をお手伝いしましょうか？</h1>
+    <h1>@how_can_i_help</h1>
     <div class="suggestions">
-      <button data-prompt="次の文章を、読みやすく自然な日本語に整えてください。"><svg><use href="#pen"/></svg>文章を整える<svg><use href="#diagonal"/></svg></button>
-      <button data-prompt="Python で CSV ファイルを読み込んで集計するコードを書いてください。"><svg><use href="#code"/></svg>コードを書く<svg><use href="#diagonal"/></svg></button>
-      <button data-prompt="週末に気軽に始められる、新しい趣味のアイデアを5つ提案してください。"><svg><use href="#bulb"/></svg>アイデアを出す<svg><use href="#diagonal"/></svg></button>
+      <button data-prompt="@please_revise_the_following_text_for_clarity"><svg><use href="#pen"/></svg>@polish_text<svg><use href="#diagonal"/></svg></button>
+      <button data-prompt="@write_python_code_to_read_a_csv"><svg><use href="#code"/></svg>@write_code<svg><use href="#diagonal"/></svg></button>
+      <button data-prompt="@suggest_five_easy_hobbies_i_could_try"><svg><use href="#bulb"/></svg>@brainstorm<svg><use href="#diagonal"/></svg></button>
     </div>
   </section>
-  <section id="history" aria-label="会話履歴" hidden></section>
+  <section id="history" aria-label="@chat_history" hidden></section>
 </main>
 
 <footer>
-  <button id="latest" title="最新のメッセージへ" aria-label="最新のメッセージへ" hidden><svg><use href="#send"/></svg></button>
-  <div id="notice" role="alert" hidden><span></span><button id="retry">再接続</button></div>
+  <button id="latest" title="@jump_to_latest_message" aria-label="@jump_to_latest_message" hidden><svg><use href="#send"/></svg></button>
+  <div id="notice" role="alert" hidden><span></span><button id="retry">@reconnect</button></div>
   <div id="loadState" role="status" hidden></div>
   <form id="composer">
-    <textarea id="input" rows="1" placeholder="メッセージを入力…" aria-label="メッセージ" required></textarea>
+    <textarea id="input" rows="1" placeholder="@type_a_message" aria-label="@message" required></textarea>
     <div class="tools">
-      <button type="button" id="think" aria-pressed="false" title="対応モデルの思考モードを切り替え"><svg><use href="#brain"/></svg>思考モード</button>
-      <button type="button" id="parameters" title="生成設定を開く" aria-haspopup="dialog"></button>
-      <button id="submit" type="submit" aria-label="送信" title="送信" disabled><svg><use href="#send"/></svg></button>
+      <button type="button" id="think" aria-pressed="false" title="@toggle_thinking_on_supported_models"><svg><use href="#brain"/></svg>@thinking</button>
+      <button type="button" id="parameters" title="@open_generation_settings" aria-haspopup="dialog"></button>
+      <button id="submit" type="submit" aria-label="@send" title="@send" disabled><svg><use href="#send"/></svg></button>
     </div>
   </form>
   <div class="caption">
-    <span><i id="status"></i><span id="connection">接続中</span></span>
-    <span><svg><use href="#lock"/></svg>履歴はこのページ内でのみ保持</span>
-    <span>Enter で送信 · Shift + Enter で改行</span>
+    <span><i id="status"></i><span id="connection">@connecting_alt</span></span>
+    <span><svg><use href="#lock"/></svg>@history_stays_on_this_page</span>
+    <span>@enter_to_send_shift_enter_for_a</span>
   </div>
 </footer>
 
 <dialog id="drawer" aria-labelledby="settingsTitle">
   <form id="options" method="dialog">
-    <div class="row"><h2 id="settingsTitle">生成設定</h2><button type="button" id="close" aria-label="閉じる"><svg><use href="#x"/></svg></button></div>
-    <button type="button" id="openDiagnostics" aria-haspopup="dialog">環境診断・ベンチマーク</button>
-    <div class="row"><strong>サンプリング</strong><button id="greedy" type="button">Greedy · 温度 0</button></div>
-    <label class="row" for="temperature">温度 <input id="temperature" type="number" required min="0" max="2" step="any" value="0.7"></label>
-    <input id="tempRange" aria-label="温度スライダー" type="range" min="0" max="2" step=".01" value="0.7">
-    <label class="row" for="topP">Top P <input id="topP" type="number" required min="0" max="1" step="any" value="0.9"></label>
-    <input id="pRange" aria-label="Top P スライダー" type="range" min="0" max="1" step=".01" value=".9">
+    <div class="row"><h2 id="settingsTitle">@generation_settings</h2><button type="button" id="close" aria-label="@close"><svg><use href="#x"/></svg></button></div>
+    <h3>@basic</h3>
+    <div class="row"><strong>@sampling</strong><button id="greedy" type="button">@greedy_temp_0</button></div>
+    <label class="row" for="temperature">@temperature <input id="temperature" type="number" required min="0" max="2" step="any" value="0.7"></label>
+    <input id="tempRange" aria-label="@temperature_slider" type="range" min="0" max="2" step=".01" value="0.7">
+    <label class="row" for="topP">@topP <input id="topP" type="number" required min="0" max="1" step="any" value="0.9"></label>
+    <input id="pRange" aria-label="@top_p_slider" type="range" min="0" max="1" step=".01" value=".9">
     <div class="pair">
-      <label>最大生成トークン<input id="limit" type="number" min="1" step="1" max="9007199254740991" placeholder="自動（残り上限まで）"></label>
-      <label>シード<input id="seed" type="text" inputmode="numeric" placeholder="ランダム" pattern="-?[0-9]+" maxlength="20"></label>
+      <label>@max_output_tokens<input id="limit" type="number" min="1" step="1" max="9007199254740991" placeholder="@auto_remaining_limit"></label>
+      <label>@seed<input id="seed" type="text" inputmode="numeric" placeholder="@random" pattern="-?[0-9]+" maxlength="20"></label>
     </div>
-    <label>システムプロンプト<textarea id="system" rows="5" placeholder="モデルへの指示を入力"></textarea></label>
-    <label>停止文字列<textarea id="stops" rows="3" placeholder="1行に1つずつ入力"></textarea></label>
-    <div class="row actions"><button type="reset">初期値に戻す</button><button class="primary" type="submit">適用</button></div>
-    <div class="row actions"><button id="unload" type="button">モデル解放</button><button id="shutdown" type="button">OmegaHIP 終了</button></div>
+    <h3>@advanced</h3>
+    <button type="button" id="openDiagnostics" aria-haspopup="dialog">@diagnostics_benchmark</button>
+    <label>@system_prompt<textarea id="system" rows="5" placeholder="@enter_instructions_for_the_model"></textarea></label>
+    <label>@stop_sequences<textarea id="stops" rows="3" placeholder="@one_per_line"></textarea></label>
+    <div class="row actions"><button type="reset">@reset_defaults</button><button class="primary" type="submit">@apply</button></div>
+    <div class="row actions"><button id="unload" type="button">@unload_model</button><button id="shutdown" type="button">@exit_omegahip</button></div>
   </form>
 </dialog>
 <dialog id="diagnostics" aria-labelledby="diagnosticTitle">
   <form method="dialog">
-    <div class="row"><h2 id="diagnosticTitle">環境診断・ベンチマーク</h2><button id="closeDiagnostics" aria-label="閉じる"><svg><use href="#x"/></svg></button></div>
-    <div class="row"><button id="doctor" type="button">環境診断</button><button id="copyDoctor" type="button" disabled>診断レポートをコピー</button></div>
+    <div class="row"><h2 id="diagnosticTitle">@diagnostics_benchmark</h2><button id="closeDiagnostics" aria-label="@close"><svg><use href="#x"/></svg></button></div>
+    <div class="row"><button id="doctor" type="button">@run_diagnostics</button><button id="copyDoctor" type="button" disabled>@copy_diagnostic_report</button></div>
+    <section id="setup">
+      <h3>@runtime</h3>
+      <p>@setupIntro</p>
+      <label><input type="checkbox" id="skipInkling">@skip</label>
+      <div class="setupActions">
+        <button type="button" id="detectHip">@detect</button>
+        <button type="button" id="copyHip">@copyHip</button>
+        <button type="button" id="getDll">@getDll</button>
+      </div>
+      <div id="setupState" role="status"></div>
+      <a id="sdk" rel="noopener noreferrer" target="_blank" hidden>AMD HIP SDK</a>
+    </section>
     <pre id="doctorReport" hidden></pre>
-    <div class="row actions"><button id="bench" type="button" class="primary">簡易ベンチマーク実行</button><button id="cancelBench" type="button" hidden>中断</button></div>
+    <div class="row actions"><button id="bench" type="button" class="primary">@run_benchmark</button><button id="cancelBench" type="button" hidden>@cancel_alt</button></div>
     <div id="diagnosticStatus" role="status"></div>
     <pre id="benchReport" hidden></pre>
-    <button id="copyBench" type="button" hidden>結果を Markdown でコピー</button>
+    <button id="copyBench" type="button" hidden>@copy_result_as_markdown</button>
   </form>
 </dialog>
 <dialog id="editor" aria-labelledby="editTitle">
   <form id="editForm" method="dialog">
-    <h2 id="editTitle">メッセージを編集</h2>
-    <textarea id="revision" rows="7" required aria-label="編集内容"></textarea>
-    <div class="row"><button type="button" id="cancelEdit">キャンセル</button><button class="primary" type="submit" id="saveEdit">編集して送信</button></div>
+    <h2 id="editTitle">@edit_message</h2>
+    <textarea id="revision" rows="7" required aria-label="@edited_text"></textarea>
+    <div class="row"><button type="button" id="cancelEdit">@cancel</button><button class="primary" type="submit" id="saveEdit">@edit_and_send</button></div>
   </form>
 </dialog>
 <template id="icon"><svg aria-hidden="true"><use/></svg></template>

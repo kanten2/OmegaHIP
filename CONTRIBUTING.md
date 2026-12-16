@@ -37,7 +37,7 @@ The Markdown files in `release/v1/` use relative image links for the repository 
 ```powershell
 $repo = Read-Host 'Public GitHub owner/repository'
 if ($repo -notmatch '^[\w.-]+/[\w.-]+$') { throw 'Expected owner/repository' }
-$base = "https://raw.githubusercontent.com/$repo/v0.1.2/docs/images/"
+$base = "https://raw.githubusercontent.com/$repo/v0.2.0/docs/images/"
 New-Item -ItemType Directory -Force dist | Out-Null
 foreach ($name in 'RELEASE_NOTES.md', 'RELEASE_NOTES.ja.md') {
     $note = Get-Content "release/v1/$name" -Raw -Encoding utf8
@@ -52,3 +52,9 @@ Coordinate all GPU runs on a shared RX 7900 XTX using the Windows mutex `Local\I
 For performance changes, check output correctness first. Compare the same binary with the change off, on, on, off (ABBA), keeping prompts, seeds, cache state and hardware settings fixed. Report both orders together. For each task include generated tokens, before/after ms/token and tokens/s, and seconds saved or added for the entire decode. For HTTP include the measured change in seconds from submission to completion.
 
 Retain raw JSON privately. Update the public benchmark table and progress notes with sanitized results, verification details, build commands and remaining work. Document new flags or kernel build steps in both guides. Check for local paths and private model names before submitting changes.
+
+## Portable setup and UI checks
+
+Run `node tools/test_i18n.cjs` for key, placeholder and template parity. Add translations to web/i18n.js, reference them with @keys in static UI text and tr() in code, and keep model content outside translation lookup. Run `node tools/test_ui_language.cjs <exe>` for the offline two-tab and language tests. The Rust tests for managed files use a loopback fixture and the Windows system curl and tar.
+
+The optional `node tools/test_setup_ui.cjs <exe>` test requires a trusted local HIP_PATH and explicit network approval for the pinned asset. It creates an isolated portable copy under target. For hardware checks with compatible models and a verified idle GPU, use PowerShell 7 and `./tools/test-diagnostics.ps1 -Engine $exe -Models $models -Runtime $runtime`. The script holds the GPU mutex, uses an ephemeral loopback port and writes results under target. Browser tests require Chrome and Playwright.

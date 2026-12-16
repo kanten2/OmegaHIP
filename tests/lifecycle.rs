@@ -125,10 +125,15 @@ async fn diagnostics_require_local_origin_and_json(){
     let doctor=format!("{}/api/system/doctor",f.base);
     assert_eq!(f.client.get(&doctor).header("host","invalid.example").send().await.unwrap().status(),403);
     assert_eq!(f.client.get(&doctor).header("origin","https://invalid.example").send().await.unwrap().status(),403);
-    for path in ["/api/system/bench","/api/system/bench/cancel"]{
+    let status=format!("{}/api/status",f.base);
+    assert_eq!(f.client.get(&status).send().await.unwrap().json::<serde_json::Value>().await.unwrap()["state"],"idle");
+    assert_eq!(f.client.get(&status).header("host","invalid.example").send().await.unwrap().status(),403);
+    assert_eq!(f.client.get(&status).header("origin","https://invalid.example").send().await.unwrap().status(),403);
+    for path in ["/api/system/bench","/api/system/bench/cancel","/api/system/setup"]{
         assert_eq!(f.client.post(format!("{}{path}",f.base)).send().await.unwrap().status(),415);
-        assert_eq!(f.post(path).header("origin","https://invalid.example").send().await.unwrap().status(),403);
-        assert_eq!(f.post(path).header("host","invalid.example").send().await.unwrap().status(),403);
+        let post=||f.client.post(format!("{}{path}",f.base)).json(&json!({}));
+        assert_eq!(post().header("origin","https://invalid.example").send().await.unwrap().status(),403);
+        assert_eq!(post().header("host","invalid.example").send().await.unwrap().status(),403);
     }
     f.action("/api/system/shutdown").await;
     f.exited().await;

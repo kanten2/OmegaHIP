@@ -7,7 +7,7 @@
 }
 * {box-sizing:border-box}
 [hidden],.symbols {display:none!important}
-body {margin:0;height:100vh;height:100dvh;display:grid;grid-template-rows:auto minmax(0,1fr) auto}
+body {margin:0;height:100vh;height:100dvh;display:grid;grid-template-rows:auto auto minmax(0,1fr) auto}
 button,textarea,input,select {font:inherit;color:inherit}
 button,select {cursor:pointer}
 button {display:inline-flex;align-items:center;justify-content:center;gap:8px;border:1px solid transparent;border-radius:10px;background:none;padding:8px 12px;line-height:1.45;font-size:14px;transition:background .15s,color .15s,border-color .15s}
@@ -177,4 +177,25 @@ dialog input[type=range] {width:100%;accent-color:var(--accent);margin:-6px 0 4p
 @media(max-width:360px) {
   .identity {display:none}
   #parameters {max-width:100px;overflow-wrap:anywhere}
+}
+
+#runtimeBar {display:flex;align-items:center;gap:7px 16px;flex-wrap:wrap;min-width:0;padding:6px 32px;font-size:12px;color:#adbbc9;background:#15171d;border-bottom:1px solid var(--line);font-variant-numeric:tabular-nums}
+#runtimeBar span:empty {display:none}
+#runtimeState {color:#ddd;font-weight:600}
+#runtimeState[data-state=ready] {color:#8edfbd}
+#runtimeState[data-state=error],#runtimeState[data-state=offline] {color:#ffac98}
+#help {margin-left:auto;color:#bcb6ff;font-size:12px;padding:4px}
+#runtimeBar small {color:#9da4b6}
+dialog h3 {font-size:13px;margin:0;color:#bcb6ff}
+#setup {padding:14px;border:1px solid var(--line);border-radius:12px;display:grid;gap:10px;min-width:0}
+#setup p,#setupState {margin:0;color:#bec3d0;font-size:13px;overflow-wrap:anywhere;white-space:pre-wrap}
+#setup label {display:flex;align-items:center}
+#setup input[type=checkbox] {width:auto;accent-color:var(--accent)}
+.setupActions {display:flex;flex-wrap:wrap;gap:6px}
+.setupActions button {padding:7px 11px;font-size:13px}
+#sdk {color:#bcb6ff}
+@media(max-width:700px) {
+ #runtimeBar {padding:4px 12px;gap:3px 10px;font-size:11px;max-height:18dvh;overflow:auto}
+ #runtimeBar small {display:none}
+ #diagnostics .row {flex-wrap:wrap;gap:6px}
 }

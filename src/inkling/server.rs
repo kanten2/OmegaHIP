@@ -183,6 +183,9 @@ async fn chat(State(state): State<ServerState>, Json(request): Json<Request>) ->
         "chatcmpl-inkling-{}",
         NEXT_ID.fetch_add(1, Ordering::Relaxed)
     );
+    let begin=std::time::Instant::now();
+    let benchmark=request.benchmark;
+    let mut ttft=None;
     let (ready, prepared) = oneshot::channel();
     let (parts, mut receiver) = mpsc::channel(8);
     if queue
@@ -220,6 +223,10 @@ async fn chat(State(state): State<ServerState>, Json(request): Json<Request>) ->
                     rx.recv().await.map(|part| (part, rx))
                 })
                 .map(move |part| {
+                    if matches!(&part,Part::Text(s) if !s.is_empty()) && ttft.is_none(){ttft=Some(begin.elapsed().as_secs_f64()*1000.)}
+                    if let Part::Finished{count,timings,..}=&part{
+                        if !benchmark{crate::status::save(timings.to_json(prompt_count,*count),ttft,prompt_count+count)}
+                    }
                     let data = match part {
                         Part::Text(text) => chunk(
                             &id,
@@ -262,8 +269,12 @@ async fn chat(State(state): State<ServerState>, Json(request): Json<Request>) ->
     let mut content = String::new();
     while let Some(part) = receiver.recv().await {
         match part {
-            Part::Text(text) => content.push_str(&text),
+            Part::Text(text) => {
+                if !text.is_empty() && ttft.is_none(){ttft=Some(begin.elapsed().as_secs_f64()*1000.)}
+                content.push_str(&text)
+            },
             Part::Finished { reason, count, timings } => {
+                if !benchmark{crate::status::save(timings.to_json(prompt_count,count),ttft,prompt_count+count)}
                 return Json(json!({
                     "id":id,"object":"chat.completion","created":0,"model":model_id.as_ref(),
                     "choices":[{"index":0,"message":{"role":"assistant","content":content},"finish_reason":reason}],
@@ -364,6 +375,7 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         for (path, mime) in [("/", "text/html"), ("/assets/chat.css", "text/css"),
+                             ("/assets/i18n.js", "text/javascript"),
                              ("/assets/chat.js", "text/javascript")] {
             let response = client.get(format!("{base}{path}")).send().await.unwrap();
             assert_eq!(response.status(), StatusCode::OK);
@@ -962,6 +974,8 @@ async fn listen(listener: tokio::net::TcpListener, state: ServerState, open: boo
     let addr = listener.local_addr()?;
     crate::web_ui::announce(addr, open);
     let control=Arc::new(crate::control::Control::default());
+    *control.live.lock().unwrap()=crate::status::Live{state:"ready",model:state.model_id.to_string(),
+        boot:startup::snapshot(),child:None};
     let bench=crate::bench::standalone(addr,control.clone(),state.model_id.clone(),{
         let state=state.clone();
         move |body| {

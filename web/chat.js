@@ -7,75 +7,17 @@ const turns = [];
 let active = null, follow = true, editing = null;
 let settings = {temperature: 0.7, topP: 0.9, limit: "", seed: "", system: "", stops: ""};
 
-// Only UI-owned strings are registered. Never translate model IDs or chat content.
-const english = new Map(Object.entries({
-  "コピーしました":"Copied",
-  "環境診断・ベンチマーク":"Diagnostics & benchmark", "環境診断":"Run diagnostics",
-  "診断レポートをコピー":"Copy diagnostic report", "簡易ベンチマーク実行":"Run benchmark",
-  "結果を Markdown でコピー":"Copy result as Markdown", "中断":"Cancel",
-  "診断中…":"Running diagnostics…", "先にモデルを選択してください。":"Select a model first.",
-  "モデル準備・ウォームアップ・計測中…":"Preparing model, warming up and measuring…",
-  "ベンチマークを中断しました。":"Benchmark cancelled.", "完了":"Complete",
-  "実行に失敗しました。":"Operation failed.", "コピーできませんでした。":"Could not copy.",
-  "生成またはロードが終わるまでお待ちください。":"Wait for loading or generation to finish.",
-  "モデルを選択":"Select a model", "接続中…":"Connecting…", "接続中":"Connecting",
-  "新規チャット":"New chat", "生成設定":"Generation settings", "チャット":"Chat",
-  "何をお手伝いしましょうか？":"How can I help?",
-  "文章を整える":"Polish text", "コードを書く":"Write code", "アイデアを出す":"Brainstorm",
-  "次の文章を、読みやすく自然な日本語に整えてください。":"Please revise the following text for clarity and flow.",
-  "Python で CSV ファイルを読み込んで集計するコードを書いてください。":"Write Python code to read a CSV file and summarize the data.",
-  "週末に気軽に始められる、新しい趣味のアイデアを5つ提案してください。":"Suggest five easy hobbies I could try this weekend.",
-  "会話履歴":"Chat history", "最新のメッセージへ":"Jump to latest message",
-  "再接続":"Reconnect", "メッセージを入力…":"Type a message…", "メッセージ":"Message",
-  "対応モデルの思考モードを切り替え":"Toggle thinking on supported models",
-  "思考モード":"Thinking", "生成設定を開く":"Open generation settings", "送信":"Send",
-  "履歴はこのページ内でのみ保持":"History stays on this page",
-  "Enter で送信 · Shift + Enter で改行":"Enter to send · Shift + Enter for a new line",
-  "閉じる":"Close", "サンプリング":"Sampling", "Greedy · 温度 0":"Greedy · Temp 0",
-  "温度":"Temperature", "温度スライダー":"Temperature slider", "Top P スライダー":"Top P slider",
-  "最大生成トークン":"Max output tokens", "自動（残り上限まで）":"Auto (remaining limit)",
-  "シード":"Seed", "ランダム":"Random", "システムプロンプト":"System prompt",
-  "モデルへの指示を入力":"Enter instructions for the model", "停止文字列":"Stop sequences",
-  "1行に1つずつ入力":"One per line", "初期値に戻す":"Reset defaults", "適用":"Apply",
-  "メッセージを編集":"Edit message", "編集内容":"Edited text", "キャンセル":"Cancel",
-  "編集して送信":"Edit and send", "保存":"Save", "質問を編集":"Edit prompt",
-  "回答を編集":"Edit response", "再生成":"Regenerate", "編集済み":"Edited",
-  "コピー":"Copy", "コピー済み":"Copied", "手動でコピーしてください":"Please copy manually",
-  "コード":"Code", "符号付き64ビット整数を指定してください。":"Enter a signed 64-bit integer.",
-  "GPU にモデルを読み込み中…":"Loading model onto GPU…", "GPU へのロード完了":"GPU load complete",
-  "読み込みを停止しました。":"Loading stopped.",
-  "モデル解放":"Unload model", "OmegaHIP 終了":"Exit OmegaHIP",
-  "モデルを解放しました。":"Model unloaded.", "終了要求を受け付けました。":"Shutdown requested.",
-  "外部クライアントの処理も停止します。続行しますか？":"This also stops external requests. Continue?",
-  "読み込み失敗。モデルを選び直してください。":"Load failed. Select the model again.",
-  "起動を確認できませんでした。":"Could not confirm model startup.",
-  "読み込みを停止":"Cancel loading", "生成を停止":"Stop generation",
-  "応答を待っています":"Waiting for a response", "モデルを読み込み／切り替え中…":"Loading or switching models…",
-  "思考中":"Thinking", "思考過程":"Reasoning", "約 ":"≈ ",
-  "生成数 ÷ E2E の概算":"Estimated output tokens per second over the full request",
-  "サーバーで計測したデコード速度":"Server-measured decode speed",
-  "思考を除く最初の本文まで":"Time to first visible text, excluding reasoning",
-  "入力":"Input", "生成":"Output", "再利用":"Reused",
-  "OmegaHIP でモデルを選択してください":"Select a model in OmegaHIP",
-  "サーバー接続済み":"Connected", "未接続":"Disconnected",
-  "モデル一覧を取得できません。サーバーの起動を確認してください。":"Cannot fetch the model list. Check that the server is running.",
-  "生成を停止しました":"Generation stopped", "生成上限に達しました。":"Output limit reached.",
-  "本文がありません。":"No response text.", "生成に失敗しました。":"Generation failed.",
-  "サーバーとの通信が切れました。接続を確認して再生成してください。":"Connection lost. Check the server and regenerate.",
-  "応答を読み取れませんでした。再生成してください。":"Could not read the response. Try regenerating.",
-  "コンテキスト上限を超えました。入力か最大生成トークンを短くしてください。":"Context limit exceeded. Shorten the prompt or reduce max output tokens.",
-  "リクエストに失敗しました。":"Request failed.",
-  "ストリーム形式の応答を受信できませんでした。":"Expected a streaming response.",
-  "通信が途中で切れました。再生成してください。":"Stream interrupted. Try regenerating."
-}));
 const languageKey = "omegahip.ui.language";
 let language = /^ja(?:-|$)/i.test(navigator.language) ? "ja" : "en";
 try {
   const saved = localStorage.getItem(languageKey);
   if (saved === "en" || saved === "ja") language = saved;
 } catch { /* Storage may be blocked. */ }
-function tr(key) {
-  return language === "en" ? english.get(key) ?? key : key;
+function tr(key,params={}) {
+  if (!key?.startsWith("@")) return key ?? "";
+  const text = messages[language][key.slice(1)];
+  if (text == null) throw new Error(key);
+  return text.replace(/\{(\w+)\}/g, (_,name)=>params[name] ?? "—");
 }
 
 // Keep bindings on their owners so removing a turn also releases its translations.
@@ -106,12 +48,12 @@ function labelButton(button, key) {
 for (const node of document.body.querySelectorAll("*")) {
   for (const field of ["title","aria-label","placeholder","data-prompt"]) {
     const key = node.getAttribute(field);
-    if (english.has(key)) bind(node,field,key);
+    if (key?.startsWith("@")) bind(node,field,key);
   }
   for (const child of node.childNodes) {
     if (child.nodeType !== Node.TEXT_NODE) continue;
     const key = child.data.trimEnd();
-    if (english.has(key)) bind(child,"text",key,child.data.slice(key.length));
+    if (key?.startsWith("@")) bind(child,"text",key,child.data.slice(key.length));
   }
 }
 function languageControl() {
@@ -119,8 +61,8 @@ function languageControl() {
   const next = language === "ja" ? "en" : "ja";
   const button = $("language");
   button.lang = next;
-  button.textContent = next === "en" ? "English" : "日本語";
-  button.title = next === "en" ? "Switch to English" : "日本語に切り替え";
+  button.textContent = messages[next].languageName;
+  button.title = messages[next].switchLanguage;
 }
 $("language").onclick = () => {
   language = language === "ja" ? "en" : "ja";
@@ -129,6 +71,7 @@ $("language").onclick = () => {
   const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
   while (walker.nextNode()) bindings.get(walker.currentNode)?.forEach(render => render());
   parameters();
+  if (snapshot) drawStatus(snapshot);
   if (follow) scrollEnd();
 };
 languageControl();
@@ -168,12 +111,12 @@ for (let i = 0; i < 54; i++) {
 }
 
 function copyButton(text) {
-  const button = action("copy", "コピー", async () => {
+  const button = action("copy", "@copy", async () => {
     try {
       await navigator.clipboard.writeText(text);
-      setLabel(button,"コピー済み");
+      setLabel(button,"@copied_alt");
     } catch {
-      setLabel(button,"手動でコピーしてください");
+      setLabel(button,"@please_copy_manually");
     }
     setTimeout(() => button.replaceChildren(icon("copy")), 1800);
   });
@@ -203,7 +146,7 @@ function markdown(root, source) {
       while (i < lines.length && !/^\s*\x60{3}\s*$/.test(lines[i])) i++;
       const code = lines.slice(start,i).join("\n");
       const box = el("div","code"), bar = el("div","codebar"), pre = el("pre");
-      bar.append(fence[1].trim().slice(0,40) || uiText("コード"), copyButton(code));
+      bar.append(fence[1].trim().slice(0,40) || uiText("@code"), copyButton(code));
       pre.append(el("code","",code));
       box.append(bar,pre);
       fragment.append(box);
@@ -255,17 +198,17 @@ async function receive(response, handle) {
     const detail = await response.json().catch(() => null);
     const message = detail?.error?.message || response.statusText;
     const hint = response.status === 400 && /context|tokens available/i.test(message)
-      ? "コンテキスト上限を超えました。入力か最大生成トークンを短くしてください。" : "リクエストに失敗しました。";
+      ? "@context_limit_exceeded_shorten_the_prompt_or" : "@request_failed";
     throw Object.assign(new Error(hint), {detail:" (" + response.status + ") " + message});
   }
   if (!response.body || !response.headers.get("content-type")?.includes("text/event-stream"))
-    throw new Error("ストリーム形式の応答を受信できませんでした。");
+    throw new Error("@expected_a_streaming_response");
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
   let buffer = "", data = [];
   try {
     while (true) {
       const {done,value} = await reader.read();
-      if (done) throw new Error("通信が途中で切れました。再生成してください。");
+      if (done) throw new Error("@stream_interrupted_try_regenerating");
       buffer += value;
       let n;
       while ((n = buffer.indexOf("\n")) >= 0) {
@@ -277,7 +220,7 @@ async function receive(response, handle) {
         data = [];
         if (payload.trim() === "[DONE]") return;
         const frame = JSON.parse(payload);
-        if (frame.error) throw new Error(frame.error.message || "生成に失敗しました。");
+        if (frame.error) throw new Error(frame.error.message || "@generation_failed");
         handle(frame);
       }
     }
@@ -288,7 +231,7 @@ async function receive(response, handle) {
 
 function parameters() {
   $("parameters").replaceChildren(
-    el("span","",tr("温度") + " " + settings.temperature), el("span","","Top P " + settings.topP)
+    el("span","",tr("@temperature") + " " + settings.temperature), el("span","",tr("@topP")+" " + settings.topP)
   );
 }
 function openSettings() {
@@ -310,7 +253,7 @@ $("options").onsubmit = event => {
   event.preventDefault();
   const seed = $("seed").value;
   if (seed && (BigInt(seed) < -(2n**63n) || BigInt(seed) >= 2n**63n)) {
-    $("seed").setCustomValidity(tr("符号付き64ビット整数を指定してください。"));
+    $("seed").setCustomValidity(tr("@enter_a_signed_64_bit_integer"));
     $("seed").reportValidity();
     return;
   }
@@ -335,7 +278,7 @@ model.onchange = async () => {
   respondingModel = null;
   loadState.hidden = false;
   loadState.className = "busy";
-  setLabel(loadState,"GPU にモデルを読み込み中…");
+  setLabel(loadState,"@loading_model_onto_gpu");
   syncControls();
   lastActions();
   try {
@@ -346,19 +289,19 @@ model.onchange = async () => {
     const result = await response.json();
     if (controller !== active) return;
     if (!response.ok || result.model !== id || result.status !== "ready")
-      throw new Error(result.error?.message || "起動を確認できませんでした。");
+      throw new Error(result.error?.message || "@could_not_confirm_model_startup");
     respondingModel = id;
     loadState.className = "ready";
-    setLabel(loadState,"GPU へのロード完了");
+    setLabel(loadState,"@gpu_load_complete");
   } catch (error) {
     if (controller !== active) return;
     model.value = "";
     loadState.className = controller.signal.aborted ? "note" : "error";
     if (controller.signal.aborted) {
-      setLabel(loadState,"読み込みを停止しました。");
+      setLabel(loadState,"@loading_stopped");
     } else {
-      setLabel(loadState,"読み込み失敗。モデルを選び直してください。");
-      loadState.append(" ",uiText(error.message));
+      setLabel(loadState,"@load_failed_select_the_model_again");
+      loadState.append(" ",uiText(guide(error.message))," ",error.message);
     }
   } finally {
     if (controller !== active) return;
@@ -412,7 +355,7 @@ function syncControls() {
   submit.disabled = !active && (!input.value.trim() || !model.value);
   submit.classList.toggle("running", !!active);
   submit.replaceChildren(icon(active ? "square" : "send"));
-  labelButton(submit,loading ? "読み込みを停止" : active ? "生成を停止" : "送信");
+  labelButton(submit,loading ? "@cancel_loading" : active ? "@stop_generation" : "@send");
   model.disabled = (!!active && !loading) || (!preload && !model.value);
   $("newChat").disabled = loading;
   $("think").disabled = !!active || !model.value;
@@ -446,7 +389,7 @@ function addTurn(question) {
   const userActions = el("div","user-actions");
   const details = el("details"), summary = el("summary"), reasoning = el("div");
   const status = el("div","busy");
-  setLabel(status,respondingModel === model.value ? "応答を待っています" : "モデルを読み込み／切り替え中…");
+  setLabel(status,respondingModel === model.value ? "@waiting_for_a_response" : "@loading_or_switching_models");
   status.setAttribute("role","status");
   const answer = el("div","answer"), metrics = el("div","metrics"), meta = el("div","meta");
   author.append(icon("brand"),"OmegaHIP",el("span","",model.value));
@@ -461,7 +404,7 @@ function addTurn(question) {
   turn.render = () => {
     details.hidden = !turn.thought && !turn.thinking;
     if (!details.hidden) {
-      setLabel(summary,turn.thinking ? "思考中" : "思考過程");
+      setLabel(summary,turn.thinking ? "@thinking_alt" : "@reasoning");
       summary.classList.toggle("busy", !!turn.thinking);
       reasoning.textContent = turn.thought.trim();
       if (open !== !!turn.thinking) details.open = open = !!turn.thinking;
@@ -484,16 +427,16 @@ function lastActions() {
   t.userActions.replaceChildren();
   if (t.body) t.controls.append(copyButton(t.body));
   if (active) return;
-  t.userActions.append(action("pen","質問を編集",() => edit(t,false),true));
-  if (t.complete && t.body) t.controls.append(action("pen","回答を編集",() => edit(t,true)));
-  t.controls.append(action("redo","再生成",() => generate(t.question,true),true));
+  t.userActions.append(action("pen","@edit_prompt",() => edit(t,false),true));
+  if (t.complete && t.body) t.controls.append(action("pen","@edit_response",() => edit(t,true)));
+  t.controls.append(action("redo","@regenerate",() => generate(t.question,true),true));
 }
 
 function edit(turn, answer) {
   editing = {turn,answer};
-  setLabel($("editTitle"),answer ? "回答を編集" : "質問を編集");
+  setLabel($("editTitle"),answer ? "@edit_response" : "@edit_prompt");
   $("revision").value = answer ? turn.body : turn.question;
-  setLabel($("saveEdit"),answer ? "保存" : "編集して送信");
+  setLabel($("saveEdit"),answer ? "@save" : "@edit_and_send");
   $("editor").showModal();
 }
 $("cancelEdit").onclick = () => $("editor").close();
@@ -508,7 +451,7 @@ $("editForm").onsubmit = event => {
   turn.thought = "";
   turn.render();
   turn.status.hidden = true;
-  setLabel(turn.metrics,"編集済み");
+  setLabel(turn.metrics,"@edited");
   lastActions();
 };
 
@@ -523,14 +466,14 @@ function showMetrics(turn) {
   const items = turn.metrics;
   if (rate != null || (n && seconds > 0)) {
     const speed = el("b");
-    speed.append(icon("speed"),uiText(rate == null ? "約 " : "", (rate ?? n/seconds).toFixed(1) + " tok/s"));
-    bind(speed,"title",rate == null ? "生成数 ÷ E2E の概算" : "サーバーで計測したデコード速度");
+    speed.append(icon("speed"),uiText(rate == null ? "@approx" : "", (rate ?? n/seconds).toFixed(1) + " tok/s"));
+    bind(speed,"title",rate == null ? "@estimated_output_tokens_per_second_over_the" : "@server_measured_decode_speed");
     items.append(speed);
   }
   const ttft = el("span","","TTFT " + (turn.first == null ? "—" : Math.round(turn.first) + " ms"));
-  bind(ttft,"title","思考を除く最初の本文まで");
+  bind(ttft,"title","@time_to_first_visible_text_excluding_reasoning");
   items.append(ttft,el("span","","E2E " + seconds.toFixed(2) + " s"));
-  for (const [key,value] of [["入力",prompt],["生成",n],["再利用",cached]]) {
+  for (const [key,value] of [["@input",prompt],["@output",n],["@reused",cached]]) {
     if (value != null) {
       const item = el("span");
       setLabel(item,key," " + value);
@@ -566,7 +509,7 @@ async function generate(question, replace = false) {
     await receive(response, frame => {
       if (respondingModel !== model.value) {
         respondingModel = model.value;
-        setLabel(turn.status,"応答を待っています");
+        setLabel(turn.status,"@waiting_for_a_response");
       }
       if (frame.usage) turn.usage = frame.usage;
       if (frame.timings) turn.timings = frame.timings;
@@ -582,8 +525,8 @@ async function generate(question, replace = false) {
     turn.complete = !controller.signal.aborted;
   } catch (error) {
     detail = error.detail || "";
-    failure = error instanceof TypeError ? "サーバーとの通信が切れました。接続を確認して再生成してください。"
-      : error instanceof SyntaxError ? "応答を読み取れませんでした。再生成してください。" : error.message;
+    failure = error instanceof TypeError ? "@connection_lost_check_the_server_and_regenerate"
+      : error instanceof SyntaxError ? "@could_not_read_the_response_try_regenerating" : error.message;
   } finally {
     cancelAnimationFrame(frameId);
     if (active !== controller) return;
@@ -593,8 +536,8 @@ async function generate(question, replace = false) {
     update(true);
     turn.render();
     const stopped = controller.signal.aborted;
-    const note = stopped ? "生成を停止しました" : failure || (turn.finish === "length"
-      ? "生成上限に達しました。" : !turn.body.trim() ? "本文がありません。" : "");
+    const note = stopped ? "@generation_stopped" : failure || (turn.finish === "length"
+      ? "@output_limit_reached" : !turn.body.trim() ? "@no_response_text" : "");
     turn.status.hidden = !note;
     turn.status.className = failure && !stopped ? "error" : "note";
     setLabel(turn.status,note,stopped ? "" : detail);
@@ -615,11 +558,11 @@ async function manage(path) {
 function managementError(error) {
   loadState.hidden = false;
   loadState.className = "error";
-  loadState.textContent = error.message;
+  setLabel(loadState,guide(error.message)," "+error.message);
 }
 for (const [button,path] of [["unload","models/unload"],["shutdown","system/shutdown"]]) {
   $(button).onclick = async () => {
-    if (!confirm(tr($(button).textContent)+"\n"+tr("外部クライアントの処理も停止します。続行しますか？"))) return;
+    if (!confirm($(button).textContent+"\n"+tr("@this_also_stops_external_requests_continue"))) return;
     $("drawer").close();
     try {
       await manage(path);
@@ -632,11 +575,11 @@ for (const [button,path] of [["unload","models/unload"],["shutdown","system/shut
       if (preload || button==="shutdown") model.value = "";
       loadState.hidden = false;
       loadState.className = "note";
-      setLabel(loadState,button==="shutdown" ? "終了要求を受け付けました。" : "モデルを解放しました。");
+      setLabel(loadState,button==="shutdown" ? "@shutdown_requested" : "@model_unloaded");
       if (button==="shutdown") {
         preload = false;
         $("status").className = "";
-        setLabel($("connection"),"未接続");
+        setLabel($("connection"),"@disconnected");
       }
       syncControls();
     } catch (error) { managementError(error); }
@@ -671,7 +614,7 @@ $("newChat").onclick = () => {
 async function loadModels() {
   $("notice").hidden = true;
   $("status").className = "";
-  setLabel($("connection"),"接続中");
+  setLabel($("connection"),"@connecting_alt");
   try {
     const response = await fetch("/v1/models",{cache:"no-store"});
     if (!response.ok) throw new Error();
@@ -682,18 +625,18 @@ async function loadModels() {
     const options = ids.map(id => new Option(id,id));
     if (preload) {
       const placeholder = new Option("", "", true, true);
-      setLabel(placeholder,"OmegaHIP でモデルを選択してください");
+      setLabel(placeholder,"@select_a_model_in_omegahip");
       placeholder.disabled = true;
       options.unshift(placeholder);
     }
     model.replaceChildren(...options);
     $("status").className = "ready";
-    setLabel($("connection"),"サーバー接続済み");
+    setLabel($("connection"),"@connected");
   } catch {
     model.replaceChildren(new Option("",""));
-    setLabel(model.options[0],"未接続");
-    setLabel($("connection"),"未接続");
-    setLabel($("notice").firstElementChild,"モデル一覧を取得できません。サーバーの起動を確認してください。");
+    setLabel(model.options[0],"@disconnected");
+    setLabel($("connection"),"@disconnected");
+    setLabel($("notice").firstElementChild,"@cannot_fetch_the_model_list_check_that");
     $("notice").hidden = false;
   }
   syncControls();
@@ -704,18 +647,18 @@ let runningBench=false;
 $("openDiagnostics").onclick=()=>{
   $("drawer").close();
   diag.showModal();
-  setLabel(diagStatus,model.value ? "" : "先にモデルを選択してください。");
+  setLabel(diagStatus,model.value ? "" : "@select_a_model_first");
 };
-diag.oncancel=event=>{if(runningBench)event.preventDefault()};
+diag.oncancel=event=>{if($("closeDiagnostics").disabled)event.preventDefault()};
 async function runCheck(bench){
-  if(bench && !model.value)return setLabel(diagStatus,"先にモデルを選択してください。");
-  if(active)return setLabel(diagStatus,"生成またはロードが終わるまでお待ちください。");
+  if(bench && !model.value)return setLabel(diagStatus,"@select_a_model_first");
+  if(active)return setLabel(diagStatus,"@wait_for_loading_or_generation_to_finish");
   const report=$(bench?"benchReport":"doctorReport"), copy=$(bench?"copyBench":"copyDoctor");
   runningBench=bench;
-  $("doctor").disabled=$("bench").disabled=$("closeDiagnostics").disabled=true;
+  lockDialog(true);
   $("cancelBench").hidden=!bench;
   report.hidden=copy.disabled=true;
-  setLabel(diagStatus,bench?"モデル準備・ウォームアップ・計測中…":"診断中…");
+  setLabel(diagStatus,bench?"@preparing_model_warming_up_and_measuring":"@running_diagnostics");
   try{
     const r=await fetch(bench?"/api/system/bench":"/api/system/doctor",bench?{
       method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({model:model.value,tokens:64})
@@ -724,25 +667,145 @@ async function runCheck(bench){
     if(!r.ok || !result.markdown)throw new Error(result.error?.message||r.statusText);
     report.textContent=result.markdown;
     report.hidden=copy.disabled=copy.hidden=false;
-    setLabel(diagStatus,"完了");
+    setLabel(diagStatus,"@complete");
   }catch(e){
-    if(e.message==="Benchmark cancelled")setLabel(diagStatus,"ベンチマークを中断しました。");
-    else setLabel(diagStatus,"実行に失敗しました。"," "+e.message);
+    if(e.message==="Benchmark cancelled")setLabel(diagStatus,"@benchmark_cancelled");
+    else setLabel(diagStatus,guide(e.message)," "+e.message);
   }finally{
     runningBench=false;
     $("cancelBench").hidden=true;
-    $("doctor").disabled=$("bench").disabled=$("closeDiagnostics").disabled=false;
+    lockDialog(false);
   }
 }
 $("doctor").onclick=()=>runCheck(false);
 $("bench").onclick=()=>runCheck(true);
-$("cancelBench").onclick=()=>manage("system/bench/cancel").catch(()=>setLabel(diagStatus,"実行に失敗しました。"));
+$("cancelBench").onclick=()=>manage("system/bench/cancel").catch(()=>setLabel(diagStatus,"@operation_failed"));
 for(const [button,report] of [["copyBench","benchReport"],["copyDoctor","doctorReport"]]){
   $(button).onclick=async()=>{
-    try{await navigator.clipboard.writeText($(report).textContent);setLabel(diagStatus,"コピーしました");}
-    catch{setLabel(diagStatus,"コピーできませんでした。");}
+    try{await navigator.clipboard.writeText($(report).textContent);setLabel(diagStatus,"@copied");}
+    catch{setLabel(diagStatus,"@could_not_copy");}
   };
 }
+function guide(reason) {
+  if (/sha-256|archive/i.test(reason)) return "@hashError";
+  if (/download/i.test(reason)) return "@netError";
+  if (/different dll/i.test(reason)) return "@conflict";
+  if (/hip sdk/i.test(reason)) return "@sdk";
+  if (/vram|out of memory|alloc/i.test(reason)) return "@vramHint";
+  if (/shard|split|0000[12]-of/i.test(reason)) return "@shardHint";
+  if (/port .*occupied|in use/i.test(reason)) return "@portHint";
+  if (/busy|running/i.test(reason)) return "@busyHint";
+  if (/failed to fetch|offline/i.test(reason)) return "@offline";
+  if (/permission|stage files/i.test(reason)) return "@setupFail";
+  return "@dllHint";
+}
+$("help").onclick=()=>$("openDiagnostics").click();
+function lockDialog(value) {
+  for (const id of ["doctor","bench","closeDiagnostics","copyHip","getDll","detectHip","skipInkling"]) $(id).disabled=value;
+}
+async function setup(operation) {
+  lockDialog(true);
+  const note=$("setupState");
+  const local=operation!=="getDll";
+  const options={offline:local,managed_only:!local,skip_inkling:$("skipInkling").checked};
+  async function post(apply) {
+    const response=await fetch("/api/system/setup",{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({...options,apply,confirm:apply})});
+    const data=await response.json();
+    if(!response.ok) throw new Error(data.error?.message||response.statusText);
+    return data;
+  }
+  try {
+    $("sdk").hidden=true;
+    setLabel(note,"@searching");
+    const plan=await post(false);
+    if(plan.conflicts.length) return setLabel(note,"@conflict"," "+plan.conflicts.join(", "));
+    if(local&&!plan.hip_found){
+      const url=new URL(plan.sdk_url);
+      if(url.protocol==="https:" && url.hostname==="rocm.docs.amd.com"){
+        $("sdk").href=url.href;
+        $("sdk").hidden=false;
+      }
+      return setLabel(note,"@sdk");
+    }
+    if(!plan.files.length) return setLabel(note,"@setupDone");
+    const list="\n"+plan.files.join(", ");
+    setLabel(note,local?"@copyHip":"@getDll",list);
+    if(operation==="detectHip"||!confirm(tr(local?"@approveHip":"@approveNet")+list))return;
+    setLabel(note,local?"@copying":"@downloading");
+    await post(true);
+    setLabel(note,"@setupDone");
+  } catch(e) {setLabel(note,guide(e.message));}
+  finally {lockDialog(false);}
+}
+for(const id of ["detectHip","copyHip","getDll"]) $(id).onclick=()=>setup(id);
+
+const statusFetch=window.fetch.bind(window);
+let snapshot=null, misses=0, previous="";
+const phases={idle:"@idle",starting:"@starting",loading:"@loading",checking:"@checking",
+  ready:"@ready",stopping:"@stopping",error:"@error",offline:"@offline"};
+function drawStatus(s) {
+  const format=n=>Number.isFinite(n)?n.toFixed(1):"—";
+  const sys=s.system||{}, last=s.last;
+  $("runtimeState").dataset.state=s.state;
+  setLabel($("runtimeState"),phases[s.state],s.model?" · "+s.model:"");
+  $("device").textContent=s.gpu?.name||"";
+  $("memory").textContent=sys.ram_bytes?tr("@memory",{
+    used:format((s.vram_mib??NaN)/1024),total:format(s.gpu?.vram_bytes/2**30),
+    ram:format((sys.ram_bytes-sys.available_ram_bytes)/2**30),max:format(sys.ram_bytes/2**30)}):"";
+  $("draft").textContent=s.dflash2==null?"":tr(s.dflash2?"@draft":"@noDraft");
+  $("rates").textContent=last?tr("@speeds",{p:format(last.prefill),d:format(last.decode),t:format(last.ttft)}):"";
+  $("context").textContent=s.context?tr("@context",{used:last?.used||0,limit:s.context}):"";
+}
+function reconcile(s) {
+  snapshot=s;
+  drawStatus(s);
+  if(active)return;
+  const current=s.state+"|"+s.model;
+  if(current===previous)return;
+  previous=current;
+  if(s.state==="offline"){
+    model.value="";
+    $("status").className="";
+    setLabel($("connection"),"@disconnected");
+    setLabel($("notice").firstElementChild,"@offline");
+    $("notice").hidden=false;
+    model.disabled=submit.disabled=true;
+    return;
+  }
+  if(!preload)return;
+  // Assign without dispatching change. Only explicit selections request a load.
+  if(s.state==="ready"||s.state==="idle"||s.state==="error"||s.model){
+    model.value=s.state==="error"?"":s.model||"";
+    respondingModel=s.state==="ready"?s.model:null;
+    $("think").setAttribute("aria-pressed",String(thinkingByModel.get(model.value)??false));
+    if(s.state==="ready"){
+      loadState.hidden=false;
+      loadState.className="ready";
+      setLabel(loadState,"@gpu_load_complete");
+    }else if(s.state==="error"){
+      loadState.hidden=false;
+      loadState.className="error";
+      setLabel(loadState,"@dllHint");
+    }else if(loadState.className==="ready")loadState.hidden=true;
+    syncControls();
+  }
+}
+async function poll(){
+  try{
+    const response=await statusFetch("/api/status",{cache:"no-store",signal:AbortSignal.timeout(4500)});
+    if(response.status===404)return;
+    if(!response.ok)throw new Error();
+    const s=await response.json();
+    if(!Object.hasOwn(phases,s.state))return;
+    if(misses>=2)await loadModels();
+    misses=0;
+    reconcile(s);
+  }catch{
+    if(++misses>=2)reconcile({state:"offline"});
+  }
+  setTimeout(poll,700);
+}
 parameters();
-loadModels();
+loadModels().then(poll);
 

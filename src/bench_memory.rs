@@ -30,6 +30,10 @@ fn sample(counter: PDH_HCOUNTER, prefix: &[u16]) -> Option<i64> {
 }
 
 pub fn monitor(stop:mpsc::Receiver<()>) -> Option<f64> {
+    measure(Some(stop))
+}
+pub fn current()->Option<f64>{measure(None)}
+fn measure(stop:Option<mpsc::Receiver<()>>)->Option<f64>{
     let mut raw=null_mut();
     if unsafe { PdhOpenQueryW(null(),0,&mut raw) }!=0 {return None}
     let query=Query(raw);
@@ -42,6 +46,7 @@ pub fn monitor(stop:mpsc::Receiver<()>) -> Option<f64> {
         if unsafe { PdhCollectQueryData(query.0) }==0 {
             peak=peak.max(sample(counter,&prefix));
         }
+        let Some(ref stop)=stop else{break};
         if !matches!(stop.recv_timeout(Duration::from_millis(100)),Err(mpsc::RecvTimeoutError::Timeout)){break}
     }
     peak.map(|bytes|bytes as f64/1048576.)

@@ -1,6 +1,8 @@
-# OmegaHIP v0.1.2 for Windows x64
+# OmegaHIP v0.2.0 for Windows x64
 
 ## What's new
+
+Preview runtime installation with `omega-hip.exe setup --dry-run` and confirm with `setup --apply`. Use local HIP files and verified, pinned DLLs. The English and Japanese UI now synchronizes model state and runtime metrics across tabs.
 
 Open **Generation settings → Diagnostics & benchmark** for a local environment check and a reproducible short benchmark. Copy Markdown from the page or use `omega-hip.exe doctor --report` and `omega-hip.exe bench --url http://127.0.0.1:19488 --model <ID> --markdown`.
 
@@ -108,12 +110,12 @@ Match the filenames and quantizations in the README and check each provider’s 
 
 ## Verify and launch
 
-**Signature and verification.** This release of `omega-hip.exe` is unsigned. Windows may display a warning. Download the ZIP and its matching `.sha256` from the [official release](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.2). Verify the hash before extraction using the steps below. Do not run the program if you cannot confirm the source or the hash differs.
+**Signature and verification.** This release of `omega-hip.exe` is unsigned. Windows may display a warning. Download the ZIP and its matching `.sha256` from the [official release](https://github.com/kanten2/OmegaHIP/releases/tag/v0.2.0). Verify the hash before extraction using the steps below. Do not run the program if you cannot confirm the source or the hash differs.
 
-Download `omega-hip-v0.1.2-windows-x64.zip` and `omega-hip-v0.1.2-windows-x64.zip.sha256` from this release. Open PowerShell in the download folder and run the following before extracting.
+Download `omega-hip-v0.2.0-windows-x64.zip` and `omega-hip-v0.2.0-windows-x64.zip.sha256` from this release. Open PowerShell in the download folder and run the following before extracting.
 
 ```powershell
-$zip = '.\omega-hip-v0.1.2-windows-x64.zip'
+$zip = '.\omega-hip-v0.2.0-windows-x64.zip'
 $expected = ((Get-Content -LiteralPath "$zip.sha256" -Raw).Trim() -split '\s+')[0]
 $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
 if ($expected -notmatch '^[0-9a-f]{64}$' -or $actual -ne $expected) {

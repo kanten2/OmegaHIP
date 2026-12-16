@@ -45,6 +45,7 @@ class Handler(BaseHTTPRequestHandler):
         resources = {
             "/": ("text/html", (WEB/"index.html").read_bytes()),
             "/assets/chat.css": ("text/css", (WEB/"chat.css").read_bytes()),
+            "/assets/i18n.js": ("text/javascript", (WEB/"i18n.js").read_bytes()),
             "/assets/chat.js": ("text/javascript", (WEB/"chat.js").read_bytes()),
             "/test.js": ("text/javascript", (ROOT/"tools/test_web_ui.js").read_bytes()),
             "/v1/models": ("application/json", json.dumps({"data":[

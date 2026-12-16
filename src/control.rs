@@ -5,6 +5,7 @@ use std::sync::atomic::AtomicBool;
 
 #[derive(Default)]
 pub struct Control {
+    pub live:status::SharedStatus,
     pub workload: Arc<tokio::sync::RwLock<()>>,
     pub bench_cancel: watch::Sender<()>,
     diagnostics: Mutex<()>,
@@ -167,6 +168,7 @@ pub fn routes(app:Router,c:Arc<Control>,addr:SocketAddr,local:bool)->Router {
                         let task=tokio::spawn(async move {
                             owner.cancel();
                             owner.manager.lock().await.unload();
+                            *owner.live.lock().unwrap()=Default::default();
                             owner.draining.store(false,Ordering::Release);
                         });
                         if task.await.is_err(){return error(StatusCode::INTERNAL_SERVER_ERROR,"Unload failed")}
@@ -177,6 +179,9 @@ pub fn routes(app:Router,c:Arc<Control>,addr:SocketAddr,local:bool)->Router {
             }
         }));
     }
+    let admin=status::route(admin,c.clone(),addr);
+    #[cfg(windows)]
+    let admin=setup::route(admin,addr,c);
     app.merge(admin)
 }
 

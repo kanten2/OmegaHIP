@@ -1,4 +1,4 @@
-# OmegaHIP v0.1.2 · Local chat on AMD Radeon
+# OmegaHIP v0.2.0 · Local chat on AMD Radeon
 
 ![OmegaHIP for Windows x64 — Qwen4-35B-A3B at 110+ tok/s on a Radeon RX 7900 XTX with a warm cache](docs/images/OmegaHIP-social.jpg)
 
@@ -71,12 +71,21 @@ On another GPU or with less than 24 GiB of VRAM, check available memory and DLL 
 
 ## Quick Start (Built-in Web UI)
 
-**Signature and verification.** This release of `omega-hip.exe` is unsigned. Windows may display a warning. Download the ZIP and its matching `.sha256` from the [official release](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.2). Verify the hash before extraction using the instructions on the release page. Do not run the program if you cannot confirm the source or the hash differs.
+**Signature and verification.** This release of `omega-hip.exe` is unsigned. Windows may display a warning. Download the ZIP and its matching `.sha256` from the [official release](https://github.com/kanten2/OmegaHIP/releases/tag/v0.2.0). Verify the hash before extraction using the instructions on the release page. Do not run the program if you cannot confirm the source or the hash differs.
 
-1. **Extract the release.** From the repository’s Releases page, get `omega-hip-v0.1.2-windows-x64.zip` and its `.sha256` sidecar. Compare the ZIP’s SHA-256 before extracting the entire archive into a new writable folder. GitHub’s source archive has no ready-to-run executable. Install a compatible AMD driver and the Microsoft Visual C++ x64 runtime.
-2. **Add DLLs** to `runtime/bin/` using the [matrix below](#directory-layout-runtime-dlls--model-rules). The ZIP contains no external DLLs or model weights.
-3. **Add the base GGUF** to `models/`. For Qwen4, put both shards together. Drafts are optional and go beside the base file.
+1. **Extract the release.** From the repository’s Releases page, get `omega-hip-v0.2.0-windows-x64.zip` and its `.sha256` sidecar. Compare the ZIP’s SHA-256 before extracting the entire archive into a new writable folder. GitHub’s source archive has no ready-to-run executable. Install a compatible AMD driver and the Microsoft Visual C++ x64 runtime.
+2. **Prepare the DLLs.** Use `omega-hip.exe setup --dry-run` and `omega-hip.exe setup --apply` as described below or follow the manual DLL table.
+3. **Add the base GGUF** to `models/`. For Qwen4, put both shards together. Drafts are optional and go beside the base file. Run `omega-hip.exe doctor` afterwards.
 4. **Double-click `start-webui.bat`.** Select a model at [the local chat page](http://127.0.0.1:19488/), wait for **GPU load complete**, and send a message. If the browser does not open, use the printed Web UI URL. Stop generation in the page. To stop the server, press Ctrl+C in its console and answer Y if prompted.
+
+## Portable runtime setup
+
+From the extracted folder run `omega-hip.exe setup --dry-run`. Check the listed files, then run `omega-hip.exe setup --apply` and type `yes` to approve. Use a trusted local folder. Run `omega-hip.exe doctor` after adding your models. A port warning is normal if that server is already running.
+
+- `setup --detect-hip` checks the existing portable folder, HIP_PATH, ROCM_PATH, AMD/ROCm under Program Files and PATH. Point HIP_PATH to the trusted SDK or its bin directory for this shell. Use `setup --offline --apply` to copy only matching local x64 HIP DLLs. If missing, install the [AMD HIP SDK for Windows](https://rocm.docs.amd.com/projects/install-on-windows/en/latest/) manually.
+- `setup --managed-only --apply` downloads the pinned [gfx1100 v0.2.3 ZIP](https://github.com/kanten2/llama.cpp-inkling-rdna3/releases/tag/v0.2.3) from GitHub (152 MB). Windows curl and tar are required. The ZIP and each selected DLL must pass the embedded SHA-256 checks. Only llama, ggml, ggml-base, a compatible ggml-cpu, libomp and optionally nvfp4_hip are taken from that ZIP. Use `--skip-inkling` to omit nvfp4_hip. Other GPU targets are experimental. Check the upstream license terms.
+- Setup writes beside the executable in runtime/bin. A custom --runtime-bin still takes precedence when serving. Matching files are kept. For a conflict, back up the current folder and use a new writable folder on local NTFS. `--yes` skips the prompt only with `--apply`. Portable startup, dry runs and manual placement require no external requests. The manual DLL table below remains applicable.
+- **Diagnostics & setup** opens checks and confirmed installation in the browser. The top bar shows the active model and load stage, worker VRAM vs GPU capacity, system RAM, DFlash 2 and the last completed chat's speeds, first text latency and token usage. These are local worker measurements. Chat contents stay in each tab. Model switches, unloads and shutdown affect all clients. A disconnected server can also mean a lost connection.
 
 **Interface language.** The built-in chat starts in Japanese if the browser’s preferred language is Japanese and in English otherwise. Select **日本語** or **English** at the top right to switch without losing your conversation, draft, selected model or generation settings. To request a specific response language, say so in your prompt.
 
@@ -190,7 +199,7 @@ Use PowerShell in the extracted directory. Run only the commands for the files y
 .\omega-hip.exe inspect-dflash .\models\Inkling-2-Mini-UD-Q4_K_M.gguf .\models\Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf
 ~~~
 
-Help prints `OmegaHIP v0.1.2`. Each matching base/draft pair should exit with code 0 and print `layers=`, `width=`, `block=`, `window=`, `mask=`, `tensors=` and `taps=`. Skip draft inspection for Qwen4 and Qwen3.6.
+Help prints `OmegaHIP v0.2.0`. Each matching base/draft pair should exit with code 0 and print `layers=`, `width=`, `block=`, `window=`, `mask=`, `tensors=` and `taps=`. Skip draft inspection for Qwen4 and Qwen3.6.
 
 **Start one server** if the BAT is not running. The first command mirrors folder mode without opening a browser. The second is a direct example for the Qwen3.8 pair. Stop the first before running the second.
 
