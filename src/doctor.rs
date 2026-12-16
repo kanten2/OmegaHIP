@@ -1,0 +1,218 @@
+//! Diagnostics only emit fixed labels, family names and hardware values.
+//! Never put discovered file names, command lines or loader errors into a report.
+use super::*;
+use std::{path::{Path,PathBuf},process::Command};
+
+const FAMILIES:[&str;4]=["Inkling 2 Mini","Qwen3.6","Qwen3.8","Qwen4"];
+const DLLS:[&str;10]=["amdhip64_7.dll","amdhip64_6.dll","amdhip64.dll","amd_comgr.dll",
+    "rocm_kpack.dll","llama.dll","ggml.dll","ggml-base.dll","libomp.dll","nvfp4_hip.dll"];
+
+fn family(name:&str)->&'static str{
+    let lower=name.to_ascii_lowercase().replace(['-','_',' '],"");
+    FAMILIES.into_iter().find(|s|lower.starts_with(&s.to_lowercase().replace(' ',""))).unwrap_or("Other GGUF")
+}
+pub fn quant(name:&str)->&'static str{
+    let upper=name.to_ascii_uppercase();
+    ["IQ3_XXS","IQ4_XS","IQ4_NL","Q4_K_XL","Q4_K_M","Q4_K_S","Q5_K_M","Q5_K_S","Q6_K","Q8_0","Q4_0","BF16","F16"]
+        .into_iter().find(|q|upper.contains(q)).unwrap_or("unknown")
+}
+fn hardware_label(raw:&str)->String{
+    if raw.len()>120 || raw.contains("..") || !raw.chars().all(|c|c.is_ascii_alphanumeric() || " .-+()@_".contains(c)){
+        return "unknown".into()
+    }
+    raw.trim().to_owned()
+}
+pub fn system()->Value{
+    let mut v=json!({"os":std::env::consts::OS,"arch":std::env::consts::ARCH,"cpu":"unknown",
+        "ram_bytes":null,"available_ram_bytes":null});
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct Status {length:u32,load:u32,total:u64,available:u64,rest:[u64;5]}
+        #[link(name="kernel32")]
+        unsafe extern "system" {fn GlobalMemoryStatusEx(s:*mut Status)->i32;}
+        let mut s=Status{length:std::mem::size_of::<Status>() as u32,load:0,total:0,available:0,rest:[0;5]};
+        if unsafe{GlobalMemoryStatusEx(&mut s)}!=0{
+            v["ram_bytes"]=json!(s.total);v["available_ram_bytes"]=json!(s.available);
+        }
+        #[cfg(target_arch="x86_64")]
+        {
+            let mut bytes=Vec::new();
+            for leaf in 0x80000002..=0x80000004 {
+                let r=std::arch::x86_64::__cpuid(leaf);
+                for x in [r.eax,r.ebx,r.ecx,r.edx]{bytes.extend(x.to_le_bytes())}
+            }
+            v["cpu"]=json!(hardware_label(String::from_utf8_lossy(&bytes).trim_end_matches('\0')));
+        }
+    }
+    v
+}
+#[cfg(windows)]
+pub fn gpu(info:&crate::hip_core::DeviceInfo)->Value{
+    let name=hardware_label(&info.name);
+    let gfx=hardware_label(info.gcn_arch_name.split(':').next().unwrap_or(""));
+    let verified=name.contains("RX 7900 XTX") && gfx=="gfx1100" && nominal_gib(info.vram_total_bytes as u64)==24;
+    json!({"name":name,"gfx":gfx,"vram_bytes":info.vram_total_bytes,
+        "wmma_supported":info.has_wmma,"support":if verified{"verified"}else{"experimental"}})
+}
+fn probe(bin:&Path)->Value {
+    #[cfg(windows)]
+    {
+        use crate::hip_core::*;
+        let Ok(_library)=load_hip_library(bin) else{return json!({"error":"HIP DLL load failed. Install matching x64 dependencies."})};
+        let Ok(info)=select_rdna_device(&_library) else{return json!({"error":"No supported HIP device. Check Radeon driver, ROCM_DEVICE and Wave32 target."})};
+        let mut v=gpu(&info);
+        v["nvfp4_abi"]=match load_optional_nvfp4_library(bin){Ok(Some(_))=>json!(1),Ok(None)=>Value::Null,Err(_)=>json!("invalid")};
+        v
+    }
+    #[cfg(not(windows))]
+    {let _=bin;json!({"error":"Windows x64 required"})}
+}
+
+// A broken vendor DLL can terminate its host. Isolate it from the router and CLI.
+fn isolated_probe(bin:&Path)->Value{
+    #[cfg(windows)]
+    use std::os::windows::process::CommandExt;
+    let failed=||json!({"error":"HIP probe failed or timed out. Check the driver and matching runtime DLLs."});
+    let Ok(exe)=std::env::current_exe() else{return failed()};
+    let mut cmd=Command::new(exe);
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000);
+    let Ok(mut child)=cmd.args(["doctor","--probe"]).arg(bin)
+        .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn() else{return failed()};
+    let start=Instant::now();
+    while start.elapsed()<Duration::from_secs(30){
+        if let Ok(Some(_))=child.try_wait(){
+            return child.wait_with_output().ok().and_then(|out|serde_json::from_slice(&out.stdout).ok()).unwrap_or_else(failed)
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let _=child.kill();let _=child.wait();failed()
+}
+
+fn files(bin:&Path)->Value{
+    let mut dlls=json!({});
+    for key in DLLS{dlls[key]=json!(bin.join(key).is_file())}
+    dlls["ggml-cpu-*.dll"]=json!(std::fs::read_dir(bin).into_iter().flatten().flatten().any(|p|{
+        let name=p.file_name().to_string_lossy().to_ascii_lowercase();
+        p.path().is_file() && name.starts_with("ggml-cpu-") && name.ends_with(".dll")
+    }));
+    dlls
+}
+fn inventory(dir:PathBuf)->(Vec<Value>,usize){
+    let (models,missing)=crate::discovery::inventory(dir);
+    let mut found=vec![];
+    for m in models{
+        let draft=matches!(m.management,Some(Management::LocalServer{ref args,..}) if args.iter().any(|s|s=="--draft"));
+        found.push(json!({"family":family(&m.id),"quant":quant(&m.id),"draft":draft}));
+    }
+    (found,missing)
+}
+// HIP reports usable memory after driver reservations (23.98 GiB on a 24 GiB XTX).
+fn nominal_gib(bytes:u64)->u64{bytes.saturating_add(1<<29)>>30}
+fn report(dlls:Value,device:Value,models:Vec<Value>,missing:usize,ports:Value)->Value{
+    use std::fmt::Write;
+    let sys=system();
+    let version=env!("CARGO_PKG_VERSION");
+    let mut md=format!("## OmegaHIP {version} doctor\n\n");
+    let gib=|n:&Value|n.as_u64().map(|v|format!("{:.2} GiB",v as f64/1073741824.)).unwrap_or("unknown".into());
+    let txt=|v:&Value|v.as_str().unwrap_or("unknown").to_owned();
+    let _=writeln!(md,"- OS: {} {} / CPU: {}\n- RAM: {} total, {} available",
+        sys["os"].as_str().unwrap(),sys["arch"].as_str().unwrap(),txt(&sys["cpu"]),gib(&sys["ram_bytes"]),gib(&sys["available_ram_bytes"]));
+    let hip_ok=device["gfx"].is_string();
+    if !hip_ok{
+        let _=writeln!(md,"- FAIL: {}",txt(&device["error"]));
+    }else{
+        let _=writeln!(md,"- {}: {} / {} / {} / {}",if device["support"]=="verified"{"OK"}else{"WARN"},
+            txt(&device["name"]),txt(&device["gfx"]),gib(&device["vram_bytes"]),txt(&device["support"]));
+        if device["wmma_supported"]==false{md.push_str("- WARN: WMMA disabled (RDNA4).\n")}
+    }
+    let low=device["vram_bytes"].as_u64().is_some_and(|n|nominal_gib(n)<24) && !models.is_empty();
+    if low{md.push_str("- WARN: VRAM below 24 GiB. Reduce context or disable draft for large models.\n")}
+    let common=hip_ok && DLLS[..3].iter().any(|k|dlls[*k]==true)
+        && DLLS[3..9].iter().all(|k|dlls[*k]==true) && dlls["ggml-cpu-*.dll"]==true;
+    let abi=device["nvfp4_abi"].as_u64()==Some(1);
+    let _=writeln!(md,"- nvfp4 ABI: {}",device["nvfp4_abi"]);
+    md.push_str("\n| Model | Prerequisites | GGUF / DFlash 2 |\n|---|---|---|\n");
+    let mut matrix=json!({});
+    for name in FAMILIES{
+        let found:Vec<_>=models.iter().filter(|v|v["family"]==name).map(|v|format!("{} / {}",txt(&v["quant"]),if v["draft"]==true{"paired"}else{"off"})).collect();
+        let runtime_ok=common && (name!=FAMILIES[0] || abi) && device["nvfp4_abi"]!="invalid";
+        let ok=runtime_ok && !found.is_empty();
+        matrix[name]=json!({"runtime_ok":runtime_ok,"ready":ok});
+        let _=writeln!(md,"| {name} | {} | {} |",if ok{"OK"}else{"FAIL"},if found.is_empty(){"missing: add base GGUF".into()}else{found.join(", ")});
+    }
+    for m in &models{if m["family"]=="Other GGUF"{let _=writeln!(md,"- WARN: Other GGUF ({}) — check architecture.",txt(&m["quant"]));}}
+    if missing>0 {let _=writeln!(md,"- WARN: {missing} incomplete split GGUF entries. Put all shards together including 00002-of-00002.");}
+    md.push_str("\n### Runtime DLLs\n\n");
+    for (name,ok) in dlls.as_object().unwrap(){
+        let status=if *ok==true{"OK"}else if DLLS[..3].contains(&name.as_str()){"alternative"}else if name=="nvfp4_hip.dll"{"WARN (Inkling only)"}else{"FAIL"};
+        let _=writeln!(md,"- {status}: {name}");
+    }
+    if !common || !abi{md.push_str("- Install one amdhip64 DLL and matching dependencies in runtime/bin. Inkling requires nvfp4_hip ABI 1. Check --runtime-bin.\n")}
+    for (port,free) in ports.as_object().unwrap(){
+        let _=writeln!(md,"- {}: loopback port {port}",if *free==true{"OK free"}else{"WARN in use or unavailable; reuse server or change --listen"});
+    }
+    json!({"version":version,"system":sys,"gpu":device,"dlls":dlls,"models":models,"missing_shards":missing,
+        "low_vram":low,"ports_free":ports,"matrix":matrix,"markdown":md})
+}
+pub fn collect(runtime:Option<PathBuf>,models:Option<PathBuf>)->Value{
+    let root=std::env::current_exe().ok().and_then(|p|p.parent().map(Path::to_owned)).unwrap_or_default();
+    #[cfg(windows)]
+    let bin=crate::hip_core::resolve_runtime_bin(runtime.as_deref()).ok();
+    #[cfg(not(windows))]
+    let bin:Option<PathBuf>=None;
+    let device=bin.as_deref().map(isolated_probe).unwrap_or_else(||json!({"error":"HIP DLL missing. Check --runtime-bin or runtime/bin."}));
+    let dlls=files(&bin.or(runtime).unwrap_or_else(||root.join("runtime/bin")));
+    let (models,missing)=inventory(models.unwrap_or_else(||root.join("models")));
+    let mut ports=json!({});
+    for port in [19488,19486]{
+        ports[port.to_string()]=json!(std::net::TcpListener::bind(("127.0.0.1",port)).is_ok());
+    }
+    report(dlls,device,models,missing,ports)
+}
+pub fn from_server()->Value{
+    let args:Vec<_>=std::env::args_os().skip(2).collect();
+    let value=|key:&str|args.windows(2).find(|w|w[0]==key).map(|w|PathBuf::from(&w[1]));
+    let dir=value("--models-dir").or_else(||args.first().and_then(|s|Path::new(s).parent()).map(Path::to_owned));
+    collect(value("--runtime-bin"),dir)
+}
+pub fn cli()->Result<(),Box<dyn Error>>{
+    let mut args=std::env::args_os().skip(2);
+    let (mut runtime,mut models,mut json_mode,mut markdown)=(None,None,false,false);
+    while let Some(arg)=args.next(){
+        match arg.to_str(){
+            Some("--runtime-bin")=>runtime=Some(PathBuf::from(args.next().ok_or("Missing runtime directory")?)),
+            Some("--models-dir")=>models=Some(PathBuf::from(args.next().ok_or("Missing models directory")?)),
+            Some("--json")=>json_mode=true,
+            Some("--report")=>markdown=true,
+            Some("--probe")=>{println!("{}",probe(Path::new(&args.next().ok_or("Missing probe directory")?)));return Ok(())}
+            _=>return Err("doctor [--runtime-bin DIR] [--models-dir DIR] [--report | --json]".into())
+        }
+    }
+    let result=collect(runtime,models);
+    if json_mode{println!("{}",serde_json::to_string_pretty(&result)?)}else{
+        if !markdown{println!("OmegaHIP environment / OK, WARN, FAIL (prerequisites only)")}
+        print!("{}",result["markdown"].as_str().unwrap());
+    }
+    Ok(())
+}
+
+#[test]
+fn doctor_missing_shards_dll_privacy_and_low_vram(){
+    assert_eq!(nominal_gib(25_753_026_560),24);
+    let root=std::env::temp_dir().join(format!("private-host-{}",std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    for name in ["Qwen4-00001-of-00002.gguf","Inkling-2-Mini-private-user-Q4_K_M.gguf","Inkling-2-Mini-DFlash2.gguf"]{
+        std::fs::write(root.join(name),[]).unwrap();
+    }
+    let (models,missing)=inventory(root.clone());
+    let value=report(files(&root),json!({"gfx":"gfx1101","vram_bytes":16u64<<30}),models,missing,json!({}));
+    assert_eq!(value["missing_shards"],1);
+    assert_eq!(value["models"][0]["draft"],true);
+    assert_eq!(value["low_vram"],true);
+    assert_eq!(value["matrix"]["Inkling 2 Mini"]["ready"],false);
+    assert!(!value.to_string().contains("private-"));
+    assert_eq!(hardware_label(concat!("C:",r"\Users",r"\secret")),"unknown");
+    std::fs::remove_dir_all(root).unwrap();
+}

@@ -345,6 +345,7 @@ pub(crate) type Generate<'a> = dyn FnMut(Vec<u32>, usize, &mut Sampler, &mut dyn
 // Keep mapped files, GPU allocations and their borrowed views on the worker stack.
 pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, server: bool,
     boot: Instant, serve: impl FnOnce(&mut Generate<'_>)->Result<()>) -> Result<()> {
+    let headers=Instant::now();
     let files=Shards::open(paths)?;
     let m=&files.files[0];
     if m.architecture()!="qwen4exp"{return Err("expected qwen4exp".into())}
@@ -358,8 +359,12 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
     if t.dims[0]*ple.sizes.len()!=x.d || m.meta.get("qwen4exp.ple.layers")!=Some(&json!([1])){
         return Err("unsupported PLE layout".into())
     }
+    crate::startup::add("gguf_open_ms",headers.elapsed());
+    let init=Instant::now();
     let hip=QwenHip::new(&runtime,true)?;
     let (caps,_lib)=crate::hip_core::probe_device(&runtime)?;
+    crate::startup::add("hip_init_ms",init.elapsed());
+    let weights_at=Instant::now();
     let spans=super::iq3::segments(m,x.layers)?;
     let total=spans.iter().map(|s|s.1).sum::<usize>();
     if caps.wave_size!=32 || !caps.has_dp4a{
@@ -520,6 +525,7 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
         }
         Some(Snapshot::new(&hip, buffers)?)
     } else { None };
+    crate::startup::add("weight_transfer_ms",weights_at.elapsed());
     let mut calls=0usize;
     serve(&mut |mut history:Vec<u32>,count:usize,sampler:&mut Sampler,emit:&mut dyn FnMut(Option<usize>)->Result<bool>| {
     let n=history.len();

@@ -9,6 +9,15 @@ let settings = {temperature: 0.7, topP: 0.9, limit: "", seed: "", system: "", st
 
 // Only UI-owned strings are registered. Never translate model IDs or chat content.
 const english = new Map(Object.entries({
+  "コピーしました":"Copied",
+  "環境診断・ベンチマーク":"Diagnostics & benchmark", "環境診断":"Run diagnostics",
+  "診断レポートをコピー":"Copy diagnostic report", "簡易ベンチマーク実行":"Run benchmark",
+  "結果を Markdown でコピー":"Copy result as Markdown", "中断":"Cancel",
+  "診断中…":"Running diagnostics…", "先にモデルを選択してください。":"Select a model first.",
+  "モデル準備・ウォームアップ・計測中…":"Preparing model, warming up and measuring…",
+  "ベンチマークを中断しました。":"Benchmark cancelled.", "完了":"Complete",
+  "実行に失敗しました。":"Operation failed.", "コピーできませんでした。":"Could not copy.",
+  "生成またはロードが終わるまでお待ちください。":"Wait for loading or generation to finish.",
   "モデルを選択":"Select a model", "接続中…":"Connecting…", "接続中":"Connecting",
   "新規チャット":"New chat", "生成設定":"Generation settings", "チャット":"Chat",
   "何をお手伝いしましょうか？":"How can I help?",
@@ -690,6 +699,50 @@ async function loadModels() {
   syncControls();
 }
 $("retry").onclick = loadModels;
+const diag=$("diagnostics"), diagStatus=$("diagnosticStatus");
+let runningBench=false;
+$("openDiagnostics").onclick=()=>{
+  $("drawer").close();
+  diag.showModal();
+  setLabel(diagStatus,model.value ? "" : "先にモデルを選択してください。");
+};
+diag.oncancel=event=>{if(runningBench)event.preventDefault()};
+async function runCheck(bench){
+  if(bench && !model.value)return setLabel(diagStatus,"先にモデルを選択してください。");
+  if(active)return setLabel(diagStatus,"生成またはロードが終わるまでお待ちください。");
+  const report=$(bench?"benchReport":"doctorReport"), copy=$(bench?"copyBench":"copyDoctor");
+  runningBench=bench;
+  $("doctor").disabled=$("bench").disabled=$("closeDiagnostics").disabled=true;
+  $("cancelBench").hidden=!bench;
+  report.hidden=copy.disabled=true;
+  setLabel(diagStatus,bench?"モデル準備・ウォームアップ・計測中…":"診断中…");
+  try{
+    const r=await fetch(bench?"/api/system/bench":"/api/system/doctor",bench?{
+      method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({model:model.value,tokens:64})
+    }:{cache:"no-store"});
+    const result=await r.json();
+    if(!r.ok || !result.markdown)throw new Error(result.error?.message||r.statusText);
+    report.textContent=result.markdown;
+    report.hidden=copy.disabled=copy.hidden=false;
+    setLabel(diagStatus,"完了");
+  }catch(e){
+    if(e.message==="Benchmark cancelled")setLabel(diagStatus,"ベンチマークを中断しました。");
+    else setLabel(diagStatus,"実行に失敗しました。"," "+e.message);
+  }finally{
+    runningBench=false;
+    $("cancelBench").hidden=true;
+    $("doctor").disabled=$("bench").disabled=$("closeDiagnostics").disabled=false;
+  }
+}
+$("doctor").onclick=()=>runCheck(false);
+$("bench").onclick=()=>runCheck(true);
+$("cancelBench").onclick=()=>manage("system/bench/cancel").catch(()=>setLabel(diagStatus,"実行に失敗しました。"));
+for(const [button,report] of [["copyBench","benchReport"],["copyDoctor","doctorReport"]]){
+  $(button).onclick=async()=>{
+    try{await navigator.clipboard.writeText($(report).textContent);setLabel(diagStatus,"コピーしました");}
+    catch{setLabel(diagStatus,"コピーできませんでした。");}
+  };
+}
 parameters();
 loadModels();
 

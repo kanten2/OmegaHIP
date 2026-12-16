@@ -440,10 +440,12 @@ impl Qwen35Engine {
         }
         let d = Dims::from_gguf(&m)?;
         if dense { validate_dense(&m,&d)?; }
-        let hip = QwenHip::new(runtime_bin,dense)?;
+        crate::startup::add("gguf_open_ms",t0.elapsed());
+        let hip = crate::startup::timed("hip_init_ms",||QwenHip::new(runtime_bin,dense))?;
+        let weight_start=Instant::now();
         let (path, region_start, region_len) = m.trunk_region_source(d.n_layer)?;
         crate::autoconfig::budget(m.architecture(), hip.api.free_at_load, region_len, context, true, false)?;
-        let weights = hip.upload_file_region(path, region_start, region_len)?;
+        let weights = crate::startup::timed("main_upload_ms",||hip.upload_file_region(path, region_start, region_len))?;
         let base = weights.ptr();
         let dev = |name: &str| -> Result<*mut c_void> {
             let t = m.info(name)?;
@@ -561,6 +563,7 @@ impl Qwen35Engine {
         let out_host = hip.pinned(0i32)?;
         let active = Qwen35State::new(&hip, &d, context)?;
         hip.sync()?;
+        crate::startup::add("weight_transfer_ms",weight_start.elapsed());
         let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
         eprintln!(
             "QWEN35 loaded layers={} (delta={} attn={}) resident_weights={:.3} GiB ctx={} load_ms={:.1}",

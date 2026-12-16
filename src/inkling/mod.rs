@@ -1378,6 +1378,7 @@ impl Engine {
         let t0 = std::time::Instant::now();
         let model = Model::open(model_path)?;
         let t_gguf = t0.elapsed();
+        crate::startup::add("gguf_open_ms",t_gguf);
         for (k, n) in [
             ("block_count", 24),
             ("embedding_length", 2304),
@@ -1434,6 +1435,7 @@ impl Engine {
         let t_math0 = std::time::Instant::now();
         let mut math = Math::load(bin, use_hip, mmvq_graph_order)?;
         let t_math = t_math0.elapsed();
+        crate::startup::add("hip_init_ms",t_math);
         let t_preload0 = std::time::Instant::now();
         if let Some(gpu) = &mut math.gpu {
             match std::env::var_os("INKLING_RESIDENT_WEIGHTS").as_deref() {
@@ -1468,6 +1470,7 @@ impl Engine {
                 if !supported { gpu.decode_attention = None; }
             }
         }
+        crate::startup::add("weight_transfer_ms",t_preload0.elapsed());
         if timing {
             eprintln!("STARTUP_ENGINE gguf_ms={:.2} math_ms={:.2} preload_ms={:.2} total_ms={:.2}",
                 t_gguf.as_secs_f64() * 1000.0, t_math.as_secs_f64() * 1000.0,

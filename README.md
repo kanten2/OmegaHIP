@@ -1,4 +1,4 @@
-# OmegaHIP v0.1.1 · Local chat on AMD Radeon
+# OmegaHIP v0.1.2 · Local chat on AMD Radeon
 
 ![OmegaHIP for Windows x64 — Qwen4-35B-A3B at 110+ tok/s on a Radeon RX 7900 XTX with a warm cache](docs/images/OmegaHIP-social.jpg)
 
@@ -71,9 +71,9 @@ On another GPU or with less than 24 GiB of VRAM, check available memory and DLL 
 
 ## Quick Start (Built-in Web UI)
 
-**Signature and verification.** This release of `omega-hip.exe` is unsigned. Windows may display a warning. Download the ZIP and its matching `.sha256` from the [official release](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.1). Verify the hash before extraction using the instructions on the release page. Do not run the program if you cannot confirm the source or the hash differs.
+**Signature and verification.** This release of `omega-hip.exe` is unsigned. Windows may display a warning. Download the ZIP and its matching `.sha256` from the [official release](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.2). Verify the hash before extraction using the instructions on the release page. Do not run the program if you cannot confirm the source or the hash differs.
 
-1. **Extract the release.** From the repository’s Releases page, get `omega-hip-v0.1.1-windows-x64.zip` and its `.sha256` sidecar. Compare the ZIP’s SHA-256 before extracting the entire archive into a new writable folder. GitHub’s source archive has no ready-to-run executable. Install a compatible AMD driver and the Microsoft Visual C++ x64 runtime.
+1. **Extract the release.** From the repository’s Releases page, get `omega-hip-v0.1.2-windows-x64.zip` and its `.sha256` sidecar. Compare the ZIP’s SHA-256 before extracting the entire archive into a new writable folder. GitHub’s source archive has no ready-to-run executable. Install a compatible AMD driver and the Microsoft Visual C++ x64 runtime.
 2. **Add DLLs** to `runtime/bin/` using the [matrix below](#directory-layout-runtime-dlls--model-rules). The ZIP contains no external DLLs or model weights.
 3. **Add the base GGUF** to `models/`. For Qwen4, put both shards together. Drafts are optional and go beside the base file.
 4. **Double-click `start-webui.bat`.** Select a model at [the local chat page](http://127.0.0.1:19488/), wait for **GPU load complete**, and send a message. If the browser does not open, use the printed Web UI URL. Stop generation in the page. To stop the server, press Ctrl+C in its console and answer Y if prompted.
@@ -90,9 +90,19 @@ Only the manual language choice is saved in `localStorage`. It takes precedence 
 
 Choose one launch method at a time. The router waits for active generation, releases the previous local model and starts the next on a private loopback port. Switching keeps the conversation. Start a new chat to avoid resending it.
 
-## Process controls in v0.1.1
+## Diagnostics and quick benchmark
 
-On an RX 7900 XTX, stopping a streamed reply kept Inkling 2 Mini loaded. Unloading freed all dedicated memory attributed to OmegaHIP. We then switched from Qwen3.8 to Inkling and back. Web UI exit, Ctrl+C and CLI shutdown each released the listening port. See the [release notes](release/v1/RELEASE_NOTES.md) for the router timings.
+Run `omega-hip.exe doctor` before startup. The default model directory is models beside the executable. For a custom layout add `--models-dir <folder> --runtime-bin <folder>`. DLL resolution follows the server order below. OK checks prerequisites including filenames and HIP. Load a model to verify actual weights and fit. WARN flags experimental devices, memory pressure, missing shards or occupied ports. Check missing files and driver compatibility for FAIL.
+
+Use `omega-hip.exe doctor --report` for Markdown or `--json` for automation. Open **Generation settings → Diagnostics & benchmark** to view or copy reports. Reports use standard family labels and omit custom filenames and paths. Review the hardware details before sharing.
+
+Start a server, select an ID from its list and click **Run benchmark**. Alternatively run `omega-hip.exe bench --url http://127.0.0.1:19488 --model "<id>" --tokens 64 --markdown`. Use port 19486 for the default CLI router. JSON and cancellation are supported.
+
+Protocol count-v1 uses a four-token warm-up limit and a fixed temperature-zero request capped at 64–128 tokens. Startup describes the resident worker. TTFT ends at the first nonempty text delta. E2E covers the measured stream inside the server and excludes loading and warm-up. Compare cache_n, generated and decode_tokens separately. Peak VRAM samples worker dedicated memory about every 100 ms. Unavailable values show n/a.
+
+## Process controls
+
+On an RX 7900 XTX, stopping a streamed reply kept Inkling 2 Mini loaded. Unloading freed all dedicated memory attributed to OmegaHIP. We then switched from Qwen3.8 to Inkling and back. Web UI exit, Ctrl+C and CLI shutdown each released the listening port. These lifecycle checks were introduced in v0.1.1.
 
 
 The performance figures are from earlier builds. Check the installed version with `omega-hip.exe --help`.
@@ -180,7 +190,7 @@ Use PowerShell in the extracted directory. Run only the commands for the files y
 .\omega-hip.exe inspect-dflash .\models\Inkling-2-Mini-UD-Q4_K_M.gguf .\models\Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf
 ~~~
 
-Help prints `OmegaHIP v0.1.1`. Each matching base/draft pair should exit with code 0 and print `layers=`, `width=`, `block=`, `window=`, `mask=`, `tensors=` and `taps=`. Skip draft inspection for Qwen4 and Qwen3.6.
+Help prints `OmegaHIP v0.1.2`. Each matching base/draft pair should exit with code 0 and print `layers=`, `width=`, `block=`, `window=`, `mask=`, `tensors=` and `taps=`. Skip draft inspection for Qwen4 and Qwen3.6.
 
 **Start one server** if the BAT is not running. The first command mirrors folder mode without opening a browser. The second is a direct example for the Qwen3.8 pair. Stop the first before running the second.
 

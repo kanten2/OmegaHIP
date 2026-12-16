@@ -149,6 +149,7 @@ impl Manager {
     async fn switch(&mut self, app: &App, id: &str) -> Result<String, String> {
         let started = std::time::Instant::now();
         let mut timings = None;
+        let mut startup=Value::Null;
         let model = app.models.iter().find(|m| m.id == id).ok_or("Unknown model")?;
         if let Some(server) = &mut self.local {
             if server.model != id || server.child.try_wait().map_err(|e| e.to_string())?.is_some() {
@@ -221,6 +222,7 @@ impl Manager {
                     }
                     if let Ok(value) = read(app, format!("{}/health", base.trim_end_matches('/').trim_end_matches("/v1"))).await {
                         if value["status"] == "ok" {
+                            startup=value["startup"].clone();
                             break;
                         }
                     }
@@ -235,7 +237,7 @@ impl Manager {
         }
         if let Some(spawn) = timings {
             if let Some(server) = &mut self.local { server.ready = true; }
-            eprintln!("{}", json!({"event":"model_ready","model":id,
+            eprintln!("{}", json!({"event":"model_ready","model":id,"startup":startup,
                 "stop_prev_ms":stopped.as_millis(),
                 "spawn_to_ready_ms":ready.duration_since(spawn).as_millis(),
                 "total_switch_ms":started.elapsed().as_millis()}));

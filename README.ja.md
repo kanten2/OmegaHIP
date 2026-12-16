@@ -1,4 +1,4 @@
-# OmegaHIP v0.1.1｜Radeon でローカルチャット
+# OmegaHIP v0.1.2｜Radeon でローカルチャット
 
 ![OmegaHIP Windows x64 版 — Radeon RX 7900 XTX で Qwen4-35B-A3B が 110 tok/s 超（キャッシュ再利用時）](docs/images/OmegaHIP-social.jpg)
 
@@ -71,9 +71,9 @@ Qwen4 と Qwen3.6 は 35B-A3B、Qwen3.8 は 27B、Inkling は 2 Mini です。Qw
 
 ## 1. 内蔵 Web UI で始める
 
-**署名と検証**　この版の `omega-hip.exe` は未署名です。Windows が警告を表示する場合があります。[公式リリース](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.1) から ZIP と同名の `.sha256` を入手し、展開前にリリースページの手順で照合してください。入手元を確認できない場合やハッシュが一致しない場合は実行しないでください。
+**署名と検証**　この版の `omega-hip.exe` は未署名です。Windows が警告を表示する場合があります。[公式リリース](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.2) から ZIP と同名の `.sha256` を入手し、展開前にリリースページの手順で照合してください。入手元を確認できない場合やハッシュが一致しない場合は実行しないでください。
 
-1. **ZIP を展開します。** GitHub Releases の `omega-hip-v0.1.1-windows-x64.zip` と同名の `.sha256` を取得し、SHA-256 を照合してから新しい書き込み可能なフォルダーに全展開します。ソース ZIP に実行ファイルはありません。対応する AMD ドライバーと Microsoft Visual C++ x64 ランタイムを用意します。
+1. **ZIP を展開します。** GitHub Releases の `omega-hip-v0.1.2-windows-x64.zip` と同名の `.sha256` を取得し、SHA-256 を照合してから新しい書き込み可能なフォルダーに全展開します。ソース ZIP に実行ファイルはありません。対応する AMD ドライバーと Microsoft Visual C++ x64 ランタイムを用意します。
 2. **DLL を `runtime/bin/` 直下に置きます。** 第3節の表で、使いたいモデルに必要なものを確認します。外部 DLL とモデルは同梱していません。
 3. **本体 GGUF を `models/` に置きます。** 最初は1機種で十分です。Qwen4 は2分割の両方が必要です。任意のドラフトは対応する本体と同じ場所に置きます。
 4. **`start-webui.bat` をダブルクリックします。** [内蔵チャット](http://127.0.0.1:19488/) でモデルを選び、「GPU へのロード完了」が表示されたら質問します。ブラウザーが開かない場合はコンソールの Web UI URL を開いてください。生成だけを中断するには画面の「停止」、サーバーの終了はコンソールで Ctrl+C を押します。確認が出たら Y を入力します。
@@ -90,9 +90,19 @@ Qwen4 と Qwen3.6 は 35B-A3B、Qwen3.8 は 27B、Inkling は 2 Mini です。Qw
 
 同じポートで二重に起動しないでください。自動ルーターは生成中の処理が終わってから前のモデルを解放し、別のモデルを子サーバーの空きポートで起動します。切り替えても会話が残ります。履歴を送らない場合は新規チャットを開始します。
 
-## v0.1.1 の停止と解放
+## 環境診断と簡易ベンチマーク
 
-RX 7900 XTX で生成停止後も Inkling 2 Mini がロードされたまま維持され、モデル解放後は OmegaHIP の専用メモリが 0 バイトに戻ることを確認しました。その後 Qwen3.8 と Inkling を往復し、Web UI、Ctrl+C、CLI の各終了方法でポートを再利用できました。[リリースノート](release/v1/RELEASE_NOTES.ja.md) に切替時間を掲載しています。
+起動前に `omega-hip.exe doctor` を実行します。既定では実行ファイル横の models を調べます。別配置なら `--models-dir <フォルダー> --runtime-bin <フォルダー>` を追加します。DLL は下記のサーバーと同じ順で探索します。OK はファイル名・依存 DLL・HIP の前提確認です。重みの完全性やメモリへの収容は実際のロードで確認してください。WARN は未検証 GPU、VRAM、分割不足、ポート使用中などを示します。FAIL は表示された不足項目を確認してください。
+
+共有には `omega-hip.exe doctor --report`、自動処理には `--json` を使います。内蔵 UI は「生成設定 → 環境診断・ベンチマーク」で表示・コピーできます。共有用のモデル名は標準の系列名に限定し、独自のファイル名やパスを省きます。投稿前に機器構成を確認してください。
+
+サーバーを起動して一覧の ID を選択し、「簡易ベンチマーク実行」を押します。CLI は `omega-hip.exe bench --url http://127.0.0.1:19488 --model "<ID>" --tokens 64 --markdown`。CLI ルーターの既定ポートは 19486。`--json` も使えます。実行中は中断できます。
+
+計測条件は count-v1、ウォームアップ上限 4、温度 0、固定プロンプト、生成上限 64～128。起動時間は常駐プロセスの起動時の値です。TTFT は最初の非空テキスト、E2E は計測要求から完了までのサーバー内時間です。ウォームアップとロードは除外します。キャッシュ再利用分は cache_n、生成総数は generated、デコード区間の個数は decode_tokens で確認できます。専用 VRAM はワーカーの約 100 ms 間隔の標本最大値です。取得できない値は n/a と表示します。
+
+## 停止と解放
+
+RX 7900 XTX で生成停止後も Inkling 2 Mini がロードされたまま維持され、モデル解放後は OmegaHIP の専用メモリが 0 バイトに戻ることを確認しました。その後 Qwen3.8 と Inkling を往復し、Web UI、Ctrl+C、CLI の各終了方法でポートを再利用できました。これは v0.1.1 の検証結果です。
 
 掲載の性能値は従来版の測定結果です。起動前に `omega-hip.exe --help` で版を確認します。
 
@@ -179,7 +189,7 @@ RX 7900 XTX で生成停止後も Inkling 2 Mini がロードされたまま維�
 .\omega-hip.exe inspect-dflash .\models\Inkling-2-Mini-UD-Q4_K_M.gguf .\models\Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf
 ~~~
 
-ヘルプの先頭は `OmegaHIP v0.1.1`。検査成功時は終了コード0で `layers=`、`width=`、`block=`、`window=`、`mask=`、`tensors=`、`taps=` が表示されます。Qwen4・Qwen3.6 でこの検査は不要です。
+ヘルプの先頭は `OmegaHIP v0.1.2`。検査成功時は終了コード0で `layers=`、`width=`、`block=`、`window=`、`mask=`、`tensors=`、`taps=` が表示されます。Qwen4・Qwen3.6 でこの検査は不要です。
 
 **起動**　BAT 起動中なら次の2行は飛ばします。1行目はブラウザーを開かない自動ルーター、2行目は Qwen3.8 ペアの単体起動例です。どちらか1行だけ実行します。切り替えるときは自分で起動したサーバーを先に終了します。
 

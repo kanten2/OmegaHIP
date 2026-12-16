@@ -29,6 +29,21 @@ function Get-InklingGpuState {
     $memory=@(Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUProcessMemory -ErrorAction Stop)
     $engines=@(Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine -ErrorAction Stop)
     if(!$memory.Count -or !$engines.Count){throw 'GPU counters unavailable'}
+    # A worker can start between the process snapshot and the counter reads.
+    # Only attribute a new PID if its live ancestry leads back to the runner.
+    if($Runner) {
+        $later=@(Get-CimInstance Win32_Process -ErrorAction Stop)
+        do {
+            $old=$own.Count
+            foreach($p in $later) {
+                $id=[int]$p.ProcessId
+                if(!$byId.ContainsKey($id) -and $own.ContainsKey([int]$p.ParentProcessId)) {
+                    $own[$id]=$true
+                    $byId[$id]=$p
+                }
+            }
+        } while($old -ne $own.Count)
+    }
     $owners=@()
     foreach($entry in @($memory | Where-Object DedicatedUsage -gt 0)+@($engines | Where-Object UtilizationPercentage -gt 0)) {
         if($entry.Name -notmatch 'pid_(\d+)_'){continue}

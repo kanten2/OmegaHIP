@@ -1,23 +1,10 @@
-# OmegaHIP v0.1.1 Windows x64 版
+# OmegaHIP v0.1.2 Windows x64 版
 
 ## 今回の変更
 
-入力欄の停止ボタンで回答だけを中断できます。**生成設定** の「モデル解放」はルーターを維持して GPU メモリを解放し、「OmegaHIP 終了」はサーバーも停止します。どちらも確認画面が表示され、外部クライアントにも影響します。タブを閉じても Open WebUI から利用できます。単体 `serve` のモデルは終了時に解放されます。
+環境診断、共有用の匿名化レポート、簡易ベンチマークを追加しました。生成設定の「環境診断・ベンチマーク」から利用できます。CLI は `omega-hip.exe doctor --report` と `omega-hip.exe bench --url http://127.0.0.1:19488 --model <ID> --markdown` に対応します。
 
-ロード途中のキャンセルと別モデルの選択に対応しました。親が異常終了しても Windows Job Object が子を回収します。二重起動時は使用中の URL を表示します。Ctrl+C または `omega-hip.exe stop --port 19488` でも終了できます。CLI ルーターの既定は 19486 です。
-
-旧子の終了、新しい子の起動からヘルスチェックまで、切替全体の所要時間をミリ秒で記録します。Rust パニック時は書き込み可能なら `logs/` にバックトレースを保存します。下記の性能図は従来版の測定結果で、今回の推論カーネルに変更はありません。
-
-### RX 7900 XTX での確認結果
-
-回答の生成を中断しても同じ Inkling プロセスが残り、解放操作で OmegaHIP の専用 VRAM 使用量が 21.67 GiB から 0 バイトに戻りました。Web UI、Ctrl+C、CLI の各終了方法で終了コード 0 とポートの再利用を確認しました。
-
-| 直接切替 | 旧子の終了 | 起動からヘルスチェック成功 | 合計 |
-|---|---:|---:|---:|
-| Qwen3.8 → Inkling 2 Mini | 277 ms | 5,775 ms | 6,053 ms |
-| Inkling 2 Mini → Qwen3.8 | 282 ms | 10,275 ms | 10,558 ms |
-
-各方向 1 回の実測です。合計はモデル ID の照合を含み、キュー待ちを除きます。今回の差は主に新しい子の起動からヘルスチェック成功までに生じました。HIP 初期化・重み転送・ドラフト準備の個別時間は未計測です。
+子サーバーの HIP 初期化、GGUF・語彙読込、本体転送、ドラフト準備を起動ログと `/health` に追加しました。下記の性能図は従来版の記録です。推論カーネルと既定ポートは維持しています。
 
 GGUF モデルをローカルで実行できます。内蔵チャット、自動ルーター、OpenAI 互換チャット API を利用できます。配布 ZIP には実行ファイルと起動スクリプトが含まれ、Rust や Python の導入は不要です。
 
@@ -121,12 +108,12 @@ README のファイル名と量子化形式を確認し、各配布元の利用�
 
 ## ZIP の検証と起動
 
-**署名と検証**　この版の `omega-hip.exe` は未署名です。Windows が警告を表示する場合があります。[公式リリース](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.1) から ZIP と同名の `.sha256` を入手し、展開前に下記の手順で照合してください。入手元を確認できない場合やハッシュが一致しない場合は実行しないでください。
+**署名と検証**　この版の `omega-hip.exe` は未署名です。Windows が警告を表示する場合があります。[公式リリース](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.2) から ZIP と同名の `.sha256` を入手し、展開前に下記の手順で照合してください。入手元を確認できない場合やハッシュが一致しない場合は実行しないでください。
 
-このリリースから `omega-hip-v0.1.1-windows-x64.zip` と `omega-hip-v0.1.1-windows-x64.zip.sha256` をダウンロードします。展開前に保存先で PowerShell を開き、次を実行します。
+このリリースから `omega-hip-v0.1.2-windows-x64.zip` と `omega-hip-v0.1.2-windows-x64.zip.sha256` をダウンロードします。展開前に保存先で PowerShell を開き、次を実行します。
 
 ```powershell
-$zip = '.\omega-hip-v0.1.1-windows-x64.zip'
+$zip = '.\omega-hip-v0.1.2-windows-x64.zip'
 $expected = ((Get-Content -LiteralPath "$zip.sha256" -Raw).Trim() -split '\s+')[0]
 $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
 if ($expected -notmatch '^[0-9a-f]{64}$' -or $actual -ne $expected) {

@@ -2351,6 +2351,7 @@ impl Runtime {
             _ => return Err("INKLING_GPU_ROUTE must be 0 or 1".into()),
         }
         let t_mods = t0.elapsed();
+        crate::startup::add("module_ms",t_mods);
         let t_alloc0 = std::time::Instant::now();
         let bank = self.allocate(payload.len())?;
         let t_alloc = t_alloc0.elapsed();

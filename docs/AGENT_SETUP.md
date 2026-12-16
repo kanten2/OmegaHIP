@@ -6,7 +6,7 @@ The built-in UI defaults to Japanese for Japanese browser locales and English ot
 
 ## Before downloading
 
-1. Confirm the repository, tag and destination. Prefer its Windows x64 release over a source build. For v0.1.1 look for `omega-hip-v0.1.1-windows-x64.zip` and `omega-hip-v0.1.1-windows-x64.zip.sha256`. Compare the ZIP hash with the first field of the sidecar. Stop on mismatch. If assets are missing, check for a user-provided local copy and report what is missing. Do not substitute an unrelated binary.
+1. Confirm the repository, tag and destination. Prefer its Windows x64 release over a source build. For v0.1.2 look for `omega-hip-v0.1.2-windows-x64.zip` and `omega-hip-v0.1.2-windows-x64.zip.sha256`. Compare the ZIP hash with the first field of the sidecar. Stop on mismatch. If assets are missing, check for a user-provided local copy and report what is missing. Do not substitute an unrelated binary.
 2. Check the Radeon model, dedicated VRAM, RAM, Windows driver and free space. First locate the user's existing weights. Before large downloads confirm model, quantization, source, license, destination and total size including all shards, optional drafts and temporary copies. Do not silently download every model or overwrite existing files.
 3. Inspect and extract the archive into a new directory. Look for trusted HIP installations via HIP_PATH, AMD ROCm version folders under Program Files and PATH. These are agent search hints. OmegaHIP does not use HIP_PATH for DLL discovery. Use a matched set from the README. The file-drop launcher requires runtime/bin next to the executable.
 4. Never stop another inference process, reclaim a busy GPU, change firewall rules or enable Docker features without authorization. Follow applicable GPU coordination rules. If GPU availability cannot be verified, perform only offline checks and report what remains. If 19488 is occupied, use a verified free loopback port with `--listen`. Do not mistake another listener for your server.
@@ -31,7 +31,13 @@ Before downloading weights, identify the actual GPU and HIP target. For a differ
 - Dropping a file uses case-insensitive PowerShell matching. It rejects names containing `draft` or `dflash` and excludes later shards. Pairing requires the base to match `^(Inkling[-_. ]?2[-_. ]?Mini|Qwen3\.8[-_. ]27B)\b`. A sibling must start with the same matched prefix followed by a word boundary, then match `.*dflash[-_. ]?2\b`. The first candidate by Sort-Object Name wins. A recognized Inkling base without a candidate disables speculation.
 - In direct CLI mode pass `--draft` for deterministic selection. Qwen3.8 does not search siblings. Inkling Auto-Config uses the explicit path first, then INKLING_SPEC_DRAFT_GGUF. Unless INKLING_SPEC_DFLASH2 is 0, it can fall back to the first sibling GGUF containing both “dflash” and “draft” in filesystem order without checking the family. Inspect inherited overrides, never change global settings.
 
-## v0.1.1 lifecycle checks
+## First check and performance report
+
+After checking GPU availability, run `omega-hip.exe doctor --json` with the intended `--runtime-bin` and `--models-dir`. Inspect support, DLLs, split sets, draft pairing and ports. Use `doctor --report` for sharing. Do not upload raw logs or arbitrary model paths. Only run a benchmark on an authorized idle server after confirming the model ID in `/v1/models`. Run `omega-hip.exe bench --url http://127.0.0.1:19488 --model "<id>" --tokens 64 --json`. Use `--markdown` for a shareable table.
+
+GET `/api/system/doctor` and POST `/api/system/bench` with JSON `{"model":"<id>","tokens":64}` are local only. Cancel with POST `/api/system/bench/cancel` and `{}`. The startup object in worker `/health` and router model_ready logs uses milliseconds. Vocabulary can overlap upload. Do not sum the intervals.
+
+## Lifecycle checks
 
 Check the binary version first. The v0.1.0 ZIP lacks these controls. On a free loopback port, test the composer stop button, then **Generation settings → Unload model** and **Exit OmegaHIP**. Closing a tab leaves the server running. Use Ctrl+C or `omega-hip.exe stop --port <port>` on 127.0.0.1 only for the instance you started.
 

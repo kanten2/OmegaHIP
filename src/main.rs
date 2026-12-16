@@ -1,3 +1,8 @@
+mod startup;
+mod bench;
+#[cfg(windows)]
+mod bench_memory;
+mod doctor;
 mod control;
 mod discovery;
 mod lifecycle;
@@ -213,14 +218,26 @@ async fn chat(State(app): State<Shared>, Json(mut body): Json<Value>) -> Respons
     }).await
 }
 
+fn main() -> Result<(),Box<dyn Error>> {
+    startup::begin();
+    run()
+}
+
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
+async fn run() -> Result<(), Box<dyn Error>> {
     control::install();
+    match std::env::args_os().nth(1).as_deref().and_then(std::ffi::OsStr::to_str){
+        Some("doctor") => return doctor::cli(),
+        Some("bench") => return bench::cli().await,
+        _=>{}
+    }
     if std::env::args_os().nth(1).is_some_and(|a|a=="stop"){return control::stop().await}
     if matches!(std::env::args_os().nth(1).as_deref().and_then(std::ffi::OsStr::to_str), Some("--help" | "-h")) {
         println!("OmegaHIP v{} - local chat and OpenAI-compatible API
 
 Usage:
+  omega-hip.exe doctor [--runtime-bin <folder>] [--models-dir <folder>] [--json|--report]
+  omega-hip.exe bench --url http://127.0.0.1:19488 --model <id> [--tokens 64..128] [--json|--markdown]
   omega-hip.exe stop --port <port>
   omega-hip.exe serve <model.gguf> [--draft <draft.gguf>] [--ctx <n|auto>] [--model-id <id>]
   omega-hip.exe router --models-dir <folder>
@@ -283,9 +300,11 @@ fn build_router(config:Config,c:Arc<control::Control>,addr:SocketAddr)->Result<R
         reqwest::Url::parse(&model.base_url)?;
     }
     let client = reqwest::Client::builder().no_proxy().connect_timeout(Duration::from_secs(5)).build()?;
+    let state=Arc::new(App { models: config.models, client, control:c.clone(), request_id: AtomicU64::new(1) });
     let app = Router::new().route("/v1/models", get(list)).route("/v1/chat/completions", post(chat))
         .route("/api/models/load", post(load_model))
-        .with_state(Arc::new(App { models: config.models, client, control:c.clone(), request_id: AtomicU64::new(1) }))
+        .with_state(state.clone())
         .merge(web_ui::routes());
+    let app=bench::router(app,state,addr);
     Ok(control::routes(app,c,addr,local))
 }

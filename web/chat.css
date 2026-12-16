@@ -104,6 +104,10 @@ details div {margin:8px 0;padding:0 14px;border-left:2px solid #474850;white-spa
 dialog {padding:0;background:var(--panel);border:1px solid var(--line);border-radius:18px;width:min(94%,580px);color:inherit;max-height:95dvh;overscroll-behavior:contain}
 dialog::backdrop {background:#050608a8}
 dialog form {display:grid;gap:18px;padding:24px}
+#diagnostics form {grid-template-columns:minmax(0,1fr)}
+#diagnostics .row {flex-wrap:wrap}
+#diagnostics pre {white-space:pre-wrap;overflow-wrap:anywhere;max-height:32vh;overflow:auto;font:13px/1.6 monospace;padding:12px;background:#121317;border-radius:10px;margin:0}
+#diagnosticStatus {font-size:14px;overflow-wrap:anywhere}
 #drawer {margin:0 0 0 auto;width:min(100%,378px);height:100dvh;max-height:none;max-width:none;border-radius:0;border:0;border-left:1px solid var(--line)}
 .row {justify-content:space-between;gap:12px}
 dialog h2 {margin:0;font-size:19px;letter-spacing:.02em}

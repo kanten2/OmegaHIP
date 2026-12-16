@@ -1,23 +1,10 @@
-# OmegaHIP v0.1.1 for Windows x64
+# OmegaHIP v0.1.2 for Windows x64
 
 ## What's new
 
-Stop a reply in the composer and keep the model ready. In **Generation settings**, choose **Unload model** to free the router's GPU memory or **Exit OmegaHIP** to close the server. Both actions ask for confirmation and affect other clients. Closing the tab leaves the server available to Open WebUI. Direct `serve` requires exit to release the model.
+Open **Generation settings → Diagnostics & benchmark** for a local environment check and a reproducible short benchmark. Copy Markdown from the page or use `omega-hip.exe doctor --report` and `omega-hip.exe bench --url http://127.0.0.1:19488 --model <ID> --markdown`.
 
-Cancel a pending load or select a different model. Windows Job Objects reclaim child servers if the router exits unexpectedly. Duplicate launches report the occupied URL. Use Ctrl+C or `omega-hip.exe stop --port 19488` on IPv4 localhost (19486 for the default CLI router).
-
-The router logs the previous process shutdown, startup to health check and total switch time in milliseconds. Rust panics write a backtrace under `logs/` when writable. Performance charts below describe earlier builds. This update leaves inference kernels unchanged.
-
-### RX 7900 XTX verification
-
-Stopping a streamed reply kept the same Inkling process alive. Unloading returned OmegaHIP's dedicated GPU memory from 21.67 GiB to zero. UI exit, Ctrl+C and CLI shutdown all returned exit code 0 and released their ports.
-
-| Direct switch | Stop previous | Spawn to healthy | Total |
-|---|---:|---:|---:|
-| Qwen3.8 → Inkling 2 Mini | 277 ms | 5,775 ms | 6,053 ms |
-| Inkling 2 Mini → Qwen3.8 | 282 ms | 10,275 ms | 10,558 ms |
-
-One observation per direction. Total includes model ID verification and excludes queue time. The longer interval was startup to health. The logs do not separate HIP initialization, weight transfer and draft preparation.
+Startup logs and `/health` now expose HIP initialization, GGUF and vocabulary loading, weight transfer and draft preparation. The performance charts below refer to earlier releases. Inference kernels and default ports are unchanged.
 
 Run GGUF models locally with a built-in chat page, an automatic model router and an OpenAI-compatible chat API. The Windows ZIP includes the executable and launcher. No Rust or Python installation is required.
 
@@ -121,12 +108,12 @@ Match the filenames and quantizations in the README and check each provider’s 
 
 ## Verify and launch
 
-**Signature and verification.** This release of `omega-hip.exe` is unsigned. Windows may display a warning. Download the ZIP and its matching `.sha256` from the [official release](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.1). Verify the hash before extraction using the steps below. Do not run the program if you cannot confirm the source or the hash differs.
+**Signature and verification.** This release of `omega-hip.exe` is unsigned. Windows may display a warning. Download the ZIP and its matching `.sha256` from the [official release](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.2). Verify the hash before extraction using the steps below. Do not run the program if you cannot confirm the source or the hash differs.
 
-Download `omega-hip-v0.1.1-windows-x64.zip` and `omega-hip-v0.1.1-windows-x64.zip.sha256` from this release. Open PowerShell in the download folder and run the following before extracting.
+Download `omega-hip-v0.1.2-windows-x64.zip` and `omega-hip-v0.1.2-windows-x64.zip.sha256` from this release. Open PowerShell in the download folder and run the following before extracting.
 
 ```powershell
-$zip = '.\omega-hip-v0.1.1-windows-x64.zip'
+$zip = '.\omega-hip-v0.1.2-windows-x64.zip'
 $expected = ((Get-Content -LiteralPath "$zip.sha256" -Raw).Trim() -split '\s+')[0]
 $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
 if ($expected -notmatch '^[0-9a-f]{64}$' -or $actual -ne $expected) {

@@ -105,6 +105,14 @@ impl PromptCachePool {
         }
     }
 
+    // Do not reuse the previous benchmark's prefill. Keep unrelated chats.
+    pub(super) fn forget_benchmark(&mut self, prompt: &[usize]) {
+        if self.active.as_ref().is_some_and(|entry| entry.cache.reusable_prefix_len(prompt) > 0) {
+            self.active = None;
+        }
+        self.parked.retain(|entry| entry.reusable_prefix_len(prompt) == 0);
+    }
+
     pub(super) fn checkout(
         &mut self,
         prompt: &[usize],

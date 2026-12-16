@@ -41,7 +41,7 @@ fn files(dir: &Path, nested: bool, out: &mut Vec<PathBuf>) -> std::io::Result<()
     Ok(())
 }
 
-fn first(path: &Path) -> Option<&str> {
+fn first(path: &Path, quiet:bool) -> Option<&str> {
     let stem = path.file_stem()?.to_str()?;
     let Some((left, total)) = stem.rsplit_once("-of-") else {return Some(stem)};
     let Some((name, index)) = left.rsplit_once('-') else {return Some(stem)};
@@ -51,7 +51,7 @@ fn first(path: &Path) -> Option<&str> {
     if !(1..=99999).contains(&count) {return None}
     for i in 2..=count {
         let shard=path.with_file_name(format!("{name}-{i:05}-of-{total}.gguf"));
-        if !shard.is_file() {eprintln!("分割 GGUF が不足しているためスキップ: {}", shard.display());return None}
+        if !shard.is_file() {if !quiet{eprintln!("分割 GGUF が不足しているためスキップ: {}", shard.display());}return None}
     }
     Some(name)
 }
@@ -67,7 +67,7 @@ fn draft(name:&str)->bool{
     n.split('-').any(|part|part=="dflash2")
 }
 
-fn scan(opts:Options)->Result<Config>{
+fn scan(opts:Options,quiet:bool)->Result<Config>{
     let mut paths=vec![];
     files(&std::path::absolute(&opts.dir)?,true,&mut paths)
         .map_err(|e|format!("{} に本体 GGUF を配置してください: {e}",opts.dir.display()))?;
@@ -75,7 +75,7 @@ fn scan(opts:Options)->Result<Config>{
     let mut targets=vec![];
     let mut drafts=vec![];
     for path in &paths {
-        let Some(stem)=first(path) else {continue};
+        let Some(stem)=first(path,quiet) else {continue};
         let lower=stem.to_ascii_lowercase();
         if lower.contains("dflash") || lower.contains("draft") {
             if draft(&lower) {drafts.push((path,family(&lower)));}
@@ -98,10 +98,10 @@ fn scan(opts:Options)->Result<Config>{
         let mut env=std::collections::BTreeMap::new();
         let mut matching=drafts.iter().filter(|(p,k)|key.is_some() && *k==key && p.parent()==path.parent());
         let paired=matching.next().map(|(p,_)|p.display().to_string());
-        if matching.next().is_some(){eprintln!("{id}: 複数の対応ドラフトから名前順で選択");}
+        if !quiet && matching.next().is_some(){eprintln!("{id}: 複数の対応ドラフトから名前順で選択");}
         if let Some(d)=&paired {args.extend(["--draft".into(),d.clone()]);}
         else {env.insert("INKLING_SPEC_DFLASH2".into(),"0".into());}
-        eprintln!("Model: {id}  Draft: {}",paired.as_deref().unwrap_or("-"));
+        if !quiet {eprintln!("Model: {id}  Draft: {}",paired.as_deref().unwrap_or("-"));}
         models.push(Model{upstream_model:id.clone(),id,base_url:"http://127.0.0.1:0/v1".into(),
             management:Some(Management::LocalServer{executable:None,args,env}),capabilities:None,automatic:true});
     }
@@ -113,7 +113,20 @@ fn scan(opts:Options)->Result<Config>{
 pub(super) fn load(args: impl Iterator<Item=String>)->Result<(Config,bool)>{
     let opts=parse(args)?;
     let open=opts.open;
-    Ok((scan(opts)?,open))
+    Ok((scan(opts,false)?,open))
+}
+
+pub(crate) fn inventory(dir:PathBuf)->(Vec<Model>,usize){
+    let mut paths=Vec::new();
+    let _=files(&dir,true,&mut paths);
+    let incomplete=paths.iter().filter(|p|{
+        let Some((left,total))=p.file_stem().and_then(|s|s.to_str()).and_then(|s|s.rsplit_once("-of-")) else{return false};
+        let Some((name,index))=left.rsplit_once('-') else{return false};
+        index.len()==5 && index.parse::<usize>().is_ok() &&
+            (if index=="00001"{first(p,true).is_none()}else{!p.with_file_name(format!("{name}-00001-of-{total}.gguf")).exists()})
+    }).count();
+    let opts=Options{dir,runtime:None,listen:"127.0.0.1:0".parse().unwrap(),open:false};
+    (scan(opts,true).map(|c|c.models).unwrap_or_default(),incomplete)
 }
 
 #[cfg(test)]

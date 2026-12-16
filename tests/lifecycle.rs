@@ -120,6 +120,20 @@ async fn cancel_reload_stop_unload_shutdown(){
     during_exit.abort();
 }
 #[tokio::test]
+async fn diagnostics_require_local_origin_and_json(){
+    let mut f=Fixture::start().await;
+    let doctor=format!("{}/api/system/doctor",f.base);
+    assert_eq!(f.client.get(&doctor).header("host","invalid.example").send().await.unwrap().status(),403);
+    assert_eq!(f.client.get(&doctor).header("origin","https://invalid.example").send().await.unwrap().status(),403);
+    for path in ["/api/system/bench","/api/system/bench/cancel"]{
+        assert_eq!(f.client.post(format!("{}{path}",f.base)).send().await.unwrap().status(),415);
+        assert_eq!(f.post(path).header("origin","https://invalid.example").send().await.unwrap().status(),403);
+        assert_eq!(f.post(path).header("host","invalid.example").send().await.unwrap().status(),403);
+    }
+    f.action("/api/system/shutdown").await;
+    f.exited().await;
+}
+#[tokio::test]
 async fn duplicate_and_cli_stop(){
     let mut f=Fixture::start().await;
     let out=Command::new(BIN).arg(f.dir.join("router.json")).output().unwrap();

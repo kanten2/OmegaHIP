@@ -5,6 +5,9 @@ use std::sync::atomic::AtomicBool;
 
 #[derive(Default)]
 pub struct Control {
+    pub workload: Arc<tokio::sync::RwLock<()>>,
+    pub bench_cancel: watch::Sender<()>,
+    diagnostics: Mutex<()>,
     pub manager: Arc<Mutex<Manager>>,
     pub loading: watch::Sender<Option<String>>,
     generation: watch::Sender<()>,
@@ -80,7 +83,10 @@ pub async fn stop()->Result<(),Box<dyn Error>>{
 }
 
 // Pump independently so a stalled downstream socket cannot keep a GPU lease alive.
-pub async fn cancellable(mut cancel:watch::Receiver<()>, request:impl Future<Output=Response>)->Response{
+pub async fn cancellable(cancel:watch::Receiver<()>, request:impl Future<Output=Response>)->Response{
+    guarded(cancel,request,None).await
+}
+async fn guarded(mut cancel:watch::Receiver<()>, request:impl Future<Output=Response>, permit:Option<tokio::sync::OwnedRwLockReadGuard<()>>)->Response{
     let response=tokio::select! {
         biased;
         _=cancel.changed()=>return error(StatusCode::CONFLICT,"Generation stopped"),
@@ -90,6 +96,7 @@ pub async fn cancellable(mut cancel:watch::Receiver<()>, request:impl Future<Out
     let (tx,rx)=tokio::sync::mpsc::channel(1);
     tokio::spawn(async move {
         let mut bytes=body.into_data_stream();
+        let _permit=permit;
         tokio::select! {
             _=cancel.changed()=>{},
             _=tx.closed()=>{},
@@ -119,20 +126,37 @@ impl Control {
     }
 }
 
+pub fn allowed(headers:&HeaderMap,addr:SocketAddr)->bool{
+    let host=headers.get("host").and_then(|s|s.to_str().ok()).unwrap_or("");
+    addr.ip().is_loopback() && (host==addr.to_string() || host==format!("localhost:{}",addr.port()))
+        && !headers.get("origin").is_some_and(|o| *o!=format!("http://{host}"))
+        && !headers.get("sec-fetch-site").is_some_and(|s|s!="same-origin" && s!="none")
+}
 pub fn routes(app:Router,c:Arc<Control>,addr:SocketAddr,local:bool)->Router {
     if !addr.ip().is_loopback(){return app}
-    let mut admin=Router::new();
-    for action in ["models/unload","models/cancel","system/shutdown","generation/stop"] {
+    let doctor=c.clone();
+    let mut admin=Router::new().route("/api/system/doctor", get(move |headers:HeaderMap|{
+        let owner=doctor.clone();
+        async move {
+            if !allowed(&headers,addr){return error(StatusCode::FORBIDDEN,"Local origin required")}
+            let Ok(_lock)=owner.diagnostics.try_lock() else{return error(StatusCode::CONFLICT,"Diagnostics running")};
+            let Ok(_work)=owner.workload.try_read() else{return error(StatusCode::CONFLICT,"Benchmark running")};
+            match tokio::task::spawn_blocking(doctor::from_server).await{
+                Ok(v)=>([("cache-control","no-store")],Json(v)).into_response(),
+                Err(_)=>error(StatusCode::INTERNAL_SERVER_ERROR,"Diagnostic failed")
+            }
+        }
+    }));
+    for action in ["models/unload","models/cancel","system/shutdown","generation/stop","system/bench/cancel"] {
         let c=c.clone();
         admin=admin.route(&format!("/api/{action}"),post(move |headers:HeaderMap, Json(_):Json<Value>|{
             let c=c.clone();
             async move {
-                let host=headers.get("host").and_then(|s|s.to_str().ok()).unwrap_or("");
-                if (host!=addr.to_string() && host!=format!("localhost:{}",addr.port())) ||
-                    headers.get("origin").is_some_and(|o| *o!=format!("http://{host}")) {
+                if !allowed(&headers,addr) {
                     return error(StatusCode::FORBIDDEN,"Local origin required")
                 }
                 let status=match action {
+                    "system/bench/cancel"=>{c.bench_cancel.send_replace(());"cancelled"}
                     "system/shutdown"=>{c.exit();"shutting_down"}
                     "generation/stop"=>{c.generation.send_replace(());"stopped"}
                     "models/cancel"=>{c.loading.send_replace(None);"cancelled"}
@@ -165,7 +189,8 @@ pub async fn run(listener:TcpListener,app:Router,c:Arc<Control>,standalone:bool)
             let owner=owner.clone();
             async move {
                 if req.uri().path()=="/v1/chat/completions" {
-                    return cancellable(owner.generation(),next.run(req)).await
+                    let Ok(permit)=owner.workload.clone().try_read_owned() else{return error(StatusCode::CONFLICT,"Benchmark running")};
+                    return guarded(owner.generation(),next.run(req),Some(permit)).await
                 }
                 next.run(req).await
             }

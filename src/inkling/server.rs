@@ -1,3 +1,4 @@
+use crate::startup::{self,timed};
 use super::{
     Engine, PromptCachePool, Result,
     tokenizer::{Message, Vocabulary},
@@ -41,6 +42,8 @@ struct ServerState {
 
 #[derive(Deserialize)]
 struct Request {
+    #[serde(skip)]
+    benchmark: bool,
     model: String,
     messages: Vec<Message>,
     #[serde(default)]
@@ -542,6 +545,9 @@ fn infer(
     );
     let emit = |part| job.parts.blocking_send(part).is_ok();
     let mut timings = GenerationTimings::default();
+    if job.request.benchmark {
+        cache.forget_benchmark(&prompt);
+    }
     let finish = engine.generate_chat(
         cache,
         prompt,
@@ -740,7 +746,7 @@ async fn serve_with_options(
         usize,
         Option<libloading::os::windows::Library>,
     ) = {
-        let gguf = GgufModel::open_any(&model)?;
+        let gguf = timed("gguf_open_ms",||GgufModel::open_any(&model))?;
         let vocab_size = gguf.vocab_size();
         let architecture = gguf.architecture().to_owned();
         let chat_template = gguf.chat_template().map(str::to_owned);
@@ -748,7 +754,8 @@ async fn serve_with_options(
         let mut qwen_context = opts.context_override.unwrap_or(if architecture=="qwen4exp" {4096} else {8192});
         let model_id = if enable_autoconfig && autoconfig_enabled() {
             let device = if hip {
-                let (info, lib) = probe_device(&bin)?;
+                let (info, lib) = timed("hip_init_ms",||probe_device(&bin))?;
+                startup::set("gpu",crate::doctor::gpu(&info));
                 crate::autoconfig::apply_safety(&info);
                 hip_keepalive = Some(lib);
                 Some(info)
@@ -799,6 +806,10 @@ async fn serve_with_options(
         };
         (model_id, vocab_size, architecture, chat_template, qwen_context, hip_keepalive)
     };
+    startup::set("architecture",architecture.clone());
+    startup::set("context",qwen_context);
+    startup::set("dflash2",false);
+    startup::set("quant",crate::doctor::quant(&model.to_string_lossy().rsplit(['/', '\\']).next().unwrap_or("")));
     let (sender, mut receiver) = mpsc::channel::<Job>(8);
     let (ready, loaded) = oneshot::channel();
     if architecture == "qwen35" && (!hip || qwen_context < 2) {
@@ -858,6 +869,8 @@ async fn serve_with_options(
                     engine.preload_draft()?;
                 }
                 let t_draft = t_draft0.elapsed();
+                startup::set("context",engine.context);
+                if engine.draft.is_some(){ startup::add("draft_load_ms",t_draft); startup::set("dflash2",true); }
                 engine.decode_logits_dump = std::env::var_os("INKLING_DECODE_LOGITS_DUMP")
                     .map(std::fs::File::create)
                     .transpose()?;
@@ -882,6 +895,8 @@ async fn serve_with_options(
                     (v, t_vocab0.elapsed().as_secs_f64() * 1000.0)
                 };
                 let t_vocab_wait = t_vocab0.elapsed();
+                startup::set("vocab_ms",vocab_bg_ms);
+                startup::add("vocab_wait_ms",t_vocab_wait);
                 if timing {
                     eprintln!(
                         "STARTUP_SERVER engine_ms={:.2} draft_ms={:.2} vocab_wait_ms={:.2} vocab_bg_ms={:.2} total_ms={:.2}",
@@ -929,7 +944,12 @@ async fn serve_with_options(
 
 fn routes(state: ServerState) -> Router {
     Router::new()
-        .route("/health", get(|| async { Json(json!({"status":"ok"})) }))
+        .route("/health", get(|| async {
+            let mut health=json!({"status":"ok"});
+            let boot=startup::snapshot();
+            if !boot.is_null(){health["startup"]=boot}
+            Json(health)
+        }))
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat))
         .with_state(state)
@@ -937,10 +957,23 @@ fn routes(state: ServerState) -> Router {
 }
 
 async fn listen(listener: tokio::net::TcpListener, state: ServerState, open: bool) -> Result<()> {
+    startup::finish();
     eprintln!("OmegaHIP listening on http://{}/v1", listener.local_addr()?);
     let addr = listener.local_addr()?;
     crate::web_ui::announce(addr, open);
-    crate::control::run(listener,routes(state),Default::default(),true).await?;
+    let control=Arc::new(crate::control::Control::default());
+    let bench=crate::bench::standalone(addr,control.clone(),state.model_id.clone(),{
+        let state=state.clone();
+        move |body| {
+            let state=state.clone();
+            async move {
+                let mut request: Request = serde_json::from_value(body).unwrap();
+                request.benchmark = true;
+                chat(State(state), Json(request)).await
+            }
+        }
+    });
+    crate::control::run(listener,routes(state).merge(bench),control,true).await?;
     Ok(())
 }
 
@@ -1105,17 +1138,19 @@ fn run_qwen_worker(
         let v_bin = bin.clone();
         let v_model = model.clone();
         let vocab_bg = std::thread::spawn(move || {
-            Vocabulary::load(&v_bin, &v_model, context, vocab_size, architecture, chat_template)
+            timed("vocab_ms",||Vocabulary::load(&v_bin, &v_model, context, vocab_size, architecture, chat_template))
                 .map_err(|e| e.to_string())
         });
         let mut engine = crate::qwen35::Qwen35Engine::load(&bin, &model, context, 4)?;
-        if let Some(path)=draft { engine.preload_dflash(&model,&path)?; }
+        if let Some(path)=draft { timed("draft_load_ms",||engine.preload_dflash(&model,&path))?; startup::set("dflash2",true); }
         if std::env::var("QWEN_SAMPLE_CHECK").as_deref()==Ok("1"){engine.check_sampling()?;}
-        let end_tokens = GgufModel::open_any(&model)?.end_tokens()?;
+        let end_tokens = timed("gguf_open_ms",||GgufModel::open_any(&model))?.end_tokens()?;
+        let wait=std::time::Instant::now();
         let vocab = vocab_bg
             .join()
             .map_err(|_| "vocabulary loader thread panicked")?
             .map_err(std::io::Error::other)?;
+        startup::add("vocab_wait_ms",wait.elapsed());
         eprintln!(
             "STARTUP_QWEN35 engine_ms={:.1} total_ms={:.1}",
             engine.load_ms,
@@ -1161,10 +1196,10 @@ fn run_qwen4_worker(
             .and_then(|s| s.strip_suffix("-00001-of-00002.gguf"))
             .ok_or("Qwen4 requires the first -00001-of-00002.gguf shard")?;
         let second = model.with_file_name(format!("{name}-00002-of-00002.gguf"));
-        let first = GgufModel::open_any(&model)?;
+        let first = timed("gguf_open_ms",||GgufModel::open_any(&model))?;
         let ends = first.end_tokens()?;
-        let vocab = Vocabulary::load(&bin, &model, context, first.vocab_size(),
-            first.architecture().to_owned(), first.chat_template().map(str::to_owned))?;
+        let vocab = timed("vocab_ms",||Vocabulary::load(&bin, &model, context, first.vocab_size(),
+            first.architecture().to_owned(), first.chat_template().map(str::to_owned)))?;
         drop(first);
         crate::qwen4::forward::with_engine(bin, &[model, second], context, true, boot, |generate| {
             eprintln!("STARTUP_QWEN4 ctx={context} total_ms={:.1}", boot.elapsed().as_secs_f64()*1000.);
