@@ -21,6 +21,7 @@ async function test(url) {
         Object.defineProperty(window,"localStorage",{get(){ throw new Error("blocked"); }});
       });
       let loads=0, request, releaseLoad, releaseChat;
+      const actions=[];
       const loading=new Promise(resolve => releaseLoad=resolve);
       const streaming=new Promise(resolve => releaseChat=resolve);
       await page.route("**/*", async route => {
@@ -37,6 +38,10 @@ async function test(url) {
           await streaming;
           const frame={choices:[{delta:{content:"送信"},finish_reason:"stop"}],usage:{completion_tokens:1}};
           return route.fulfill({contentType:"text/event-stream",body:"data: "+JSON.stringify(frame)+"\n\ndata: [DONE]\n\n"});
+        }
+        if (["api/models/unload","api/system/shutdown"].some(p=>req.url()===url+p)) {
+          actions.push(req.url().slice(url.length));
+          return route.fulfill({json:{status:"ok"}});
         }
         return route.abort();
       });
@@ -67,7 +72,7 @@ async function test(url) {
       await toggle();
       assert.match(await page.textContent("#loadState"),/読み込み中/);
       releaseLoad();
-      await ready();
+      await page.waitForSelector("#loadState.ready");
       assert.equal(await page.textContent("#loadState"),"GPU へのロード完了");
       await page.click("#think");
       await page.fill("#input","新規チャット");
@@ -101,6 +106,14 @@ async function test(url) {
       await ready();
       assert.equal(await lang(),width===320 || ja?"en":"ja");
       assert.deepEqual(errors,[]);
+      page.on("dialog",dialog=>dialog.accept());
+      for (const button of ["unload","shutdown"]) {
+        await page.click("#settings");
+        await page.click("#"+button);
+        await page.waitForSelector("#loadState.note");
+      }
+      await page.waitForSelector("#model:disabled");
+      assert.deepEqual(actions,["api/models/unload","api/system/shutdown"]);
       console.log(locale,width,"OK");
       await page.close();
     }

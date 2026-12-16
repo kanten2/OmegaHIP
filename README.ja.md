@@ -1,4 +1,4 @@
-# OmegaHIP v0.1.0｜Radeon でローカルチャット
+# OmegaHIP v0.1.1｜Radeon でローカルチャット
 
 ![OmegaHIP Windows x64 版 — Radeon RX 7900 XTX で Qwen4-35B-A3B が 110 tok/s 超（キャッシュ再利用時）](docs/images/OmegaHIP-social.jpg)
 
@@ -71,9 +71,9 @@ Qwen4 と Qwen3.6 は 35B-A3B、Qwen3.8 は 27B、Inkling は 2 Mini です。Qw
 
 ## 1. 内蔵 Web UI で始める
 
-**署名と検証**　この版の `omega-hip.exe` は未署名です。Windows が警告を表示する場合があります。[公式リリース](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.0) から ZIP と同名の `.sha256` を入手し、展開前にリリースページの手順で照合してください。入手元を確認できない場合やハッシュが一致しない場合は実行しないでください。
+**署名と検証**　この版の `omega-hip.exe` は未署名です。Windows が警告を表示する場合があります。[公式リリース](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.1) から ZIP と同名の `.sha256` を入手し、展開前にリリースページの手順で照合してください。入手元を確認できない場合やハッシュが一致しない場合は実行しないでください。
 
-1. **ZIP を展開します。** GitHub Releases の `omega-hip-v0.1.0-windows-x64.zip` と同名の `.sha256` を取得し、SHA-256 を照合してから新しい書き込み可能なフォルダーに全展開します。ソース ZIP に実行ファイルはありません。対応する AMD ドライバーと Microsoft Visual C++ x64 ランタイムを用意します。
+1. **ZIP を展開します。** GitHub Releases の `omega-hip-v0.1.1-windows-x64.zip` と同名の `.sha256` を取得し、SHA-256 を照合してから新しい書き込み可能なフォルダーに全展開します。ソース ZIP に実行ファイルはありません。対応する AMD ドライバーと Microsoft Visual C++ x64 ランタイムを用意します。
 2. **DLL を `runtime/bin/` 直下に置きます。** 第3節の表で、使いたいモデルに必要なものを確認します。外部 DLL とモデルは同梱していません。
 3. **本体 GGUF を `models/` に置きます。** 最初は1機種で十分です。Qwen4 は2分割の両方が必要です。任意のドラフトは対応する本体と同じ場所に置きます。
 4. **`start-webui.bat` をダブルクリックします。** [内蔵チャット](http://127.0.0.1:19488/) でモデルを選び、「GPU へのロード完了」が表示されたら質問します。ブラウザーが開かない場合はコンソールの Web UI URL を開いてください。生成だけを中断するには画面の「停止」、サーバーの終了はコンソールで Ctrl+C を押します。確認が出たら Y を入力します。
@@ -89,6 +89,27 @@ Qwen4 と Qwen3.6 は 35B-A3B、Qwen3.8 は 27B、Inkling は 2 Mini です。Qw
 |CLI|既定ポートは serve が19488、router が19486です。ブラウザーも開くには --open を追加します。BAT は両モードとも19488です。|
 
 同じポートで二重に起動しないでください。自動ルーターは生成中の処理が終わってから前のモデルを解放し、別のモデルを子サーバーの空きポートで起動します。切り替えても会話が残ります。履歴を送らない場合は新規チャットを開始します。
+
+## v0.1.1 の停止と解放
+
+RX 7900 XTX で生成停止後も Inkling 2 Mini がロードされたまま維持され、モデル解放後は OmegaHIP の専用メモリが 0 バイトに戻ることを確認しました。その後 Qwen3.8 と Inkling を往復し、Web UI、Ctrl+C、CLI の各終了方法でポートを再利用できました。[リリースノート](release/v1/RELEASE_NOTES.ja.md) に切替時間を掲載しています。
+
+掲載の性能値は従来版の測定結果です。起動前に `omega-hip.exe --help` で版を確認します。
+
+タブを閉じても Open WebUI から利用できます。回答だけを止めるには入力欄の停止ボタンを使います。**生成設定** の「モデル解放」「OmegaHIP 終了」は確認後に実行され、他のクライアントにも影響します。
+
+|操作|ローカル POST|動作|
+|---|---|---|
+|生成停止| `/api/generation/stop` |実行中の生成をクライアント横断で中断。モデルは維持。|
+|ロード中止| `/api/models/cancel` |準備中の処理を中断。別モデルの選択でも中止。|
+|モデル解放| `/api/models/unload` |管理下のローカル子を回収。ルーターは次の選択・送信を受け付けます。|
+|OmegaHIP 終了| `/api/system/shutdown` |処理と管理下の子を停止し、ポートを解放。|
+
+ループバックの待受 IP または localhost に同一オリジンで `Content-Type: application/json` と本文 `{}` を送ります。単体 `serve` と外部接続のみの構成は解放に HTTP 409 を返します。単体は終了でメモリを解放します。親の強制終了時も Windows Job Object が子を回収します。
+
+コンソールの Ctrl+C、または 127.0.0.1 なら `omega-hip.exe stop --port 19488` も使えます。CLI ルーターの既定は 19486 です。ポート使用中は対象 URL を確認してください。終了応答は受付を示し、再起動はプロセス終了後に行います。
+
+新規の子が起動してモデル ID の照合に成功すると標準エラーに JSON が出ます。`stop_prev_ms` は旧子の終了待ちまで、`spawn_to_ready_ms` は起動からヘルスチェック成功まで、`total_switch_ms` は排他取得後から ID 照合までです。VRAM カウンターの反映には遅れがあり得ます。Rust パニック時は書き込み可能なら作業フォルダーの `logs/crash-<unix_ms>-<pid>.log` に発生位置とバックトレースを保存します。
 
 ## 2. Open WebUI と組み合わせる
 
@@ -158,7 +179,7 @@ Qwen4 と Qwen3.6 は 35B-A3B、Qwen3.8 は 27B、Inkling は 2 Mini です。Qw
 .\omega-hip.exe inspect-dflash .\models\Inkling-2-Mini-UD-Q4_K_M.gguf .\models\Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf
 ~~~
 
-ヘルプの先頭は `OmegaHIP v0.1.0`。検査成功時は終了コード0で `layers=`、`width=`、`block=`、`window=`、`mask=`、`tensors=`、`taps=` が表示されます。Qwen4・Qwen3.6 でこの検査は不要です。
+ヘルプの先頭は `OmegaHIP v0.1.1`。検査成功時は終了コード0で `layers=`、`width=`、`block=`、`window=`、`mask=`、`tensors=`、`taps=` が表示されます。Qwen4・Qwen3.6 でこの検査は不要です。
 
 **起動**　BAT 起動中なら次の2行は飛ばします。1行目はブラウザーを開かない自動ルーター、2行目は Qwen3.8 ペアの単体起動例です。どちらか1行だけ実行します。切り替えるときは自分で起動したサーバーを先に終了します。
 

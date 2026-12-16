@@ -725,6 +725,10 @@ async fn serve_with_options(
     if !address.ip().is_loopback() {
         return Err("serve requires a loopback address".into());
     }
+    let listener = crate::control::bind(address).await?;
+    if address.port() == 0 && std::env::var_os("ROCM_ROUTER_REPORT_PORT").is_some() {
+        println!("{}", listener.local_addr()?.port());
+    }
     let bin = resolve_runtime_bin(opts.runtime_bin.as_deref())?;
     let model = opts.model_path.clone();
     let hip = !opts.cpu_only;
@@ -795,10 +799,6 @@ async fn serve_with_options(
         };
         (model_id, vocab_size, architecture, chat_template, qwen_context, hip_keepalive)
     };
-    let listener = tokio::net::TcpListener::bind(address).await?;
-    if address.port() == 0 && std::env::var_os("ROCM_ROUTER_REPORT_PORT").is_some() {
-        println!("{}", listener.local_addr()?.port());
-    }
     let (sender, mut receiver) = mpsc::channel::<Job>(8);
     let (ready, loaded) = oneshot::channel();
     if architecture == "qwen35" && (!hip || qwen_context < 2) {
@@ -940,7 +940,7 @@ async fn listen(listener: tokio::net::TcpListener, state: ServerState, open: boo
     eprintln!("OmegaHIP listening on http://{}/v1", listener.local_addr()?);
     let addr = listener.local_addr()?;
     crate::web_ui::announce(addr, open);
-    axum::serve(listener, routes(state)).await?;
+    crate::control::run(listener,routes(state),Default::default(),true).await?;
     Ok(())
 }
 

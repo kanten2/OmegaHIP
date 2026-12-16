@@ -25,6 +25,7 @@ pub struct Manager {
 }
 
 struct OwnedServer {
+    ready: bool,
     model: String,
     child: Child,
     base: String,
@@ -46,8 +47,8 @@ impl Drop for OwnedServer {
 }
 
 #[cfg(windows)]
-fn lifetime_job(child: &Child) -> io::Result<std::os::windows::io::OwnedHandle> {
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+fn lifetime_job(process: windows_sys::Win32::Foundation::HANDLE) -> io::Result<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
     use windows_sys::Win32::System::JobObjects::*;
     // Own the job handle until the server is released. Windows closes it on router exit.
     unsafe {
@@ -57,11 +58,20 @@ fn lifetime_job(child: &Child) -> io::Result<std::os::windows::io::OwnedHandle> 
         let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         if SetInformationJobObject(raw, JobObjectExtendedLimitInformation, std::ptr::from_ref(&limits).cast(), std::mem::size_of_val(&limits) as u32) == 0
-            || AssignProcessToJobObject(raw, child.as_raw_handle()) == 0 {
+            || AssignProcessToJobObject(raw, process) == 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(job)
     }
+}
+
+// Windows inherits job membership at process creation. This outer job covers
+// even a router killed between CreateProcess and assignment to the per-model job.
+#[cfg(windows)]
+fn inherit_router_job() -> io::Result<()> {
+    static JOB: std::sync::OnceLock<io::Result<std::os::windows::io::OwnedHandle>> = std::sync::OnceLock::new();
+    JOB.get_or_init(|| lifetime_job(unsafe { windows_sys::Win32::System::Threading::GetCurrentProcess() }))
+        .as_ref().map(|_| ()).map_err(|e| io::Error::other(e.to_string()))
 }
 
 fn root(model: &Model) -> &str {
@@ -117,6 +127,16 @@ async fn strata(app: &App, model: &Model, load: bool, task: Option<&str>) -> Res
 }
 
 impl Manager {
+    pub fn cancel_pending(&mut self) {
+        if self.local.as_ref().is_some_and(|s| !s.ready) {
+            self.unload();
+        }
+    }
+
+    pub fn unload(&mut self) {
+        self.local.take();
+    }
+
     pub async fn prepare(&mut self, app: &App, id: &str) -> Result<String, String> {
         let result = timeout(TRANSITION, self.switch(app, id)).await
             .unwrap_or_else(|_| Err(format!("Timed out preparing {id}")));
@@ -127,6 +147,8 @@ impl Manager {
     }
 
     async fn switch(&mut self, app: &App, id: &str) -> Result<String, String> {
+        let started = std::time::Instant::now();
+        let mut timings = None;
         let model = app.models.iter().find(|m| m.id == id).ok_or("Unknown model")?;
         if let Some(server) = &mut self.local {
             if server.model != id || server.child.try_wait().map_err(|e| e.to_string())?.is_some() {
@@ -134,6 +156,7 @@ impl Manager {
                 self.local.take();
             }
         }
+        let stopped = started.elapsed();
         let mut base = model.base_url.clone();
         match model.management.as_ref().ok_or("Missing management settings")? {
             Management::Strata { startup_task } => {
@@ -164,13 +187,16 @@ impl Manager {
                         command.stdout(Stdio::piped()).env("ROCM_ROUTER_REPORT_PORT", "1")
                             .env_remove("INKLING_SPEC_DRAFT_GGUF");
                     }
+                    #[cfg(windows)]
+                    inherit_router_job().map_err(|e| format!("Router job: {e}"))?;
+                    timings = Some(std::time::Instant::now());
                     let mut child = hidden(&mut command).spawn().map_err(|e| format!("Starting model server: {e}"))?;
                     #[cfg(windows)]
-                    let job = lifetime_job(&child).map_err(|e| {
+                    let job = lifetime_job(std::os::windows::io::AsRawHandle::as_raw_handle(&child)).map_err(|e| {
                         let _ = child.kill(); let _ = child.wait(); e.to_string()
                     })?;
                     eprintln!("model={id} action=start pid={}", child.id());
-                    self.local = Some(OwnedServer { base: base.clone(), model: id.to_owned(), child, #[cfg(windows)] _job: job });
+                    self.local = Some(OwnedServer { ready:false, base: base.clone(), model: id.to_owned(), child, #[cfg(windows)] _job: job });
                     if model.automatic {
                         // The OS reserves the port in the child itself. Keep ownership in
                         // self.local while awaiting the pipe so timeout also kills the child.
@@ -194,15 +220,25 @@ impl Manager {
                         return Err(format!("Model server exited with {status}"));
                     }
                     if let Ok(value) = read(app, format!("{}/health", base.trim_end_matches('/').trim_end_matches("/v1"))).await {
-                        if value["status"] == "ok" { break; }
+                        if value["status"] == "ok" {
+                            break;
+                        }
                     }
                     sleep(LOCAL_POLL).await;
                 }
             }
         }
+        let ready = std::time::Instant::now();
         let models = read(app, format!("{}/models", base.trim_end_matches('/'))).await.map_err(|e| e.to_string())?;
         if !models["data"].as_array().is_some_and(|rows| rows.iter().any(|r| r["id"] == model.upstream_model)) {
             return Err(format!("Upstream did not advertise {}", model.upstream_model));
+        }
+        if let Some(spawn) = timings {
+            if let Some(server) = &mut self.local { server.ready = true; }
+            eprintln!("{}", json!({"event":"model_ready","model":id,
+                "stop_prev_ms":stopped.as_millis(),
+                "spawn_to_ready_ms":ready.duration_since(spawn).as_millis(),
+                "total_switch_ms":started.elapsed().as_millis()}));
         }
         Ok(base)
     }

@@ -37,7 +37,7 @@ The Markdown files in `release/v1/` use relative image links for the repository 
 ```powershell
 $repo = Read-Host 'Public GitHub owner/repository'
 if ($repo -notmatch '^[\w.-]+/[\w.-]+$') { throw 'Expected owner/repository' }
-$base = "https://raw.githubusercontent.com/$repo/v0.1.0/docs/images/"
+$base = "https://raw.githubusercontent.com/$repo/v0.1.1/docs/images/"
 New-Item -ItemType Directory -Force dist | Out-Null
 foreach ($name in 'RELEASE_NOTES.md', 'RELEASE_NOTES.ja.md') {
     $note = Get-Content "release/v1/$name" -Raw -Encoding utf8

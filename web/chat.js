@@ -34,10 +34,13 @@ const english = new Map(Object.entries({
   "コピー":"Copy", "コピー済み":"Copied", "手動でコピーしてください":"Please copy manually",
   "コード":"Code", "符号付き64ビット整数を指定してください。":"Enter a signed 64-bit integer.",
   "GPU にモデルを読み込み中…":"Loading model onto GPU…", "GPU へのロード完了":"GPU load complete",
-  "待機を停止しました。開始済みの読み込みは続行します。":"Stopped waiting. Loading continues in the background.",
+  "読み込みを停止しました。":"Loading stopped.",
+  "モデル解放":"Unload model", "OmegaHIP 終了":"Exit OmegaHIP",
+  "モデルを解放しました。":"Model unloaded.", "終了要求を受け付けました。":"Shutdown requested.",
+  "外部クライアントの処理も停止します。続行しますか？":"This also stops external requests. Continue?",
   "読み込み失敗。モデルを選び直してください。":"Load failed. Select the model again.",
   "起動を確認できませんでした。":"Could not confirm model startup.",
-  "読み込み待機を停止":"Stop waiting for load", "生成を停止":"Stop generation",
+  "読み込みを停止":"Cancel loading", "生成を停止":"Stop generation",
   "応答を待っています":"Waiting for a response", "モデルを読み込み／切り替え中…":"Loading or switching models…",
   "思考中":"Thinking", "思考過程":"Reasoning", "約 ":"≈ ",
   "生成数 ÷ E2E の概算":"Estimated output tokens per second over the full request",
@@ -314,7 +317,8 @@ let respondingModel, preload = false, loading = false;
 const loadState = $("loadState");
 model.onchange = async () => {
   $("think").setAttribute("aria-pressed", String(thinkingByModel.get(model.value) ?? false));
-  if (!preload || !model.value || active) return;
+  if (!preload || !model.value || (active && !loading)) return;
+  active?.abort();
   const id = model.value;
   const controller = new AbortController();
   active = controller;
@@ -331,21 +335,24 @@ model.onchange = async () => {
       body:JSON.stringify({model:id}), signal:controller.signal
     });
     const result = await response.json();
+    if (controller !== active) return;
     if (!response.ok || result.model !== id || result.status !== "ready")
       throw new Error(result.error?.message || "起動を確認できませんでした。");
     respondingModel = id;
     loadState.className = "ready";
     setLabel(loadState,"GPU へのロード完了");
   } catch (error) {
+    if (controller !== active) return;
     model.value = "";
     loadState.className = controller.signal.aborted ? "note" : "error";
     if (controller.signal.aborted) {
-      setLabel(loadState,"待機を停止しました。開始済みの読み込みは続行します。");
+      setLabel(loadState,"読み込みを停止しました。");
     } else {
       setLabel(loadState,"読み込み失敗。モデルを選び直してください。");
       loadState.append(" ",uiText(error.message));
     }
   } finally {
+    if (controller !== active) return;
     loading = false;
     active = null;
     syncControls();
@@ -396,8 +403,8 @@ function syncControls() {
   submit.disabled = !active && (!input.value.trim() || !model.value);
   submit.classList.toggle("running", !!active);
   submit.replaceChildren(icon(active ? "square" : "send"));
-  labelButton(submit,loading ? "読み込み待機を停止" : active ? "生成を停止" : "送信");
-  model.disabled = !!active || (!preload && !model.value);
+  labelButton(submit,loading ? "読み込みを停止" : active ? "生成を停止" : "送信");
+  model.disabled = (!!active && !loading) || (!preload && !model.value);
   $("newChat").disabled = loading;
   $("think").disabled = !!active || !model.value;
   $("welcome").hidden = !!turns.length;
@@ -589,9 +596,47 @@ async function generate(question, replace = false) {
   }
 }
 
+async function manage(path) {
+  const response = await fetch("/api/"+path, {
+    method:"POST", headers:{"Content-Type":"application/json"}, body:"{}"
+  });
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error?.message || response.statusText);
+}
+function managementError(error) {
+  loadState.hidden = false;
+  loadState.className = "error";
+  loadState.textContent = error.message;
+}
+for (const [button,path] of [["unload","models/unload"],["shutdown","system/shutdown"]]) {
+  $(button).onclick = async () => {
+    if (!confirm(tr($(button).textContent)+"\n"+tr("外部クライアントの処理も停止します。続行しますか？"))) return;
+    $("drawer").close();
+    try {
+      await manage(path);
+      if (loading) {
+        active?.abort();
+        active = null;
+        loading = false;
+      } else active?.abort();
+      respondingModel = null;
+      if (preload || button==="shutdown") model.value = "";
+      loadState.hidden = false;
+      loadState.className = "note";
+      setLabel(loadState,button==="shutdown" ? "終了要求を受け付けました。" : "モデルを解放しました。");
+      if (button==="shutdown") {
+        preload = false;
+        $("status").className = "";
+        setLabel($("connection"),"未接続");
+      }
+      syncControls();
+    } catch (error) { managementError(error); }
+  };
+}
 $("composer").onsubmit = event => {
   event.preventDefault();
   if (active) {
+    if (loading) manage("models/cancel").catch(managementError);
     active.abort();
     return;
   }

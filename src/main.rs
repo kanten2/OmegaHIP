@@ -1,3 +1,4 @@
+mod control;
 mod discovery;
 mod lifecycle;
 mod web_ui;
@@ -51,7 +52,7 @@ struct Config {
 struct App {
     models: Vec<Model>,
     client: reqwest::Client,
-    manager: Arc<tokio::sync::Mutex<Manager>>,
+    control: Arc<control::Control>,
     request_id: AtomicU64,
 }
 
@@ -91,17 +92,37 @@ async fn acquire(app: &Shared, model: &Model) -> Result<(
     eprintln!("request={request} model={} queued", model.id);
     let mut base = model.base_url.clone();
     let lease = if model.management.is_some() {
-        let guard = match tokio::time::timeout(Duration::from_secs(600), app.manager.clone().lock_owned()).await {
-            Ok(guard) => guard,
-            Err(_) => return Err(error(StatusCode::SERVICE_UNAVAILABLE, "GPU queue timed out")),
+        let c=&app.control;
+        if c.blocked(){return Err(error(StatusCode::SERVICE_UNAVAILABLE,"Stopping"))}
+        c.loading.send_if_modified(|current|{
+            if current.as_deref()==Some(&model.id){return false}
+            *current=Some(model.id.clone());
+            true
+        });
+        let mut cancel=c.loading.subscribe();
+        if cancel.borrow().as_ref()!=Some(&model.id) || c.blocked(){return Err(error(StatusCode::CONFLICT,"Load cancelled"))}
+        let guard = tokio::select! {
+            biased;
+            _ = cancel.changed() => return Err(error(StatusCode::CONFLICT, "Load cancelled")),
+            guard = c.manager.clone().lock_owned() => guard,
+            _ = tokio::time::sleep(Duration::from_secs(600)) =>
+                return Err(error(StatusCode::SERVICE_UNAVAILABLE, "GPU queue timed out")),
         };
         eprintln!("request={request} acquired wait_ms={}", started.elapsed().as_millis());
         // Finish any in-flight load/unload even if the waiting client disconnects.
         let owner = app.clone();
         let id = model.id.clone();
+        if cancel.has_changed().unwrap_or(true) || c.blocked(){return Err(error(StatusCode::CONFLICT,"Load cancelled"))}
         let transition = tokio::spawn(async move {
             let mut guard = guard;
-            let url = guard.prepare(&owner, &id).await?;
+            let url = tokio::select!{
+                biased;
+                _=cancel.changed()=>{
+                    guard.cancel_pending();
+                    return Err("Load cancelled".to_owned())
+                },
+                r=guard.prepare(&owner,&id)=>r?,
+            };
             Ok::<_, String>((guard, url))
         });
         match transition.await {
@@ -134,10 +155,16 @@ async fn chat(State(app): State<Shared>, Json(mut body): Json<Value>) -> Respons
         return error(StatusCode::NOT_FOUND, "Unknown model ID");
     };
     body["model"] = json!(model.upstream_model);
+    let released = app.control.release.subscribe();
     let (lease, base, request, started) = match acquire(&app, model).await {
         Ok(ready) => ready,
         Err(response) => return response,
     };
+    let cancel=app.control.generation();
+    if app.control.blocked() || released.has_changed().unwrap_or(true) {
+        return error(StatusCode::SERVICE_UNAVAILABLE,"Stopping")
+    }
+    control::cancellable(cancel,async {
     eprintln!("request={request} model={} forward elapsed_ms={}", model.id, started.elapsed().as_millis());
     let url = format!("{}/chat/completions", base.trim_end_matches('/'));
     let upstream = match app.client.post(url).json(&body).send().await {
@@ -183,14 +210,18 @@ async fn chat(State(app): State<Shared>, Json(mut body): Json<Value>) -> Respons
         }
         Err(_) => error(StatusCode::BAD_GATEWAY, "Invalid JSON from model server"),
     }
+    }).await
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
+    control::install();
+    if std::env::args_os().nth(1).is_some_and(|a|a=="stop"){return control::stop().await}
     if matches!(std::env::args_os().nth(1).as_deref().and_then(std::ffi::OsStr::to_str), Some("--help" | "-h")) {
         println!("OmegaHIP v{} - local chat and OpenAI-compatible API
 
 Usage:
+  omega-hip.exe stop --port <port>
   omega-hip.exe serve <model.gguf> [--draft <draft.gguf>] [--ctx <n|auto>] [--model-id <id>]
   omega-hip.exe router --models-dir <folder>
   omega-hip.exe <router.json> [--open]
@@ -227,15 +258,23 @@ Example: omega-hip.exe router --models-dir models --open", env!("CARGO_PKG_VERSI
         let path = std::env::args_os().nth(1).unwrap_or_else(|| "router.json".into());
         (serde_json::from_slice(&std::fs::read(path)?)?, std::env::args_os().skip(2).any(|a|a=="--open"))
     };
-    let listener = tokio::net::TcpListener::bind(config.listen).await?;
-    let app = router(config)?;
+    let listener = control::bind(config.listen).await?;
+    let c=Arc::new(control::Control::default());
+    let app = build_router(config,c.clone(),listener.local_addr()?)?;
     eprintln!("Listening on http://{}/v1", listener.local_addr()?);
     web_ui::announce(listener.local_addr()?, open);
-    axum::serve(listener, app).await?;
+    control::run(listener,app,c,false).await?;
     Ok(())
 }
 
+#[cfg(test)]
 fn router(config: Config) -> Result<Router, Box<dyn Error>> {
+    let addr=config.listen;
+    build_router(config,Default::default(),addr)
+}
+
+fn build_router(config:Config,c:Arc<control::Control>,addr:SocketAddr)->Result<Router,Box<dyn Error>>{
+    let local=config.models.iter().any(|m|matches!(m.management,Some(Management::LocalServer{..})));
     let mut ids = HashSet::new();
     for model in &config.models {
         if model.id.is_empty() || model.upstream_model.is_empty() || !ids.insert(&model.id) {
@@ -246,7 +285,7 @@ fn router(config: Config) -> Result<Router, Box<dyn Error>> {
     let client = reqwest::Client::builder().no_proxy().connect_timeout(Duration::from_secs(5)).build()?;
     let app = Router::new().route("/v1/models", get(list)).route("/v1/chat/completions", post(chat))
         .route("/api/models/load", post(load_model))
-        .with_state(Arc::new(App { models: config.models, client, manager: Default::default(), request_id: AtomicU64::new(1) }))
+        .with_state(Arc::new(App { models: config.models, client, control:c.clone(), request_id: AtomicU64::new(1) }))
         .merge(web_ui::routes());
-    Ok(app)
+    Ok(control::routes(app,c,addr,local))
 }

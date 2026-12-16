@@ -1,5 +1,6 @@
 ﻿$ErrorActionPreference = 'Stop'
 $target = if ($env:WEBUI_GGUF) { Get-Item -LiteralPath $env:WEBUI_GGUF }
+Write-Host '終了は Web UI の生成設定 → OmegaHIP 終了、Ctrl+C、または omega-hip.exe stop --port 19488 を使用してください。'
 if (!$target -or $target.PSIsContainer) {
     $folder = if ($target) { $target.FullName } else { Join-Path $PSScriptRoot 'models' }
     & "$PSScriptRoot\omega-hip.exe" router --models-dir $folder --listen '127.0.0.1:19488' --open
