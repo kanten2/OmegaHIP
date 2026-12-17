@@ -343,6 +343,8 @@ RX 7900 XTX の CLI 8 課題（452 生成、同一実行ファイル ABBA、各�
 
 ## チャット API の関数呼び出し
 
+Qwen4 は思考オフでも、書式例と過去の関数呼び出しに GGUF の専用トークンを使います。履歴には assistant の配列をそのまま残し、ユーザー本文に XML を埋め込まないでください。並列禁止時は Qwen4 のテンプレートに指示を追加せず、応答処理で複数呼び出しを拒否します。auto では通常回答も可能です。
+
 Qwen4-35B-A3B、Qwen3.8-27B、Qwen3.6-35B-A3B、Qwen3.5-9B の単体サーバーとルーターで `POST /v1/chat/completions` に OpenAI 形式の関数を渡せます。`MODEL_ID` は `/v1/models` の ID に置き換えます。
 
 ```json

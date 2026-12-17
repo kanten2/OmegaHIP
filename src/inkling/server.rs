@@ -1119,10 +1119,10 @@ fn infer_qwen(
         .and_then(Value::as_bool);
     let active=!job.plan.tools.is_empty();
     let prompt_result = if active || job.plan.history {
-        job.plan.prepare(&job.request.messages,q4).map_err(Into::into).and_then(|(messages,system,indices)| {
+        job.plan.prepare(&job.request.messages,q4).map_err(Into::into).and_then(|(messages,system,indices,calls)| {
             if q4 {
                 let think=think_req.unwrap_or_else(||std::env::var("INKLING_DEFAULT_THINKING").as_deref()!=Ok("0"));
-                vocab.qwen4_tools(&messages,think,&system,&indices)
+                vocab.qwen4_tools(&messages,think,&system,&indices,&calls)
             } else { vocab.chat_prompt_ex(&messages,think_req) }
         })
     } else { ordinary(&job.request).and_then(|m|vocab.chat_prompt_ex(&m,think_req)) };

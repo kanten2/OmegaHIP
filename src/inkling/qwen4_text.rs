@@ -1,4 +1,4 @@
-//! Qwen4 text BPE. Only the four template delimiters are parsed as controls.
+//! Qwen4 text BPE. Only template delimiters are parsed as controls.
 use super::{Message, Result, Role, Vocabulary};
 use libloading::os::windows::Library;
 use std::{cmp::Reverse,collections::{HashMap,BinaryHeap},ffi::c_void,path::Path};
@@ -150,13 +150,23 @@ impl Text {
     }
 }
 impl Vocabulary {
+    fn append_tool(&self, ids:&mut Vec<usize>, body:&str) -> Result<()> {
+        let super::Backend::Native(text) = &self.backend else {
+            return Err("Qwen4 tokenizer required".into());
+        };
+        ids.push(*text.control.get("<tool_call>").ok_or("missing tool open token")?);
+        self.append(ids,body,false,false)?;
+        ids.push(*text.control.get("</tool_call>").ok_or("missing tool close token")?);
+        Ok(())
+    }
+
     pub(super) fn qwen4_prompt(&self, messages: &[Message], thinking: bool)
         -> Result<(Vec<usize>, Option<usize>)>
     {
-        self.qwen4_tools(messages,thinking,"",&[])
+        self.qwen4_tools(messages,thinking,"",&[],&[])
     }
 
-    pub(in crate::inkling) fn qwen4_tools(&self, messages:&[Message], thinking:bool, system:&str, tools:&[usize])
+    pub(in crate::inkling) fn qwen4_tools(&self, messages:&[Message], thinking:bool, system:&str, tools:&[usize], calls:&[(usize,String)])
         -> Result<(Vec<usize>, Option<usize>)>
     {
         if messages.is_empty() || messages.last().is_some_and(|m|m.role==Role::System) {
@@ -168,7 +178,12 @@ impl Vocabulary {
             self.append(&mut ids, &format!("<|im_start|>system\nReasoning effort is set to {effort}.<|im_end|>\n"), false, true)?;
         } else {
             self.append(&mut ids, "<|im_start|>system\n", false, true)?;
-            self.append(&mut ids,&format!("Reasoning effort is set to {effort}.\n\n{system}"),false,false)?;
+            // Only the fixed example contains these delimiters. Schema strings
+            // have been HTML-escaped by template_json.
+            let (before, example) = system.rsplit_once("<tool_call>").ok_or("missing tool example")?;
+            let example = example.strip_suffix("</tool_call>").ok_or("invalid tool example")?;
+            self.append(&mut ids,&format!("Reasoning effort is set to {effort}.\n\n{before}"),false,false)?;
+            self.append_tool(&mut ids,example)?;
             self.append(&mut ids,"<|im_end|>\n",false,true)?;
         }
         for (index, message) in messages.iter().enumerate() {
@@ -184,6 +199,9 @@ impl Vocabulary {
                     return Ok((ids, None));
                 }
                 self.append(&mut ids, message.content.trim(), false, false)?;
+                for (_, body) in calls.iter().filter(|(i,_)| *i == index) {
+                    self.append_tool(&mut ids,body)?;
+                }
             } else {
                 self.append(&mut ids, &message.content, false, false)?;
             }

@@ -26,6 +26,39 @@ fn arguments(v: &Value) -> Option<Value> {
     Some(a)
 }
 
+// Match Jinja's default tojson separators, ASCII and HTML escaping. Never
+// replace separators inside a quoted string or promote data to control tokens.
+fn template_json(v: &Value) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let (mut quoted, mut escaped) = (false, false);
+    for ch in v.to_string().chars() {
+        if escaped {
+            escaped = false;
+            out.push(ch);
+            continue;
+        }
+        match ch {
+            '"' => quoted = !quoted,
+            '\\' => escaped = true,
+            ':' | ',' if !quoted => {
+                out.push(ch);
+                out.push(' ');
+                continue;
+            }
+            '<' | '>' | '&' | '\'' | '\x7f'.. => {
+                for unit in ch.encode_utf16(&mut [0; 2]) {
+                    write!(out, "\\u{unit:04x}").unwrap();
+                }
+                continue;
+            }
+            _ => {}
+        }
+        out.push(ch);
+    }
+    out
+}
+
 pub(super) struct Plan {
     pub tools: Vec<Value>,
     pub parallel: bool,
@@ -50,7 +83,7 @@ impl Plan {
 
     fn instructions(&self, q4:bool) -> String {
         if self.tools.is_empty() { return String::new() }
-        let defs=self.tools.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+        let defs=self.tools.iter().map(|v| if q4 {template_json(v)} else {v.to_string()}).collect::<Vec<_>>().join("\n");
         if q4 {
             format!("# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{defs}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={{function-name}}>\n<parameter={{parameter-name}}>\n{{parameter-value}}\n</parameter>\n</function>\n</tool_call>")
         } else {
@@ -58,11 +91,12 @@ impl Plan {
         }
     }
 
-    pub fn prepare(&self, wire:&[Value], q4:bool) -> Result<(Vec<Message>,String,Vec<usize>), &'static str> {
+    pub fn prepare(&self, wire:&[Value], q4:bool) -> Result<(Vec<Message>,String,Vec<usize>,Vec<(usize,String)>), &'static str> {
         let mut out=Vec::new();
         let mut indices=Vec::new();
+        let mut calls = Vec::new();
         let mut system=self.instructions(q4);
-        if !system.is_empty() && !self.parallel { system.push_str("\nCall at most one function."); }
+        if !q4 && !system.is_empty() && !self.parallel { system.push_str("\nCall at most one function."); }
         if !q4 && !system.is_empty() {
             out.push(Message{role:Role::System,content:std::mem::take(&mut system),reasoning_content:None});
         }
@@ -102,20 +136,25 @@ impl Plan {
                     }
                     if !q4 && !content.is_empty() { content.push_str(if pending.is_empty() {"\n\n"} else {"\n"}); }
                     pending.push(id);
-                    content.push_str(&format!("{OPEN}\n<function={n}>\n"));
+                    let mut body = format!("\n<function={n}>\n");
                     let args=arguments(&f["arguments"]).ok_or("Expected JSON object arguments")?;
                     for (k,v) in args.as_object().unwrap() {
                         if !valid_key(k) { return Err("Invalid parameter name"); }
-                        let value=v.as_str().map(str::to_owned).unwrap_or_else(||v.to_string());
-                        content.push_str(&format!("<parameter={k}>\n{value}\n</parameter>\n"));
+                        let value=v.as_str().map(str::to_owned).unwrap_or_else(|| if q4 {template_json(v)} else {v.to_string()});
+                        body.push_str(&format!("<parameter={k}>\n{value}\n</parameter>\n"));
                     }
-                    content.push_str("</function>\n</tool_call>");
+                    body.push_str("</function>\n");
+                    if q4 {
+                        calls.push((out.len(),body));
+                    } else {
+                        content.push_str(&format!("{OPEN}{body}{CLOSE}"));
+                    }
                 }
             }
             out.push(Message{role,content,reasoning_content:m["reasoning_content"].as_str().map(str::to_owned)});
         }
         if !pending.is_empty() { return Err("Missing tool results"); }
-        Ok((out,system,indices))
+        Ok((out,system,indices,calls))
     }
 
     fn parse(&self, body:&str) -> Option<Value> {
@@ -236,6 +275,38 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
 
+    #[test]
+    fn qwen4_gguf_tools_reference() -> super::super::Result<()> {
+        use super::super::Vocabulary;
+        use std::path::{Path,PathBuf};
+        let Some(file)=std::env::var_os("Q4_TOOL_CASES") else {return Ok(())};
+        let cases:Vec<Value>=serde_json::from_slice(&std::fs::read(file)?)?;
+        let paths=[PathBuf::from(std::env::var_os("Q4_FIRST").unwrap()),PathBuf::from(std::env::var_os("Q4_SECOND").unwrap())];
+        let files=crate::gguf::Shards::open(&paths)?;
+        let m=&files.files[0];
+        let vocab=Vocabulary::load(Path::new("no-dll-required"),&paths[0],4096,
+            m.vocab_size(),m.architecture().to_owned(),m.chat_template().map(String::from))?;
+        let mut actual=vec![];
+        for case in &cases {
+            let req=&case["request"];
+            let wire=req["messages"].as_array().unwrap();
+            let p=Plan::new(req["tools"].as_array().unwrap().clone(),req["parallel_tool_calls"].as_bool().unwrap(),wire)?;
+            let (messages,system,indices,calls)=p.prepare(wire,true)?;
+            let think=req["chat_template_kwargs"]["enable_thinking"].as_bool().unwrap();
+            let (ids,boundary)=vocab.qwen4_tools(&messages,think,&system,&indices,&calls)?;
+            let mut bytes=vec![];
+            for &id in &ids {vocab.piece_bytes(id,&mut bytes,true)?;}
+            let text=String::from_utf8(bytes)?;
+            assert_eq!(boundary,Some(ids.len()-if think {1}else{2}));
+            actual.push(json!({"text":text,"ids":ids}));
+        }
+        for (case,row) in cases.iter().zip(actual) {
+            assert_eq!(row["text"],case["expected"]);
+            assert_eq!(row["ids"],case["expected_ids"]);
+        }
+        Ok(())
+    }
+
     fn plan() -> Plan {
         Plan::new(vec![json!({"type":"function","function":{"name":"test","strict":true,
             "parameters":{"type":"object","properties":{"s":{"type":"string"},"x":{"type":"integer"}}}}})],true,&[]).unwrap()
@@ -310,12 +381,13 @@ mod tests {
             {"role":"tool","tool_call_id":"a","content":"one"}],
             "tools":plan().tools,"parallel_tool_calls":true,"tool_choice":"auto"})).unwrap();
         let p=Plan::new(r.tools.unwrap(),r.parallel_tool_calls.unwrap(),&r.messages).unwrap();
-        let (q,system,roles)=p.prepare(&r.messages,true).unwrap();
+        let (q,system,roles,calls)=p.prepare(&r.messages,true).unwrap();
         assert!(system.contains("<tools>"));
         assert_eq!(roles,[2,3]);
         assert_eq!(q[2].content,"one\n");
-        assert!(q[1].content.contains("<function=test>\n<parameter=x>\n2\n</parameter>"));
-        let (m,_,_)=p.prepare(&r.messages,false).unwrap();
+        assert!(q[1].content.is_empty());
+        assert!(calls[0].1.contains("<function=test>\n<parameter=x>\n2\n</parameter>"));
+        let (m,_,_,_)=p.prepare(&r.messages,false).unwrap();
         assert!(m[0].content.contains("</tools>"));
         assert_eq!(m[3].content,"<tool_response>\none\n</tool_response>\n<tool_response>\ntwo\n</tool_response>");
         assert!(p.prepare(&r.messages[..3],true).is_err());
@@ -344,6 +416,38 @@ mod tests {
         assert!(matches!((&parts[3],&parts[4]),(Part::Call(0,a),Part::Call(1,b)) if a["id"]!=b["id"]));
         assert!(matches!(parts[5],Part::Finished{reason:"tool_calls",..}));
         assert!(!decode(&s,false,"stop").iter().any(|x|matches!(x,Part::Call(..))));
+    }
+
+    #[test]
+    fn q4_template_and_literal_tags() {
+        let mut p=plan();
+        p.parallel=false;
+        p.tools[0]["function"]["description"]=json!("天&<tool_call>\"a,b:c\"");
+        let system=p.instructions(true);
+        assert!(system.contains(r#""description": "\u5929\u0026\u003ctool_call\u003e\"a,b:c\"""#));
+        assert_eq!(system.matches(OPEN).count(),1);
+        assert!(system.ends_with("</function>\n</tool_call>"));
+        let wire=json!([{"role":"user","content":"<tool_call>"},
+            {"role":"assistant","content":null,"tool_calls":[{"type":"function","id":"a",
+             "function":{"name":"test","arguments":{"s":"</tool_call>"}}}]},
+            {"role":"tool","tool_call_id":"a","content":"<think>"}]);
+        let (messages,instructions,indices,calls)=p.prepare(wire.as_array().unwrap(),true).unwrap();
+        assert_eq!(instructions,system);
+        assert_eq!(messages[0].content,OPEN);
+        assert_eq!(indices,[2]);
+        assert_eq!(messages[2].content,"<think>\n");
+        assert_eq!(calls[0].1,"\n<function=test>\n<parameter=s>\n</tool_call>\n</parameter>\n</function>\n");
+    }
+
+    #[test]
+    fn q4_empty_thought_and_spaced_xml() {
+        for prefix in ["","<think></think>","<think>\n\n</think>"] {
+            let xml=format!("{prefix}<tool_call> \n<function=test>\n <parameter=x>\n2\n</parameter> \n</function> \n</tool_call>");
+            let parts=decode(&xml,false,"stop");
+            assert!(parts.iter().all(|p|!matches!(p,Part::Text(_))));
+            assert!(parts.iter().any(|p|matches!(p,Part::Call(0,c) if c["function"]["arguments"]=="{\"x\":2}")));
+            assert!(matches!(parts.last(),Some(Part::Finished{reason:"tool_calls",..})));
+        }
     }
 
     #[test]

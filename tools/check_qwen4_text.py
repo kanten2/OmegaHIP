@@ -36,6 +36,7 @@ def metadata(path):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--short-answer", action="store_true", help="use a natural-stop prompt for the server check")
+    ap.add_argument("--tools", action="store_true", help="generate Q4_TOOL_CASES tool prompts from GGUF Jinja")
     ap.add_argument("--server", action="store_true", help="emit HTTP verification prompts instead")
     ap.add_argument("shard", type=Path)
     ap.add_argument("config", type=Path, help="prepared Qwen4 tokenizer.json with pre_pattern")
@@ -69,6 +70,31 @@ def main():
     src = m["chat_template"].replace("{%- generation -%}", "{%- if true -%}").replace(
         "{%- endgeneration -%}", "{%- endif -%}")
     template = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True).from_string(src)
+    if args.tools:
+        controls.update({tag: m["ggml.tokens"].index(tag) for tag in ("<tool_call>", "</tool_call>")})
+        functions = [{"type": "function", "function": {"name": "weather", "description": "天気 & <city>",
+                      "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}]
+        cases = []
+        for cities in (["Tokyo"], ["Tokyo", "Paris"]):
+            calls = [{"type": "function", "id": city,
+                      "function": {"name": "weather", "arguments": {"city": city}}} for city in cities]
+            messages = [{"role": "user", "content": "Weather in " + ", ".join(cities) + "?"}]
+            for turn in range(2):
+                if turn:
+                    messages = messages + [{"role": "assistant", "content": "", "tool_calls": calls}]
+                    messages.extend({"role": "tool", "tool_call_id": c, "content": "23" if c == "Tokyo" else "17"}
+                                    for c in reversed(cities))
+                for think in (False, True):
+                    text = template.render(messages=messages, tools=functions, enable_thinking=think,
+                                           add_generation_prompt=True)
+                    ids = []
+                    for part in regex.split("("+"|".join(map(regex.escape,controls))+")", text):
+                        ids.extend([controls[part]] if part in controls else encode(part))
+                    request = dict(tools=functions, messages=messages, parallel_tool_calls=len(cities)>1,
+                                   chat_template_kwargs=dict(enable_thinking=think))
+                    cases.append(dict(request=request, expected=text, expected_ids=ids))
+        args.output.write_text(json.dumps(cases, ensure_ascii=False, indent=2)+"\n", encoding="utf-8")
+        return
     cases = []
     for i,text in enumerate(("日本の首都は東京です。", "寿司🍣と𠮷野家、春🌸",
                              "半角ｶﾅ　全角ＡＢＣ １２３ 9707", "か\u3099／が e\u0301 é",
