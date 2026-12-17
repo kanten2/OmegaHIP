@@ -1,6 +1,12 @@
 # OmegaHIP v0.1.2｜Radeon でローカルチャット
 
-![OmegaHIP Windows x64 版 — Radeon RX 7900 XTX で Qwen4-35B-A3B が 110 tok/s 超（キャッシュ再利用時）](docs/images/OmegaHIP-social.jpg)
+<!-- github-banner -->
+![OmegaHIP v0.1.2 の7つの更新内容。自動セットアップからモデル切り替えの高速化まで](docs/images/OmegaHIP-v0.1.2-seven-social.png)
+
+[**7つの更新内容を詳しく見る** · PNG 1800 × 3160](docs/images/OmegaHIP-v0.1.2-seven-ja.png)
+
+Qwen4 のデコード速度は、8 課題で各応答の先頭トークンを除いた計 444 トークンと合計デコード時間から算出しました。
+<!-- /github-banner -->
 
 Windows x64 用の Rust / HIP 推論エンジンです。内蔵チャットと OpenAI 互換 API を使えます。配布版の起動に Rust・Python・環境変数の設定は不要です。
 

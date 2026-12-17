@@ -66,7 +66,7 @@ def zip_readme(data):
     public, marker, _ = data.partition(b"<!-- source-only -->")
     if not marker or not public.strip():
         raise ValueError("Missing public README section")
-    public = re.sub(rb"(?m)^!\[[^\r\n]*\]\(docs/images/OmegaHIP-social\.jpg\)\r?\n\r?\n", b"", public)
+    public = re.sub(rb"(?ms)^<!-- github-banner -->.*?^<!-- /github-banner -->\r?\n\r?\n", b"", public)
     return public
 
 
