@@ -62,13 +62,11 @@ def notices(packages):
 
 
 def zip_readme(data):
-    """Keep the offline guide's overview expanded in place of the repository banner."""
+    """Remove the repository banner and keep historical charts collapsed."""
     public, marker, _ = data.partition(b"<!-- source-only -->")
     if not marker or not public.strip():
         raise ValueError("Missing public README section")
-    public, count = re.subn(rb"(?m)^!\[[^\r\n]*\]\(docs/images/OmegaHIP-social\.jpg\)\r?\n\r?\n", b"", public)
-    if count:
-        public = public.replace(b"<details>", b"<details open>", 1)
+    public = re.sub(rb"(?m)^!\[[^\r\n]*\]\(docs/images/OmegaHIP-social\.jpg\)\r?\n\r?\n", b"", public)
     return public
 
 

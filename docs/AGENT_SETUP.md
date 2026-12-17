@@ -4,6 +4,16 @@ Given a repository URL, aim for one working local conversation. Use the [English
 
 The built-in UI defaults to Japanese for Japanese browser locales and English otherwise. A manual selection at the top right overrides this for the same origin when storage is available. Look for “GPU load complete” or “GPU へのロード完了”. Changing the interface language does not set the response language.
 
+Download the Windows ZIP and its .zip.sha256 from the [official release](https://github.com/kanten2/OmegaHIP/releases/tag/v0.2.0). Before extraction, run this line in PowerShell in the download folder. Continue only if it prints **True** and you trust the source. A checksum alone cannot identify the publisher.
+
+~~~powershell
+$z='omega-hip-v0.2.0-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
+~~~
+
+The executable is unsigned. If SmartScreen warns about an unrecognized app, check the filename and source before choosing **More info → Run anyway**. Stop on errors, a policy block or a malware alert. Keep protection enabled.
+
+Agents must leave SmartScreen decisions to the user.
+
 ## Runtime workflow
 
 Check the release hash and licenses below first. Preserve portable installs. Run `omega-hip.exe setup --dry-run` to inspect a plan without networking. Set HIP_PATH to a trusted local SDK if needed. For offline use, run `setup --offline --apply` or follow the README manual placement table. For missing managed DLLs use `setup --managed-only --apply` with approval for the 152 MB v0.2.3 GitHub asset. The combined `setup --apply` verifies the pinned ZIP and individual DLLs before installation. Use `--skip-inkling` for Qwen-only deployments. Use `--yes` only when authorized. Never overwrite conflicting files. Setup does not install the AMD SDK or change custom runtime directories. Run `omega-hip.exe doctor --json` under the GPU coordination rules below before loading weights.
@@ -32,6 +42,8 @@ SHA-256 `03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8`
 
 
 
+On the RX 7900 XTX, 16/16 two-turn checks reused the prefix across four Qwen models, thinking on/off and JSON/SSE. A tool-only reply has null JSON content and no SSE text, even after thinking. Auto selection can still guess missing arguments.
+
 ## Before downloading
 
 1. Confirm the repository, tag and destination. Prefer its Windows x64 release over a source build. For v0.2.0 look for `omega-hip-v0.2.0-windows-x64.zip` and `omega-hip-v0.2.0-windows-x64.zip.sha256`. Compare the ZIP hash with the first field of the sidecar. Stop on mismatch. If assets are missing, check for a user-provided local copy and report what is missing. Do not substitute an unrelated binary.
@@ -47,7 +59,7 @@ SHA-256 `03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8`
 |`gfx1101`, `gfx1102`|Experimental. Prebuilt kernels passed static checks only. No hardware tests.|
 |RDNA4 (`gfx1200`, `gfx1201`)|Experimental. Prebuilt kernels passed static checks only. No hardware tests. WMMA is disabled for safety. Numerical behavior and speed still need testing on these GPUs.|
 
-The listed models and benchmarks assume **24 GiB of VRAM**. On cards with **16 GiB or less**, the base model, optional draft and working buffers may exceed available VRAM. For Qwen4, we recommend **64 GiB of system RAM**. Testing used 128 GiB. Treat 32 GiB as a possible minimum only. We have not tested memory pressure at 32 or 64 GiB.
+The four standard models and benchmarks assume **24 GiB of VRAM**. On cards with **16 GiB or less**, the base model, optional draft and working buffers may exceed available VRAM. For Qwen4, we recommend **64 GiB of system RAM**. Testing used 128 GiB. Treat 32 GiB as a possible minimum only. We have not tested memory pressure at 32 or 64 GiB.
 
 The external DLLs described here, including `llama.dll` and `nvfp4_hip.dll`, were tested on `gfx1100` only. For another GPU, verify the required DLLs and their dependencies against your GPU, driver and HIP runtime before using them.
 
@@ -67,7 +79,7 @@ GET `/api/system/doctor` and POST `/api/system/bench` with JSON `{"model":"<id>"
 
 ## Lifecycle checks
 
-Check the binary version first. The v0.1.0 ZIP lacks these controls. On a free loopback port, test the composer stop button, then **Generation settings → Unload model** and **Exit OmegaHIP**. Closing a tab leaves the server running. Use Ctrl+C or `omega-hip.exe stop --port <port>` on 127.0.0.1 only for the instance you started.
+Check the binary version first. On a free loopback port, test the composer stop button, then **Generation settings → Unload model** and **Exit OmegaHIP**. Closing a tab leaves the server running. Use Ctrl+C or `omega-hip.exe stop --port <port>` on 127.0.0.1 only for the instance you started.
 
 POST `{}` as `application/json` to `/api/generation/stop`, `/api/models/cancel`, `/api/models/unload` or `/api/system/shutdown`. Check the listener survives unload and the child exits. Direct serve returns 409 for unload and requires shutdown. Verify PID disappearance, dedicated memory and port reuse separately. Capture the router's JSON fields `stop_prev_ms`, `spawn_to_ready_ms` and `total_switch_ms`. Check working-directory `logs/crash-*.log` for panics and redact paths before sharing.
 

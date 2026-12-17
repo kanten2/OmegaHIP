@@ -4,14 +4,16 @@
 
 A Windows x64 Rust/HIP engine with a built-in chat page and an OpenAI-compatible chat API. You can start with one model. No Rust toolchain, Python or environment variables are needed for the packaged app.
 
+[Verify the ZIP and start chatting](#quick-start-built-in-web-ui)
+
 [日本語](README.ja.md) · [Agent setup checklist](docs/AGENT_SETUP.md) · [Open WebUI](#using-with-open-webui) · [Verify your setup](#verification-commands)
 
 ![OmegaHIP built-in chat with the model picker at the top left and language switch at the top right.](docs/images/chat-en.png)
 
 <details>
-<summary>OmegaHIP v0.1.0 at a glance · setup, response times and model switching</summary>
+<summary>Historical setup illustration. Follow the current instructions below.</summary>
 
-![OmegaHIP v0.1.0 at a glance · setup, response times and model switching](docs/images/overview-en.png)
+![Historical setup illustration. Follow the current instructions below.](docs/images/overview-en.png)
 
 </details>
 
@@ -26,29 +28,29 @@ The built-in chat keeps your conversation when you switch models. On Windows x64
 
 ### Model switching in the built-in Web UI
 
-We timed **model selection to the “GPU load complete” message**. This includes releasing the old model and loading the new one. No prompt was sent and no answer was generated.
+We measured model selection to the ready indicator in Chrome, including release of the previous model. OS caches were retained. Initial load and warm-up are excluded.
 
 **Median seconds over five runs per direction.** Read from the row to the column.
 
 |From ↓ / To →|Qwen4|Qwen3.8|Qwen3.6|Inkling|
 |---|---:|---:|---:|---:|
-|Qwen4|—|6.188|6.778|9.694|
-|Qwen3.8|10.615|—|6.682|13.110|
-|Qwen3.6|10.717|6.132|—|8.567|
-|Inkling|11.485|11.118|6.983|—|
+|Qwen4|—|3.689|4.494|3.878|
+|Qwen3.8|3.922|—|4.555|3.919|
+|Qwen3.6|3.999|3.846|—|3.948|
+|Inkling|3.896|3.756|4.556|—|
 
 Qwen4 and Qwen3.6 are the 35B-A3B models. Qwen3.8 is the 27B model and Inkling denotes Inkling-2-Mini. Both Qwen3.8 and Inkling used their respective DFlash 2 drafts.
 
-We used headless Chrome and one router with OS caches retained. After the initial load and warm-up, we varied the order over five rounds of all 12 directions, for 60 measured switches. We discarded and repeated one switch when the GPU monitor could not identify a process. Individual times varied. For example, Qwen4 to Qwen3.8 took 5.767–10.871 seconds.
+The 60 switches used the reusable worker. The chart below predates this improvement.
 
-<details open>
+<details>
 <summary>Switching times · medians, ranges and all 60 measurements</summary>
 
 ![Switching times · medians, ranges and all 60 measurements](docs/images/switch-en.png)
 
 </details>
 
-### Request-triggered E2E (one observation per direction, for reference only)
+### Historical · Request-triggered E2E (one observation per direction, for reference only)
 
 In a separate test, we asked the auto router for Mount Fuji’s height in one Japanese sentence. **Time from sending the prompt to receiving the complete answer** includes both switching and generation. The UI and E2E tests used different runs, so subtracting their times cannot isolate generation time.
 
@@ -65,13 +67,19 @@ In a separate test, we asked the auto router for Mount Fuji’s height in one Ja
 |`gfx1101`, `gfx1102`|Experimental. Prebuilt kernels passed static checks only. No hardware tests.|
 |RDNA4 (`gfx1200`, `gfx1201`)|Experimental. Prebuilt kernels passed static checks only. No hardware tests. WMMA is disabled for safety. Numerical behavior and speed still need testing on these GPUs.|
 
-The listed models and benchmarks assume **24 GiB of VRAM**. On cards with **16 GiB or less**, the base model, optional draft and working buffers may exceed available VRAM. For Qwen4, we recommend **64 GiB of system RAM**. Testing used 128 GiB. Treat 32 GiB as a possible minimum only. We have not tested memory pressure at 32 or 64 GiB.
+The four standard models and benchmarks assume **24 GiB of VRAM**. On cards with **16 GiB or less**, the base model, optional draft and working buffers may exceed available VRAM. For Qwen4, we recommend **64 GiB of system RAM**. Testing used 128 GiB. Treat 32 GiB as a possible minimum only. We have not tested memory pressure at 32 or 64 GiB.
 
 On another GPU or with less than 24 GiB of VRAM, check available memory and DLL compatibility first. Start with the base alone, a short prompt and a small output limit (e.g. 32 tokens). Check the answer and memory use before increasing the limit or adding a draft.
 
 ## Quick Start (Built-in Web UI)
 
-**Signature and verification.** This release of `omega-hip.exe` is unsigned. Windows may display a warning. Download the ZIP and its matching `.sha256` from the [official release](https://github.com/kanten2/OmegaHIP/releases/tag/v0.2.0). Verify the hash before extraction using the instructions on the release page. Do not run the program if you cannot confirm the source or the hash differs.
+Download the Windows ZIP and its .zip.sha256 from the [official release](https://github.com/kanten2/OmegaHIP/releases/tag/v0.2.0). Before extraction, run this line in PowerShell in the download folder. Continue only if it prints **True** and you trust the source. A checksum alone cannot identify the publisher.
+
+~~~powershell
+$z='omega-hip-v0.2.0-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
+~~~
+
+The executable is unsigned. If SmartScreen warns about an unrecognized app, check the filename and source before choosing **More info → Run anyway**. Stop on errors, a policy block or a malware alert. Keep protection enabled.
 
 1. **Extract the release.** From the repository’s Releases page, get `omega-hip-v0.2.0-windows-x64.zip` and its `.sha256` sidecar. Compare the ZIP’s SHA-256 before extracting the entire archive into a new writable folder. GitHub’s source archive has no ready-to-run executable. Install a compatible AMD driver and the Microsoft Visual C++ x64 runtime.
 2. **Prepare the DLLs.** Use `omega-hip.exe setup --dry-run` and `omega-hip.exe setup --apply` as described below or follow the manual DLL table.
@@ -132,7 +140,7 @@ Protocol count-v1 uses a four-token warm-up limit and a fixed temperature-zero r
 
 ## Process controls
 
-On an RX 7900 XTX, stopping a streamed reply kept Inkling 2 Mini loaded. Unloading freed all dedicated memory attributed to OmegaHIP. We then switched from Qwen3.8 to Inkling and back. Web UI exit, Ctrl+C and CLI shutdown each released the listening port. These lifecycle checks were introduced in v0.1.1.
+On an RX 7900 XTX, stopping a streamed reply kept Inkling 2 Mini loaded. Unloading freed all dedicated memory attributed to OmegaHIP. We then switched from Qwen3.8 to Inkling and back. Web UI exit, Ctrl+C and CLI shutdown each released the listening port.
 
 
 The performance figures are from earlier builds. Check the installed version with `omega-hip.exe --help`.
@@ -200,6 +208,7 @@ Use the tested [Unsloth](https://huggingface.co/unsloth) quantizations below. Ma
 |Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf + shard 2|Yes|No|No|
 |Qwen3.8-27B-UD-Q4_K_M.gguf|Yes|Yes|No|
 |Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf|Yes|Yes|No|
+|Qwen3.5-9B-Q4_K_M.gguf|Yes|Yes|No|
 |Inkling-2-Mini-UD-Q4_K_M.gguf|Yes|Yes|Yes|
 
 The external DLLs described here, including `llama.dll` and `nvfp4_hip.dll`, were tested on `gfx1100` only. For another GPU, verify the required DLLs and their dependencies against your GPU, driver and HIP runtime before using them.
@@ -277,7 +286,7 @@ These charts track experimental builds on the RX 7900 XTX. Each chart has its ow
 
 ## Performance and limitations
 
-These release measurements apply only to Windows x64 on the AMD Radeon RX 7900 XTX (`gfx1100`, 24 GiB). Speeds on other GPUs are unknown. Inkling reached 72.12 tok/s on uncached short256. Warm Qwen4 prefill at 1,293 inputs took 1.9209 s versus 0.8430 s for llama.cpp. WMMA can change rounding and generated text. See the Japanese guide for the full table and precision switches.
+These historical measurements before the prefill improvements apply only to Windows x64 on the AMD Radeon RX 7900 XTX (`gfx1100`, 24 GiB). Speeds on other GPUs are unknown. Inkling reached 72.12 tok/s on uncached short256. Warm Qwen4 prefill at 1,293 inputs took 1.9209 s versus 0.8430 s for llama.cpp. WMMA can change rounding and generated text. See the Japanese guide for the full table and precision switches.
 
 ### Local model switching
 
@@ -311,6 +320,8 @@ We also verified loading and a first response with Qwen3.6-35B-A3B on the auto r
 OmegaHIP is licensed under MIT OR Apache-2.0. See [LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE). See `NOTICE.ja.txt` and `licenses/` in the ZIP. Models and external runtimes have separate terms.
 
 ## Function calls over the chat API
+
+On the RX 7900 XTX, 16/16 two-turn checks reused the prefix across four Qwen models, thinking on/off and JSON/SSE. A tool-only reply has null JSON content and no SSE text, even after thinking. Auto selection can still guess missing arguments.
 
 Qwen4 uses the GGUF control IDs for the example and for previous function calls, including when thinking is disabled. Keep the assistant's structured calls in history. Do not insert XML into user messages. With parallel calls disabled, OmegaHIP rejects multiple calls in the response without adding an extra instruction to the Qwen4 template. In auto mode the model can still choose text.
 

@@ -7,7 +7,7 @@ import re
 import subprocess
 import tempfile
 import zipfile
-from package_release import check_paths, zip_readme
+from package_release import NOTES, check_paths, zip_readme
 
 ROOT = Path(__file__).resolve().parents[1]
 ZIP = ROOT / "dist/omega-hip-v0.2.0-windows-x64.zip"
@@ -58,7 +58,11 @@ def verify():
                         assert any(path.startswith(item) for path in names), item
                     else:
                         assert item in names, item
-        assert snippets[0] == snippets[1] and len(snippets[0]) == 5
+        assert snippets[0] == snippets[1] and len(snippets[0]) == 6
+        checksum = snippets[0][0].strip()
+        assert "Get-FileHash" in checksum and ZIP.name in checksum and "\n" not in checksum
+        for guide in ("docs/AGENT_SETUP.md", *NOTES):
+            assert checksum in archive.read(guide).decode()
         assert json.loads(archive.read("router.example.json"))["listen"] == "127.0.0.1:19486"
         archive.extractall(tmp)
         folder = Path(tmp)

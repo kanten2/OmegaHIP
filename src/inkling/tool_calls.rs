@@ -199,6 +199,8 @@ fn valid_key(k:&str)->bool { !k.is_empty() && !k.contains(['<','>','\r','\n']) }
 #[derive(Default)]
 pub(super) struct Decoder {
     pending:String,
+    leading:String,
+    visible:bool,
     thinking:bool,
     call:bool,
     calls:Vec<Value>,
@@ -206,6 +208,24 @@ pub(super) struct Decoder {
 }
 
 impl Decoder {
+    // JSON maps whitespace-only content to null only when calls commit.
+    // Hold just the ambiguous prefix, never the first visible character.
+    fn text(&mut self, mut s:String, send:&impl Fn(Part)->bool)->bool {
+        if self.thinking { return send(Part::Reasoning(s)) }
+        if !self.visible {
+            if s.trim().is_empty() {
+                self.leading.push_str(&s);
+                return true
+            }
+            self.visible=true;
+            if !self.leading.is_empty() {
+                self.leading.push_str(&s);
+                s=std::mem::take(&mut self.leading);
+            }
+        }
+        send(Part::Text(s))
+    }
+
     pub fn forward(&mut self, plan:&Plan, part:Part, stream:bool, send:impl Fn(Part)->bool)->bool {
         self.send(plan,part,|p| match p {
             Part::Call(i,mut c) if stream => {
@@ -244,7 +264,7 @@ impl Decoder {
                     }).map_or(self.pending.len(),|(i,_)|i);
                     if end==0 { return true }
                     let s=self.pending.drain(..end).collect();
-                    if !send(if self.thinking {Part::Reasoning(s)} else {Part::Text(s)}) {return false}
+                    if !self.text(s,&send) {return false}
                 }
             }
             Part::Finished{mut reason,count,timings}=>{
@@ -253,7 +273,7 @@ impl Decoder {
                 } else {
                     if !self.pending.is_empty() {
                         let s=std::mem::take(&mut self.pending);
-                        if !send(if self.thinking {Part::Reasoning(s)} else {Part::Text(s)}) {return false}
+                        if !self.text(s,&send) {return false}
                     }
                     if reason=="stop" && !self.calls.is_empty() {
                         reason="tool_calls";
@@ -261,6 +281,9 @@ impl Decoder {
                             if !send(Part::Call(i,c)) {return false}
                         }
                     }
+                }
+                if reason!="tool_calls" && !self.leading.is_empty() && !send(Part::Text(std::mem::take(&mut self.leading))) {
+                    return false
                 }
                 send(Part::Finished{reason,count,timings})
             }
@@ -329,13 +352,14 @@ mod tests {
             assert_eq!(post(choice,false).await.unwrap().status(),StatusCode::BAD_REQUEST);
         }
         let worker=tokio::task::spawn_blocking(move||{
-            for active in [false,true,true] {
+            for n in [0,1,1,2,2] {
+                let active=n>0;
                 let job=rx.blocking_recv().unwrap();
                 assert_eq!(!job.plan.tools.is_empty(),active);
                 job.ready.send(Ok(8)).unwrap();
                 let mut d=Decoder::default();
                 let mut emit=|part| d.forward(&job.plan,part,job.request.stream,|p|job.parts.blocking_send(p).is_ok());
-                let text=if active {format!("<think>考</think>{CALL}")} else {"ok".into()};
+                let text=if active {format!("<think>考</think>\n\n{}",vec![CALL;n].join("\n\n"))} else {"ok".into()};
                 for c in text.chars(){assert!(emit(Part::Text(c.into())))}
                 assert!(emit(Part::Finished{reason:"stop",count:3,timings:Default::default()}));
                 if job.request.stream {
@@ -346,26 +370,33 @@ mod tests {
         });
         let none:Value=post(json!("none"),false).await.unwrap().json().await.unwrap();
         assert_eq!(none["choices"][0]["message"]["content"],"ok");
-        let reply:Value=post(json!("auto"),false).await.unwrap().json().await.unwrap();
-        let choice=&reply["choices"][0];
-        assert_eq!(choice["finish_reason"],"tool_calls");
-        let message=&choice["message"];
-        assert_eq!(message["reasoning_content"],"考");
-        assert_eq!(message["content"],Value::Null);
-        assert_eq!(message["tool_calls"][0]["function"]["arguments"],"{}");
-        let s=post(json!("auto"),true).await.unwrap().text().await.unwrap();
-        assert!(s.trim_end().ends_with("[DONE]"));
-        let events:Vec<Value>=s.lines().filter_map(|l|l.strip_prefix("data: "))
-            .filter(|l|*l!="[DONE]").map(|l|serde_json::from_str(l).unwrap()).collect();
-        assert_eq!(events[1]["choices"][0]["delta"],json!({"reasoning_content":"考"}));
-        let call=&events[2]["choices"][0]["delta"]["tool_calls"][0];
-        assert_eq!(call["index"],0);
-        assert_eq!(call["function"]["name"],"test");
-        assert_eq!(call["function"]["arguments"],"");
-        assert_eq!(events[3]["choices"][0]["delta"]["tool_calls"][0],json!({"index":0,"function":{"arguments":"{}"}}));
-        assert_eq!(events[4]["choices"][0]["finish_reason"],"tool_calls");
-        assert_eq!(events[5]["usage"]["completion_tokens"],3);
-        assert!(events[5]["timings"].is_object());
+        for n in 1..=2 {
+            let reply:Value=post(json!("auto"),false).await.unwrap().json().await.unwrap();
+            let choice=&reply["choices"][0];
+            assert_eq!(choice["finish_reason"],"tool_calls");
+            let message=&choice["message"];
+            assert_eq!(message["reasoning_content"],"考");
+            assert_eq!(message["content"],Value::Null);
+            assert_eq!(message["tool_calls"][0]["function"]["arguments"],"{}");
+            let s=post(json!("auto"),true).await.unwrap().text().await.unwrap();
+            assert!(s.trim_end().ends_with("[DONE]"));
+            let events:Vec<Value>=s.lines().filter_map(|l|l.strip_prefix("data: "))
+                .filter(|l|*l!="[DONE]").map(|l|serde_json::from_str(l).unwrap()).collect();
+            assert_eq!(events[1]["choices"][0]["delta"],json!({"reasoning_content":"考"}));
+            assert_eq!(message["tool_calls"].as_array().unwrap().len(),n);
+            assert!(events.iter().all(|e|e["choices"][0]["delta"]["content"].as_str().unwrap_or("").is_empty()));
+            for i in 0..n {
+                let call=&events[2+2*i]["choices"][0]["delta"]["tool_calls"][0];
+                assert_eq!(call["index"],i);
+                assert_eq!(call["function"]["name"],"test");
+                assert_eq!(call["function"]["arguments"],"");
+                assert_eq!(events[3+2*i]["choices"][0]["delta"]["tool_calls"][0],json!({"index":i,"function":{"arguments":message["tool_calls"][i]["function"]["arguments"]}}));
+                assert_eq!(call["function"]["name"],message["tool_calls"][i]["function"]["name"]);
+            }
+            assert_eq!(events[2+2*n]["choices"][0]["finish_reason"],"tool_calls");
+            assert_eq!(events[3+2*n]["usage"]["completion_tokens"],3);
+            assert!(events[3+2*n]["timings"].is_object());
+        }
         worker.await.unwrap();
         server.abort();
     }
@@ -402,6 +433,33 @@ mod tests {
         for c in input.chars(){assert!(d.send(&p,Part::Text(c.to_string()),send));}
         d.send(&p,Part::Finished{count:1,timings:Default::default(),reason},send);
         out.into_inner()
+    }
+
+    #[test]
+    fn tool_only_whitespace_at_character_boundaries() {
+        for n in 1..=2 {
+            let input=format!("<think>考</think>\n\n{} \n",vec![CALL;n].join("\n\n"));
+            let parts=decode(&input,true,"stop");
+            assert_eq!(parts.len(),n+2);
+            assert!(matches!(&parts[0],Part::Reasoning(s) if s=="考"));
+            for i in 0..n {
+                assert!(matches!(&parts[i+1],Part::Call(j,v) if *j==i && v["function"]==json!({"name":"test","arguments":"{}"})));
+            }
+            assert!(matches!(parts.last(),Some(Part::Finished{reason:"tool_calls",..})));
+        }
+    }
+
+    #[test]
+    fn first_visible_text_flushes_prefix_immediately() {
+        for suffix in ["",CALL] {
+            let parts=decode(&format!("</think>\n\nこんにちは{suffix}"),true,"stop");
+            assert!(matches!(&parts[0],Part::Text(s) if s=="\n\nこ"));
+            assert_eq!(parts.iter().filter_map(|p|if let Part::Text(s)=p {Some(s.as_str())} else {None}).collect::<String>(),"\n\nこんにちは");
+        }
+        for reason in ["stop","length"] {
+            let parts=decode("</think>\n\n",true,reason);
+            assert!(matches!(&parts[0],Part::Text(s) if s=="\n\n"));
+        }
     }
 
     const CALL:&str=r#"<tool_call>{"name":"test","arguments":{}}</tool_call>"#;
