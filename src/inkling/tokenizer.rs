@@ -478,7 +478,7 @@ impl Vocabulary {
         self.piece_bytes(token, pending, false)
     }
 
-    fn piece_bytes(&self, token: usize, pending: &mut Vec<u8>, special: bool) -> Result<()> {
+    pub(super) fn piece_bytes(&self, token: usize, pending: &mut Vec<u8>, special: bool) -> Result<()> {
         let dll = match &self.backend {
             Backend::Native(q) => return q.decode(token, pending, special),
             Backend::Llama(dll) => dll,

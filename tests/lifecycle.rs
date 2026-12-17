@@ -18,9 +18,20 @@ async fn mock_backend(){
             Json(json!({"status":"ok"}))
         }))
         .route("/v1/models",get(||async{Json(json!({"data":[{"id":"mock"}]}))}))
-        .route("/v1/chat/completions",post(move ||async move{
+        .route("/v1/chat/completions",post(move |Json(body):Json<serde_json::Value>|async move{
+            use axum::response::IntoResponse;
+            if body["tools"].is_array(){
+                let mut response=json!({"model":"mock","echo":body,"choices":[{"finish_reason":"tool_calls"}]});
+                let calls=&body["messages"][1]["tool_calls"];
+                if body["stream"]==true{
+                    response["choices"][0]["delta"]=json!({"tool_calls":calls});
+                    return ([("content-type","text/event-stream")],format!("data: {response}\n\ndata: [DONE]\n\n")).into_response()
+                }
+                response["choices"][0]["message"]=json!({"tool_calls":calls});
+                return Json(response).into_response()
+            }
             std::fs::write(dir.join("generation"),"").unwrap();
-            std::future::pending::<()>().await
+            std::future::pending::<axum::response::Response>().await
         }));
     axum::serve(listener,app).await.unwrap();
 }
@@ -181,4 +192,30 @@ async fn job_reaps_child_during_load(){
     f.child.wait().unwrap();
     until(||!alive(pid)).await;
     chat.abort();
+}
+
+#[tokio::test]
+async fn router_forwards_tool_history_and_calls(){
+    let mut f=Fixture::start().await;
+    std::fs::write(f.dir.join("ready"),"").unwrap();
+    for stream in [false,true] {
+        let body=json!({"model":"mock","stream":stream,"tool_choice":"auto","parallel_tool_calls":false,
+            "tools":[{"type":"function","function":{"name":"get_time"}}],
+            "messages":[{"role":"user","content":"time"},
+            {"role":"assistant","content":null,"tool_calls":[{"id":"call_a","type":"function","function":{"name":"get_time","arguments":"{}"}}]},
+            {"role":"tool","tool_call_id":"call_a","content":"11"}]});
+        let raw=f.client.post(format!("{}/v1/chat/completions",f.base)).json(&body)
+            .send().await.unwrap().error_for_status().unwrap().text().await.unwrap();
+        let data=if stream {
+            assert!(raw.contains("data: [DONE]"));
+            raw.lines().find_map(|l|l.strip_prefix("data: {").map(|_|&l[6..])).unwrap()
+        } else {&raw};
+        let v:serde_json::Value=serde_json::from_str(data).unwrap();
+        assert_eq!(v["echo"],body);
+        let c=&v["choices"][0];
+        assert_eq!(c["finish_reason"],"tool_calls");
+        assert_eq!(c[if stream{"delta"}else{"message"}]["tool_calls"],body["messages"][1]["tool_calls"]);
+    }
+    f.action("/api/system/shutdown").await;
+    f.exited().await;
 }

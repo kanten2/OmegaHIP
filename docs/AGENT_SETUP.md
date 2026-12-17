@@ -77,3 +77,16 @@ POST `{}` as `application/json` to `/api/generation/stop`, `/api/models/cancel`,
 2. Start direct `serve` on the requested base (first shard for Qwen4). Wait for its Web UI log. Verify GET `/health` returns status ok and GET `/v1/models` lists the expected ID. Direct IDs include the shard suffix by default. For the first test, use a short prompt and a small output limit (e.g. `max_tokens` of 32). On another GPU or below 24 GiB, start with the base alone. Check the startup log for an automatically selected draft before sending. Verify the answer and memory use before adding a draft or increasing the limit.
 3. For model switching, stop only your test process before starting the auto router. Check GET `/v1/models`, POST `/api/models/load` with the chosen ID and confirm status ready. Verify a short answer through the UI or POST `/v1/chat/completions` with that ID, a user message and a small positive max_tokens. The router has no `/health` route (404). Check health during the direct test, or mark it inapplicable if only router mode was requested. Loading can evict the active model.
 4. Report release hash, installation, model and runtime locations, mode, port, browser and API URLs, model IDs, health and load responses, generation result and unresolved issues. Say whether the server is running, how to restart it and how to stop it with Ctrl+C. A model list alone does not verify inference.
+
+## Function calls over the chat API
+
+Qwen4-35B-A3B, Qwen3.8-27B, Qwen3.6-35B-A3B and Qwen3.5-9B accept OpenAI function tools at `POST /v1/chat/completions` through the router or a direct server. Use the model ID from `/v1/models`.
+
+```json
+{"model":"MODEL_ID","messages":[{"role":"user","content":"Get the weather in Tokyo."}],"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}],"tool_choice":"auto","parallel_tool_calls":false}
+```
+
+- With `auto` (default), a text answer is valid. `none` hides definitions. Required and named choices return HTTP 400. Inkling 2 Mini returns 400 for active tools or tool history.
+- On `finish_reason: "tool_calls"`, append the assistant message including its calls, nullable content and any `reasoning_content`. Parse each `function.arguments` string as JSON. Validate the name, arguments and permissions before running anything in your client. OmegaHIP and its UI never execute functions. `strict` is forwarded as a hint without constrained decoding.
+- Append one `{"role":"tool","tool_call_id":"CALL_ID","content":"23 C"}` per ID. Resend the same tools, options and extended messages for prefix reuse. Text parts are accepted. Multiple calls are allowed by default.
+- For SSE, concatenate `delta.tool_calls` arguments by index. Text and reasoning stream separately. Calls arrive after generation completes. Wait for the final reason and `[DONE]`. Truncated, malformed, undeclared or excess calls with parallelism disabled yield `length` without executable calls. Retry with a sufficient token limit.

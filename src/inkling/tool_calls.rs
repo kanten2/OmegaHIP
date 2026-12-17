@@ -1,0 +1,369 @@
+//! Qwen function protocol. Execution and schema enforcement belong to the client.
+use super::{Message, Part};
+use super::super::tokenizer::Role;
+use serde_json::{Value, json};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const OPEN: &str = "<tool_call>";
+const CLOSE: &str = "</tool_call>";
+const EXAMPLE: &str = "<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n</function>\n</tool_call>";
+
+fn name(s: &str) -> bool {
+    (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b,b'_'|b'-'))
+}
+
+fn text(v: &Value) -> Option<String> {
+    if let Some(s) = v.as_str() { return Some(s.into()); }
+    v.as_array()?.iter().map(|p| match p["type"].as_str() {
+        Some("text"|"input_text"|"output_text") => p["text"].as_str(),
+        _ => p.as_str(),
+    }).collect()
+}
+
+fn arguments(v: &Value) -> Option<Value> {
+    let a = if let Some(s)=v.as_str() { serde_json::from_str(s).ok()? } else { v.clone() };
+    a.as_object()?;
+    Some(a)
+}
+
+pub(super) struct Plan {
+    pub tools: Vec<Value>,
+    pub parallel: bool,
+    pub history: bool,
+}
+
+impl Plan {
+    pub fn new(tools: Vec<Value>, parallel: bool, wire: &[Value]) -> Result<Self, &'static str> {
+        let mut names = std::collections::HashSet::new();
+        for tool in &tools {
+            let f=&tool["function"];
+            let n=f["name"].as_str().unwrap_or("");
+            if tool["type"]!="function" || !name(n) || !names.insert(n)
+                || !(f["parameters"].is_null() || f["parameters"].is_object())
+                || !(f["strict"].is_null() || f["strict"].is_boolean()) {
+                return Err("Expected unique function tools with valid names and object parameters");
+            }
+        }
+        let history=wire.iter().any(|m| m["role"]=="tool" || !m["tool_calls"].is_null() && m["tool_calls"].as_array().is_none_or(|a|!a.is_empty()));
+        Ok(Self{tools,parallel,history})
+    }
+
+    fn instructions(&self, q4:bool) -> String {
+        if self.tools.is_empty() { return String::new() }
+        let defs=self.tools.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+        if q4 {
+            format!("# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{defs}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={{function-name}}>\n<parameter={{parameter-name}}>\n{{parameter-value}}\n</parameter>\n</function>\n</tool_call>")
+        } else {
+            format!("# Tools\n\nYou have access to the following functions:\n\n<tools>\n{defs}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n{EXAMPLE}\n\nSpecify all required parameters. If no function is needed, answer normally.")
+        }
+    }
+
+    pub fn prepare(&self, wire:&[Value], q4:bool) -> Result<(Vec<Message>,String,Vec<usize>), &'static str> {
+        let mut out=Vec::new();
+        let mut indices=Vec::new();
+        let mut system=self.instructions(q4);
+        if !system.is_empty() && !self.parallel { system.push_str("\nCall at most one function."); }
+        if !q4 && !system.is_empty() {
+            out.push(Message{role:Role::System,content:std::mem::take(&mut system),reasoning_content:None});
+        }
+        let mut pending=Vec::new();
+        let mut results=std::collections::HashMap::new();
+        for m in wire {
+            if m["role"]=="tool" {
+                let id=m["tool_call_id"].as_str().ok_or("Missing tool_call_id")?;
+                if !pending.contains(&id) || results.insert(id,text(&m["content"]).ok_or("Expected text tool result")?).is_some() {
+                    return Err("Unknown or duplicate tool_call_id");
+                }
+                if results.len()==pending.len() {
+                    let mut group=Vec::new();
+                    for key in pending.drain(..) {
+                        let s=results.remove(key).unwrap();
+                        if q4 {
+                            indices.push(out.len());
+                            out.push(Message{role:Role::User,content:format!("{s}\n"),reasoning_content:None});
+                        } else { group.push(format!("<tool_response>\n{s}\n</tool_response>")); }
+                    }
+                    if !q4 { out.push(Message{role:Role::User,content:group.join("\n"),reasoning_content:None}); }
+                }
+                continue;
+            }
+            if !pending.is_empty() { return Err("Missing tool results"); }
+            let role:Role=serde_json::from_value(m["role"].clone()).map_err(|_|"Invalid role")?;
+            let mut content=if m["content"].is_null() && role==Role::Assistant && m["tool_calls"].is_array() {
+                String::new()
+            } else { text(&m["content"]).ok_or("Expected text content")? };
+            if !m["tool_calls"].is_null() {
+                for call in m["tool_calls"].as_array().ok_or("Expected tool_calls array")? {
+                    let f=&call["function"];
+                    let n=f["name"].as_str().ok_or("Missing function name")?;
+                    let id=call["id"].as_str().ok_or("Missing call ID")?;
+                    if role!=Role::Assistant || call["type"]!="function" || !name(n) || id.is_empty() || pending.contains(&id) {
+                        return Err("Invalid assistant tool call");
+                    }
+                    if !q4 && !content.is_empty() { content.push_str(if pending.is_empty() {"\n\n"} else {"\n"}); }
+                    pending.push(id);
+                    content.push_str(&format!("{OPEN}\n<function={n}>\n"));
+                    let args=arguments(&f["arguments"]).ok_or("Expected JSON object arguments")?;
+                    for (k,v) in args.as_object().unwrap() {
+                        if !valid_key(k) { return Err("Invalid parameter name"); }
+                        let value=v.as_str().map(str::to_owned).unwrap_or_else(||v.to_string());
+                        content.push_str(&format!("<parameter={k}>\n{value}\n</parameter>\n"));
+                    }
+                    content.push_str("</function>\n</tool_call>");
+                }
+            }
+            out.push(Message{role,content,reasoning_content:m["reasoning_content"].as_str().map(str::to_owned)});
+        }
+        if !pending.is_empty() { return Err("Missing tool results"); }
+        Ok((out,system,indices))
+    }
+
+    fn parse(&self, body:&str) -> Option<Value> {
+        let (n,args)=if let Some(xml)=body.trim().strip_prefix("<function=") {
+            let (n,rest)=xml.split_once('>')?;
+            let mut tail=rest.strip_suffix("</function>")?.trim();
+            let f=&self.tools.iter().find(|t| t["function"]["name"]==n)?["function"];
+            let mut args=json!({});
+            while !tail.is_empty() {
+                let (k,rest)=tail.strip_prefix("<parameter=")?.split_once('>')?;
+                if !valid_key(k) || args.get(k).is_some() { return None }
+                let (raw,next)=rest.split_once("</parameter>")?;
+                let raw=raw.strip_prefix('\n').unwrap_or(raw);
+                let raw=raw.strip_suffix('\n').unwrap_or(raw);
+                let ty=&f["parameters"]["properties"][k]["type"];
+                let value=if ty=="string" || ty.as_array().is_some_and(|a|a.iter().any(|s|s=="string")) {
+                    Value::String(raw.into())
+                } else {
+                    match serde_json::from_str(raw) {
+                        Ok(v)=>v,
+                        Err(_) if ty.is_null()=>Value::String(raw.into()),
+                        _=>return None,
+                    }
+                };
+                args[k]=value;
+                tail=next.trim();
+            }
+            (n.to_owned(),args)
+        } else {
+            let v:Value=serde_json::from_str(body).ok()?;
+            (v["name"].as_str()?.to_owned(),arguments(&v["arguments"])?)
+        };
+        if !self.tools.iter().any(|t| t["function"]["name"]==n) { return None }
+        static NEXT:AtomicU64=AtomicU64::new(1);
+        let id=format!("call_{}_{}",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed));
+        Some(json!({"id":id,"type":"function","function":{"name":n,"arguments":args.to_string()}}))
+    }
+}
+
+fn valid_key(k:&str)->bool { !k.is_empty() && !k.contains(['<','>','\r','\n']) }
+
+#[derive(Default)]
+pub(super) struct Decoder {
+    pending:String,
+    thinking:bool,
+    call:bool,
+    calls:Vec<Value>,
+    invalid:bool,
+}
+
+impl Decoder {
+    pub fn forward(&mut self, plan:&Plan, part:Part, stream:bool, send:impl Fn(Part)->bool)->bool {
+        self.send(plan,part,|p| match p {
+            Part::Call(i,mut c) if stream => {
+                let args=std::mem::replace(&mut c["function"]["arguments"],json!(""));
+                send(Part::Call(i,c)) && send(Part::Arguments(i,args))
+            }
+            p=>send(p)
+        })
+    }
+
+    // Only ordinary text and reasoning stream immediately. Commit the call set together
+    // after a clean end so a truncated second call cannot execute a partial transaction.
+    fn send(&mut self, plan:&Plan, part:Part, send:impl Fn(Part)->bool)->bool {
+        match part {
+            Part::Text(s)=>{
+                self.pending.push_str(&s);
+                loop {
+                    if self.call {
+                        let Some(end)=self.pending.find(CLOSE) else { return true };
+                        if let Some(c)=plan.parse(&self.pending[..end]) { self.calls.push(c); }
+                        else { self.invalid=true; }
+                        self.pending.drain(..end+CLOSE.len());
+                        self.call=false;
+                        continue;
+                    }
+                    let tags:&[&str]=if self.thinking { &["</think>"] } else { &[OPEN,"<think>","</think>"] };
+                    if let Some(tag)=tags.iter().find(|t|self.pending.starts_with(**t)) {
+                        self.call=*tag==OPEN;
+                        self.thinking=*tag=="<think>";
+                        self.pending.drain(..tag.len());
+                        continue;
+                    }
+                    let end=self.pending.match_indices('<').find(|(i,_)|{
+                        let suffix=&self.pending[*i..];
+                        tags.iter().any(|t|t.starts_with(suffix)||suffix.starts_with(t))
+                    }).map_or(self.pending.len(),|(i,_)|i);
+                    if end==0 { return true }
+                    let s=self.pending.drain(..end).collect();
+                    if !send(if self.thinking {Part::Reasoning(s)} else {Part::Text(s)}) {return false}
+                }
+            }
+            Part::Finished{mut reason,count,timings}=>{
+                if self.call || self.invalid || (!plan.parallel && self.calls.len()>1) || (!self.pending.is_empty() && self.pending.len()>1) {
+                    reason="length";
+                } else {
+                    if !self.pending.is_empty() {
+                        let s=std::mem::take(&mut self.pending);
+                        if !send(if self.thinking {Part::Reasoning(s)} else {Part::Text(s)}) {return false}
+                    }
+                    if reason=="stop" && !self.calls.is_empty() {
+                        reason="tool_calls";
+                        for (i,c) in self.calls.drain(..).enumerate() {
+                            if !send(Part::Call(i,c)) {return false}
+                        }
+                    }
+                }
+                send(Part::Finished{reason,count,timings})
+            }
+            other=>send(other),
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    fn plan() -> Plan {
+        Plan::new(vec![json!({"type":"function","function":{"name":"test","strict":true,
+            "parameters":{"type":"object","properties":{"s":{"type":"string"},"x":{"type":"integer"}}}}})],true,&[]).unwrap()
+    }
+
+    #[tokio::test]
+    async fn chat_http_choices_json_and_sse() {
+        use super::super::*;
+        let (tx,mut rx)=mpsc::channel::<Job>(1);
+        let state=ServerState{dense:true,queue:tx,model_id:Arc::from("q")};
+        let socket=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url=format!("http://{}/v1/chat/completions",socket.local_addr().unwrap());
+        let server=tokio::spawn(async move{axum::serve(socket,routes(state)).await.unwrap()});
+        let client=reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
+        let post=|choice:Value,stream:bool| client.post(&url).json(&json!({
+            "model":"q","messages":[{"role":"user","content":"question"}],"tools":plan().tools,
+            "tool_choice":choice,"stream":stream,"stream_options":{"include_usage":true}
+        })).send();
+        for choice in [json!("required"),json!({"type":"function","function":{"name":"test"}})] {
+            assert_eq!(post(choice,false).await.unwrap().status(),StatusCode::BAD_REQUEST);
+        }
+        let worker=tokio::task::spawn_blocking(move||{
+            for active in [false,true,true] {
+                let job=rx.blocking_recv().unwrap();
+                assert_eq!(!job.plan.tools.is_empty(),active);
+                job.ready.send(Ok(8)).unwrap();
+                let mut d=Decoder::default();
+                let mut emit=|part| d.forward(&job.plan,part,job.request.stream,|p|job.parts.blocking_send(p).is_ok());
+                let text=if active {format!("<think>考</think>{CALL}")} else {"ok".into()};
+                for c in text.chars(){assert!(emit(Part::Text(c.into())))}
+                assert!(emit(Part::Finished{reason:"stop",count:3,timings:Default::default()}));
+                if job.request.stream {
+                    assert!(emit(Part::Usage{count:3,timings:Default::default()}));
+                    assert!(emit(Part::Done));
+                }
+            }
+        });
+        let none:Value=post(json!("none"),false).await.unwrap().json().await.unwrap();
+        assert_eq!(none["choices"][0]["message"]["content"],"ok");
+        let reply:Value=post(json!("auto"),false).await.unwrap().json().await.unwrap();
+        let choice=&reply["choices"][0];
+        assert_eq!(choice["finish_reason"],"tool_calls");
+        let message=&choice["message"];
+        assert_eq!(message["reasoning_content"],"考");
+        assert_eq!(message["content"],Value::Null);
+        assert_eq!(message["tool_calls"][0]["function"]["arguments"],"{}");
+        let s=post(json!("auto"),true).await.unwrap().text().await.unwrap();
+        assert!(s.trim_end().ends_with("[DONE]"));
+        let events:Vec<Value>=s.lines().filter_map(|l|l.strip_prefix("data: "))
+            .filter(|l|*l!="[DONE]").map(|l|serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(events[1]["choices"][0]["delta"],json!({"reasoning_content":"考"}));
+        let call=&events[2]["choices"][0]["delta"]["tool_calls"][0];
+        assert_eq!(call["index"],0);
+        assert_eq!(call["function"]["name"],"test");
+        assert_eq!(call["function"]["arguments"],"");
+        assert_eq!(events[3]["choices"][0]["delta"]["tool_calls"][0],json!({"index":0,"function":{"arguments":"{}"}}));
+        assert_eq!(events[4]["choices"][0]["finish_reason"],"tool_calls");
+        assert_eq!(events[5]["usage"]["completion_tokens"],3);
+        assert!(events[5]["timings"].is_object());
+        worker.await.unwrap();
+        server.abort();
+    }
+
+    #[test]
+    fn render_history() {
+        let r: super::super::Request=serde_json::from_value(json!({"model":"q","messages":[
+            {"role":"user","content":"question"},
+            {"role":"assistant","content":null,"tool_calls":[
+                {"type":"function","id":"a","function":{"name":"test","arguments":"{\"x\":2}"}},
+                {"type":"function","id":"b","function":{"name":"test","arguments":"{}"}}]},
+            {"role":"tool","tool_call_id":"b","content":[{"type":"text","text":"two"}]},
+            {"role":"tool","tool_call_id":"a","content":"one"}],
+            "tools":plan().tools,"parallel_tool_calls":true,"tool_choice":"auto"})).unwrap();
+        let p=Plan::new(r.tools.unwrap(),r.parallel_tool_calls.unwrap(),&r.messages).unwrap();
+        let (q,system,roles)=p.prepare(&r.messages,true).unwrap();
+        assert!(system.contains("<tools>"));
+        assert_eq!(roles,[2,3]);
+        assert_eq!(q[2].content,"one\n");
+        assert!(q[1].content.contains("<function=test>\n<parameter=x>\n2\n</parameter>"));
+        let (m,_,_)=p.prepare(&r.messages,false).unwrap();
+        assert!(m[0].content.contains("</tools>"));
+        assert_eq!(m[3].content,"<tool_response>\none\n</tool_response>\n<tool_response>\ntwo\n</tool_response>");
+        assert!(p.prepare(&r.messages[..3],true).is_err());
+    }
+
+    fn decode(input:&str,parallel:bool,reason:&'static str)->Vec<Part> {
+        let mut d=Decoder::default();
+        let mut p=plan();
+        p.parallel=parallel;
+        let out=RefCell::new(Vec::new());
+        let send=|x| {out.borrow_mut().push(x);true};
+        for c in input.chars(){assert!(d.send(&p,Part::Text(c.to_string()),send));}
+        d.send(&p,Part::Finished{count:1,timings:Default::default(),reason},send);
+        out.into_inner()
+    }
+
+    const CALL:&str=r#"<tool_call>{"name":"test","arguments":{}}</tool_call>"#;
+
+    #[test]
+    fn split_every_character() {
+        let s=format!("<think>考</think>本文{CALL}{CALL}");
+        let parts=decode(&s,true,"stop");
+        assert!(matches!(&parts[0],Part::Reasoning(s) if s=="考"));
+        assert!(matches!(&parts[1],Part::Text(s) if s=="本"));
+        assert!(matches!(&parts[2],Part::Text(s) if s=="文"));
+        assert!(matches!((&parts[3],&parts[4]),(Part::Call(0,a),Part::Call(1,b)) if a["id"]!=b["id"]));
+        assert!(matches!(parts[5],Part::Finished{reason:"tool_calls",..}));
+        assert!(!decode(&s,false,"stop").iter().any(|x|matches!(x,Part::Call(..))));
+    }
+
+    #[test]
+    fn structured_arguments() {
+        let c=plan().parse(r#"<function=test>
+<parameter=s>001</parameter>
+<parameter=x>2</parameter>
+<parameter=b>true</parameter>
+<parameter=a>[1,2]</parameter>
+<parameter=o>{"quote":"\"\\\n"}</parameter>
+</function>"#).unwrap();
+        assert_eq!(arguments(&c["function"]["arguments"]).unwrap(),json!({"s":"001","x":2,"b":true,"a":[1,2],"o":{"quote":"\"\\\n"}}));
+    }
+
+    #[test]
+    fn reject_incomplete_set() {
+        for s in ["<tool_ca","<tool_call>","<tool_call>{</tool_call>","<tool_call><function=other></function></tool_call>"] {
+            let events=decode(&format!("{CALL}{s}"),true,"stop");
+            assert!(matches!(events.as_slice(),[Part::Finished{reason:"length",..}]));
+        }
+        assert!(matches!(decode(CALL,true,"length").as_slice(),[Part::Finished{reason:"length",..}]));
+    }
+}

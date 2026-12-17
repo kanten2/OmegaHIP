@@ -341,6 +341,19 @@ RX 7900 XTX の CLI 8 課題（452 生成、同一実行ファイル ABBA、各�
 
 配布物の権利表示は NOTICE.ja.txt と licenses/ にあります。本体は MIT OR Apache-2.0（[LICENSE-MIT](LICENSE-MIT) または [LICENSE-APACHE](LICENSE-APACHE)）です。モデルと外部 DLL には各提供元の条件が適用されます。
 
+## チャット API の関数呼び出し
+
+Qwen4-35B-A3B、Qwen3.8-27B、Qwen3.6-35B-A3B、Qwen3.5-9B の単体サーバーとルーターで `POST /v1/chat/completions` に OpenAI 形式の関数を渡せます。`MODEL_ID` は `/v1/models` の ID に置き換えます。
+
+```json
+{"model":"MODEL_ID","messages":[{"role":"user","content":"Get the weather in Tokyo."}],"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}],"tool_choice":"auto","parallel_tool_calls":false}
+```
+
+- 既定の `auto` では通常回答も可能です。`none` は定義を渡しません。`required` と関数名指定、Inkling 2 Mini でのツール有効化・ツール履歴は HTTP 400 になります。
+- `finish_reason: "tool_calls"` のとき、`content: null` や `reasoning_content` を含めて assistant メッセージを履歴に追加します。`function.arguments` の JSON 文字列を解析し、関数名・引数・実行権限をクライアントで検証してください。OmegaHIP と内蔵 UI は関数を実行しません。`strict` はモデルへの指示で、文法強制はありません。
+- 各 ID に対して `{"role":"tool","tool_call_id":"CALL_ID","content":"23 C"}` を追加します。テキスト配列も使えます。プレフィックス再利用のため、同じ定義と設定で履歴を再送します。既定では複数呼び出しを許可します。
+- SSE は `delta.tool_calls` の index ごとに引数を連結します。本文と思考は別々に流れ、呼び出しは生成完了後に届きます。終了理由と `[DONE]` を確認してください。途中打ち切り、記法不正、未定義関数、並列禁止時の複数呼び出しでは `length` となり、呼び出しを返しません。必要に応じて生成上限を増やしてください。
+
 <!-- source-only -->
 ## 開発
 

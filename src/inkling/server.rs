@@ -1,3 +1,5 @@
+#[path = "tool_calls.rs"]
+mod calls;
 use crate::startup::{self,timed};
 use super::{
     Engine, PromptCachePool, Result,
@@ -45,7 +47,9 @@ struct Request {
     #[serde(skip)]
     benchmark: bool,
     model: String,
-    messages: Vec<Message>,
+    messages: Vec<Value>,
+    tools: Option<Vec<Value>>,
+    parallel_tool_calls: Option<bool>,
     #[serde(default)]
     stream: bool,
     #[serde(alias = "max_completion_tokens")]
@@ -68,14 +72,22 @@ struct StreamOptions {
 }
 
 struct Job {
+    plan: calls::Plan,
     request: Request,
     ready: oneshot::Sender<std::result::Result<usize, String>>,
     parts: mpsc::Sender<Part>,
     stops: Vec<String>,
 }
 
+fn ordinary(request:&Request)->Result<Vec<Message>> {
+    Ok(request.messages.iter().map(|v| Message::deserialize(v)).collect::<std::result::Result<_,_>>()?)
+}
+
 enum Part {
     Text(String),
+    Reasoning(String),
+    Call(usize, Value),
+    Arguments(usize, Value),
     Finished { reason: &'static str, count: usize, timings: GenerationTimings },
     Usage { count: usize, timings: GenerationTimings },
     Done,
@@ -129,7 +141,7 @@ async fn models(State(state): State<ServerState>) -> Json<Value> {
     )
 }
 
-async fn chat(State(state): State<ServerState>, Json(request): Json<Request>) -> Response {
+async fn chat(State(state): State<ServerState>, Json(mut request): Json<Request>) -> Response {
     if request.model != state.model_id.as_ref() {
         return error(StatusCode::NOT_FOUND, "Unknown model ID");
     }
@@ -147,8 +159,6 @@ async fn chat(State(state): State<ServerState>, Json(request): Json<Request>) ->
     if request.max_tokens == Some(0) {
         return error(StatusCode::BAD_REQUEST, "max_tokens must be positive");
     }
-    // Open WebUI can provide optional tools even for ordinary text chats.
-    // In auto mode a plain text answer is valid; required or named calls are not supported.
     if request
         .tool_choice
         .as_ref()
@@ -159,6 +169,13 @@ async fn chat(State(state): State<ServerState>, Json(request): Json<Request>) ->
             "Required or named tool calls are unsupported",
         );
     }
+    let tools = if request.tool_choice.as_ref().and_then(Value::as_str)==Some("none") {
+        Vec::new()
+    } else { request.tools.take().unwrap_or_default() };
+    let plan = match calls::Plan::new(tools, request.parallel_tool_calls.unwrap_or(true), &request.messages) {
+        Ok(plan)=>plan,
+        Err(e)=>return error(StatusCode::BAD_REQUEST,e),
+    };
     let stops: Vec<String> = match &request.stop {
         None => Vec::new(),
         Some(Value::String(s)) => vec![s.clone()],
@@ -190,6 +207,7 @@ async fn chat(State(state): State<ServerState>, Json(request): Json<Request>) ->
     let (parts, mut receiver) = mpsc::channel(8);
     if queue
         .try_send(Job {
+            plan,
             request,
             ready,
             parts,
@@ -223,11 +241,17 @@ async fn chat(State(state): State<ServerState>, Json(request): Json<Request>) ->
                     rx.recv().await.map(|part| (part, rx))
                 })
                 .map(move |part| {
-                    if matches!(&part,Part::Text(s) if !s.is_empty()) && ttft.is_none(){ttft=Some(begin.elapsed().as_secs_f64()*1000.)}
+                    if matches!(&part,Part::Text(s)|Part::Reasoning(s) if !s.is_empty()) && ttft.is_none(){ttft=Some(begin.elapsed().as_secs_f64()*1000.)}
                     if let Part::Finished{count,timings,..}=&part{
                         if !benchmark{crate::status::save(timings.to_json(prompt_count,*count),ttft,prompt_count+count)}
                     }
                     let data = match part {
+                        Part::Reasoning(s) => chunk(&id,&model_id,json!([{"index":0,"delta":{"reasoning_content":s},"finish_reason":null}])),
+                        Part::Call(index,mut call) => {
+                            call["index"]=json!(index);
+                            chunk(&id,&model_id,json!([{"index":0,"delta":{"tool_calls":[call]},"finish_reason":null}]))
+                        }
+                        Part::Arguments(index,args) => chunk(&id,&model_id,json!([{"index":0,"delta":{"tool_calls":[{"index":index,"function":{"arguments":args}}]},"finish_reason":null}])),
                         Part::Text(text) => chunk(
                             &id,
                             &model_id,
@@ -267,17 +291,30 @@ async fn chat(State(state): State<ServerState>, Json(request): Json<Request>) ->
     }
 
     let mut content = String::new();
+    let mut reasoning = String::new();
+    let mut functions = Vec::new();
     while let Some(part) = receiver.recv().await {
         match part {
+            Part::Reasoning(s) => {
+                ttft.get_or_insert_with(||begin.elapsed().as_secs_f64()*1000.);
+                reasoning.push_str(&s)
+            }
+            Part::Call(_,call) => functions.push(call),
             Part::Text(text) => {
                 if !text.is_empty() && ttft.is_none(){ttft=Some(begin.elapsed().as_secs_f64()*1000.)}
                 content.push_str(&text)
             },
             Part::Finished { reason, count, timings } => {
                 if !benchmark{crate::status::save(timings.to_json(prompt_count,count),ttft,prompt_count+count)}
+                let mut message=json!({"role":"assistant","content":content});
+                if !functions.is_empty() {
+                    if content.trim().is_empty(){message["content"]=Value::Null}
+                    message["tool_calls"]=Value::Array(functions);
+                }
+                if !reasoning.is_empty(){message["reasoning_content"]=Value::String(reasoning)}
                 return Json(json!({
                     "id":id,"object":"chat.completion","created":0,"model":model_id.as_ref(),
-                    "choices":[{"index":0,"message":{"role":"assistant","content":content},"finish_reason":reason}],
+                    "choices":[{"index":0,"message":message,"finish_reason":reason}],
                     "usage":usage(prompt_count,count),"timings":timings.to_json(prompt_count,count)
                 }))
                 .into_response();
@@ -531,7 +568,11 @@ fn infer(
     end_tokens: &[usize],
     job: Job,
 ) -> Result<()> {
-    let prompt = match vocab.chat_prompt(&job.request.messages) {
+    if job.plan.history || !job.plan.tools.is_empty() {
+        let _=job.ready.send(Err("Inkling tool calls are unsupported. Use Qwen or tool_choice none.".into()));
+        return Ok(());
+    }
+    let prompt = match ordinary(&job.request).and_then(|m|vocab.chat_prompt(&m)) {
         Ok(prompt) => prompt,
         Err(e) => {
             let _ = job.ready.send(Err(e.to_string()));
@@ -1076,7 +1117,16 @@ fn infer_qwen(
         .as_ref()
         .and_then(|v| v.get("enable_thinking"))
         .and_then(Value::as_bool);
-    let (prompt, checkpoint) = match vocab.chat_prompt_ex(&job.request.messages, think_req) {
+    let active=!job.plan.tools.is_empty();
+    let prompt_result = if active || job.plan.history {
+        job.plan.prepare(&job.request.messages,q4).map_err(Into::into).and_then(|(messages,system,indices)| {
+            if q4 {
+                let think=think_req.unwrap_or_else(||std::env::var("INKLING_DEFAULT_THINKING").as_deref()!=Ok("0"));
+                vocab.qwen4_tools(&messages,think,&system,&indices)
+            } else { vocab.chat_prompt_ex(&messages,think_req) }
+        })
+    } else { ordinary(&job.request).and_then(|m|vocab.chat_prompt_ex(&m,think_req)) };
+    let (prompt, checkpoint) = match prompt_result {
         Ok(p) => p,
         Err(e) => {
             let _ = job.ready.send(Err(e.to_string()));
@@ -1093,7 +1143,12 @@ fn infer_qwen(
     if job.ready.send(Ok(prompt.len())).is_err() {
         return Ok(());
     }
-    let emit = |part| job.parts.blocking_send(part).is_ok();
+    let mut decoder=calls::Decoder::default();
+    let send=|part| job.parts.blocking_send(part).is_ok();
+    let mut emit=|part| {
+        if !active {return send(part)}
+        decoder.forward(&job.plan,part,job.request.stream,send)
+    };
     // The prompt already opens `<think>\n`; echo it so OpenAI-style UIs render the reasoning block.
     let thinking_on = checkpoint.is_some()
         && think_req.unwrap_or(std::env::var("INKLING_DEFAULT_THINKING").as_deref() != Ok("0"));
@@ -1136,7 +1191,7 @@ fn infer_qwen(
             count += 1;
             if let Some(ids)=&mut trace { ids.push(id); }
             if !end_tokens.contains(&id) {
-                vocab.append_piece(id, &mut pending)?;
+                vocab.piece_bytes(id, &mut pending, active)?;
             }
             let text = take_text(&mut pending, false);
             let (safe, stop) = filter_stop(&mut withheld, &job.stops, text, false);

@@ -153,11 +153,27 @@ impl Vocabulary {
     pub(super) fn qwen4_prompt(&self, messages: &[Message], thinking: bool)
         -> Result<(Vec<usize>, Option<usize>)>
     {
+        self.qwen4_tools(messages,thinking,"",&[])
+    }
+
+    pub(in crate::inkling) fn qwen4_tools(&self, messages:&[Message], thinking:bool, system:&str, tools:&[usize])
+        -> Result<(Vec<usize>, Option<usize>)>
+    {
+        if messages.is_empty() || messages.last().is_some_and(|m|m.role==Role::System) {
+            return Err("Expected user, assistant or tool message".into());
+        }
         let mut ids = Vec::new();
         let effort = if thinking { "high" } else { "off" };
-        self.append(&mut ids, &format!("<|im_start|>system\nReasoning effort is set to {effort}.<|im_end|>\n"), false, true)?;
+        if system.is_empty() {
+            self.append(&mut ids, &format!("<|im_start|>system\nReasoning effort is set to {effort}.<|im_end|>\n"), false, true)?;
+        } else {
+            self.append(&mut ids, "<|im_start|>system\n", false, true)?;
+            self.append(&mut ids,&format!("Reasoning effort is set to {effort}.\n\n{system}"),false,false)?;
+            self.append(&mut ids,"<|im_end|>\n",false,true)?;
+        }
         for (index, message) in messages.iter().enumerate() {
-            self.append(&mut ids, &format!("<|im_start|>{}\n", message.role.as_str()), false, true)?;
+            let role=if tools.contains(&index) {"tool"} else {message.role.as_str()};
+            self.append(&mut ids, &format!("<|im_start|>{role}\n"), false, true)?;
             // Only the template can emit control tokens. Never parse message text as special.
             if message.role == Role::Assistant {
                 self.append(&mut ids, "<think>", false, true)?;
