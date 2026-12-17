@@ -10,10 +10,10 @@ With warm OS caches, median switching times ranged from 3.689 to 4.556 seconds a
 
 ## First run
 
-Download the Windows ZIP and its .zip.sha256 from the [official release](https://github.com/kanten2/OmegaHIP/releases/tag/v0.2.0). Before extraction, run this line in PowerShell in the download folder. Continue only if it prints **True** and you trust the source. A checksum alone cannot identify the publisher.
+Download the Windows ZIP and its .zip.sha256 from the [official release](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.2). Before extraction, run this line in PowerShell in the download folder. Continue only if it prints **True** and you trust the source. A checksum alone cannot identify the publisher.
 
 ~~~powershell
-$z='omega-hip-v0.2.0-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
+$z='omega-hip-v0.1.2-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
 ~~~
 
 The executable is unsigned. If SmartScreen warns about an unrecognized app, check the filename and source before choosing **More info → Run anyway**. Stop on errors, a policy block or a malware alert. Keep protection enabled.

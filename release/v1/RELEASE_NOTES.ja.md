@@ -10,10 +10,10 @@ OS キャッシュ維持時の全 12 方向の切替中央値は 3.689〜4.556 �
 
 ## 初回起動
 
-[公式リリース](https://github.com/kanten2/OmegaHIP/releases/tag/v0.2.0) から Windows ZIP と同名の .zip.sha256 を保存します。展開前に両方を置いたフォルダーで PowerShell を開き、次の 1 行を実行してください。ハッシュだけでは発行元を証明できません。入手元を信頼でき、**True** と表示された場合だけ進みます。
+[公式リリース](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.2) から Windows ZIP と同名の .zip.sha256 を保存します。展開前に両方を置いたフォルダーで PowerShell を開き、次の 1 行を実行してください。ハッシュだけでは発行元を証明できません。入手元を信頼でき、**True** と表示された場合だけ進みます。
 
 ~~~powershell
-$z='omega-hip-v0.2.0-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
+$z='omega-hip-v0.1.2-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
 ~~~
 
 実行ファイルは未署名です。SmartScreen が未認識のアプリと表示した場合はファイル名と入手元を再確認してから **詳細情報 → 実行** を選びます。エラー、管理ポリシーによる禁止、脅威の検出時は中止してください。保護機能は無効にしません。

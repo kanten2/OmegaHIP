@@ -10,7 +10,7 @@ import zipfile
 from package_release import NOTES, check_paths, zip_readme
 
 ROOT = Path(__file__).resolve().parents[1]
-ZIP = ROOT / "dist/omega-hip-v0.2.0-windows-x64.zip"
+ZIP = ROOT / "dist/omega-hip-v0.1.2-windows-x64.zip"
 
 
 def verify_path_filter():
@@ -72,8 +72,10 @@ def verify():
             return subprocess.run([exe, *args], cwd=folder, capture_output=True, timeout=10,
                                   creationflags=subprocess.CREATE_NO_WINDOW)
 
+        version = run("--version")
+        assert version.returncode == 0 and version.stdout.strip() == b"0.1.2"
         help_result = run("--help")
-        assert help_result.returncode == 0 and b"OmegaHIP v0.2.0" in help_result.stdout
+        assert help_result.returncode == 0 and b"OmegaHIP v0.1.2" in help_result.stdout
         for command in ("setup", "doctor", "bench"):
             assert f"omega-hip.exe {command}".encode() in help_result.stdout
         preview = run("setup", "--dry-run", "--managed-only", "--skip-inkling")

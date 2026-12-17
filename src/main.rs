@@ -241,6 +241,10 @@ async fn run() -> Result<(), Box<dyn Error>> {
     match std::env::args_os().nth(1).as_deref().and_then(std::ffi::OsStr::to_str){
         #[cfg(windows)]
         Some("setup") => return setup::cli(),
+        Some("--version" | "-V") => {
+            println!("{}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
         Some("doctor") => return doctor::cli(),
         Some("bench") => return bench::cli().await,
         _=>{}

@@ -84,7 +84,7 @@ def package(meta):
         files[name] = zip_readme((ROOT / name).read_bytes())
     for name in ["start-webui.bat", "start-webui.ps1", "router.example.json", "NOTICE.ja.txt"]:
         files[name] = (ASSETS / name).read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
-    out = ROOT / "dist/omega-hip-v0.2.0-windows-x64.zip"
+    out = ROOT / "dist/omega-hip-v0.1.2-windows-x64.zip"
     out.parent.mkdir(exist_ok=True)
     for name, data in files.items():
         if name.lower().endswith((".dll", ".gguf", ".pdb", ".exe")) and name != exe.name:
