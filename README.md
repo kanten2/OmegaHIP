@@ -1,15 +1,25 @@
 # OmegaHIP v0.1.3 · Local chat on AMD Radeon
 
-**Using Qwen4?** On the RX 7900 XTX, standard-precision prefill and Adaptive MTP are enabled out of the box.
-
-- Choose `UD-IQ3_XXS` or [UD-IQ4_XS](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-IQ4_XS). Keep both shards of the same quantization together. Direct `serve` supports `--ctx` up to 131,072 positions if memory permits.
-- Faster prefill is optional. Set `$env:QWEN4_PREFILL_FAST_WMMA="1"` in PowerShell before starting. Long prompts may produce different answers. Set `$env:QWEN4_PREFILL_FAST_WMMA="0"` and restart to return to standard precision.
-
 A Windows x64 Rust/HIP engine with a built-in chat page and an OpenAI-compatible chat API. You can start with one model. No Rust toolchain, Python or environment variables are needed for the packaged app.
 
 [Verify the ZIP and start chatting](#quick-start-built-in-web-ui)
 
 [日本語](README.ja.md) · [Agent setup checklist](docs/AGENT_SETUP.md) · [Open WebUI](#using-with-open-webui) · [Verify your setup](#verification-commands)
+
+## What’s new since v0.1.2
+
+1. **Faster Qwen4 generation with Adaptive MTP.** On the RX 7900 XTX at temperature 0, OmegaHIP adjusts the verification width from 2 to 4 and returns to ordinary decoding when speculation stops helping.
+2. **A second Qwen4 quantization.** Choose [`UD-IQ4_XS`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-IQ4_XS) or the existing `UD-IQ3_XXS`. Keep both GGUF shards of the same quantization together. No conversion is needed.
+3. **Qwen4 context expands from 4K to 128K.** For long documents and conversations, direct `serve` accepts `--ctx` up to 131,072. The usable length depends on quantization and available VRAM.
+4. **Faster long prompts.** Standard Qwen4 prefill reuses weights across input tokens and speeds up attention. An optional `FAST_WMMA` mode offers higher throughput.
+5. **A 27B option for 16 GiB cards.** Qwen3.5-27B Q3_K_M used about 13.67 GiB of dedicated VRAM at a context of 2,048 on an RX 7900 XTX with a simulated 16 GiB limit. Physical 16 GiB cards remain untested.
+6. **Faster prefill and decoding for 27B models.** Optimized matrix operations accelerate Qwen3.8-27B and Qwen3.5-27B Q3_K_M without external BLAS libraries.
+7. **Better GPU selection at startup.** OmegaHIP skips unsupported integrated GPUs and prefers the supported discrete card with the most VRAM. Check the selected GPU and driver version with `omega-hip.exe doctor --report`.
+8. **Improved Qwen4 sampling.** Speculative decoding now supports positive temperatures with `0 < top_p < 1`. It accounts for the entire vocabulary and checks all scores when the candidate list is insufficient.
+
+**Start with standard prefill.** To try faster long prompts, set `$env:QWEN4_PREFILL_FAST_WMMA="1"` in PowerShell before launch. Rounding can change the answer. Set it to `"0"` and restart to restore standard prefill.
+
+On the RX 7900 XTX, Qwen4-35B-A3B `UD-IQ4_XS` decoded at **233.0 token/s** for a short prompt (36 in, 64 out) and **154.1 token/s** for a 512-token response. Both used standard settings at temperature 0. [Test conditions and long prompts](release/v1/RELEASE_NOTES.md)
 
 ![OmegaHIP built-in chat with the model picker at the top left and language switch at the top right.](docs/images/chat-en.png)
 
@@ -303,7 +313,7 @@ These charts track experimental builds on the RX 7900 XTX. Each chart has its ow
 
 ## Performance and limitations
 
-These historical measurements before the prefill improvements apply only to Windows x64 on the AMD Radeon RX 7900 XTX (`gfx1100`, 24 GiB). Speeds on other GPUs are unknown. Inkling reached 72.12 tok/s on uncached short256. Warm Qwen4 prefill at 1,293 inputs took 1.9209 s versus 0.8430 s for llama.cpp. WMMA can change rounding and generated text. See the Japanese guide for the full table and precision switches.
+These historical measurements before the prefill improvements apply only to Windows x64 on the AMD Radeon RX 7900 XTX (`gfx1100`, 24 GiB). Speeds on other GPUs are unknown. Inkling reached 72.12 tok/s on uncached short256. Warm Qwen4 prefill took 1.9209 s for 1,293 input tokens. WMMA can change rounding and generated text. See the Japanese guide for the full table and precision switches.
 
 ### Local model switching
 

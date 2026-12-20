@@ -1,29 +1,39 @@
 # OmegaHIP v0.1.3 for Windows x64
 
-Qwen4-35B-A3B now runs directly from either the `UD-IQ4_XS` or `UD-IQ3_XXS` split GGUF. Keep both shards of the same quantization together. OmegaHIP uses native HIP without external BLAS libraries.
+Qwen4-35B-A3B processes long documents and generates answers faster. On the RX 7900 XTX, Adaptive MTP runs automatically with standard prefill precision.
 
-## What changes for you
+## What’s new since v0.1.2
 
-- On an RX 7900 XTX, Adaptive MTP adjusts greedy verification width between 2, 3 and 4 and can fall back to ordinary decoding. To disable MTP, set `QWEN4_MTP=0` before launch.
-- Standard prefill is the default. For faster long prompts on Qwen4, set `$env:QWEN4_PREFILL_FAST_WMMA="1"` in PowerShell and restart. Rounding can change the answer. Set it to `"0"` to restore standard prefill.
-- Positive-temperature Qwen4 sampling with `0 < top_p < 1` can use width-2 speculation. It accounts for the whole vocabulary and reads all logits if the candidate set is insufficient. `top_p=1` uses ordinary sampling. Set `QWEN4_MTP_SAMPLE=0` to disable speculative sampling. A seed does not guarantee the same text across methods.
-- Faster long prompts for Qwen3.8-27B and Qwen3.5-27B Q3_K_M. For 16 GiB cards, the latter is an additional candidate tested under a simulated limit. For a smaller first model, try Qwen3.5-9B Q4_K_M.
-- GPU selection skips unsupported devices. Run `omega-hip.exe doctor --report` to check the selected GPU and driver. Only the RX 7900 XTX (24 GiB) has full hardware validation. Other GPUs, including RDNA4, remain experimental.
+1. **Faster Qwen4 generation with Adaptive MTP.** On the RX 7900 XTX at temperature 0, OmegaHIP adjusts the verification width from 2 to 4 and returns to ordinary decoding when speculation stops helping.
+2. **A second Qwen4 quantization.** Choose `UD-IQ4_XS` or the existing `UD-IQ3_XXS`. Keep both GGUF shards of the same quantization together. No conversion is needed.
+3. **Qwen4 context expands from 4K to 128K.** For long documents and conversations, direct `serve` accepts `--ctx` up to 131,072. The usable length depends on quantization and available VRAM.
+4. **Faster long prompts.** Standard Qwen4 prefill reuses weights across input tokens and speeds up attention. An optional `FAST_WMMA` mode offers higher throughput.
+5. **A 27B option for 16 GiB cards.** Qwen3.5-27B Q3_K_M used about 13.67 GiB of dedicated VRAM at a context of 2,048 on an RX 7900 XTX with a simulated 16 GiB limit. Physical 16 GiB cards remain untested.
+6. **Faster prefill and decoding for 27B models.** Optimized matrix operations accelerate Qwen3.8-27B and Qwen3.5-27B Q3_K_M without external BLAS libraries.
+7. **Better GPU selection at startup.** OmegaHIP skips unsupported integrated GPUs and prefers the supported discrete card with the most VRAM. Check the selected GPU and driver version with `omega-hip.exe doctor --report`.
+8. **Improved Qwen4 sampling.** Speculative decoding now supports positive temperatures with `0 < top_p < 1`. It accounts for the entire vocabulary and checks all scores when the candidate list is insufficient.
 
-## Qwen4-35B-A3B UD-IQ4_XS on RX 7900 XTX
+**Start with standard prefill.** To try faster long prompts, set `$env:QWEN4_PREFILL_FAST_WMMA="1"` in PowerShell before launch. Rounding can change the answer. Set it to `"0"` and restart to restore standard prefill.
 
-|Input → output|Metric (token/s)|OmegaHIP standard|Fast option|Strata 0.1.76¹|llama.cpp b13435¹|
-|---|---|---:|---:|---:|---:|
-|36 → 64|Decode (MTP off)|102.9|—|93.1|104.9|
-|36 → 64|Decode|233.0|—|151.7|105.1|
-|53 → 512|Decode|154.1|—|155.9|106.6|
-|3,612 → 64|Prefill / Decode|1,167.2 / 146.1|2,240.6 / 127.1|2,036.2 / 160.5|1,659.5 / 102.9|
-|14,784 → 64|Prefill / Decode|1,116.6 / 108.3|2,243.1 / 118.7|2,434.7 / 154.2|2,674.5 / 97.5|
-|29,974 → 64|Prefill / Decode|—|2,203.6 / 127.6|2,507.2 / 149.4|2,681.3 / 92.1|
+## Qwen4 performance
 
-Windows x64, FP16 KV, empty prompt cache, temperature 0, thinking off. Context sizes are 4K, 16K and 32K. OmegaHIP uses Adaptive MTP unless marked off. The two 4K runs per mode are averaged, except for the single MTP-off run. The 16K and 32K rows are single retrieval checks. All reported long runs retrieved the code. Six standard 32K runs were excluded for GPU contention. The fast option is shown separately because its output may differ.
+We tested `UD-IQ4_XS` on an RX 7900 XTX (24 GiB). Prefill measures prompt processing. Decode measures generation after the first token.
 
-¹ Historical measurements with the same quantization and input lengths, using Strata MTP width 4 and llama.cpp MTP on unless marked off. These engines were not rerun alongside this build. Their reported Decode rates include the first token. OmegaHIP excludes it. The numbers are provided for context.
+|Input → output|Metric (token/s)|OmegaHIP standard|Fast option|
+|---|---|---:|---:|
+|36 → 64|Decode (MTP off)|102.9|—|
+|36 → 64|Decode|233.0|—|
+|53 → 512|Decode|154.1|—|
+|3,612 → 64|Prefill / Decode|1,167.2 / 146.1|2,240.6 / 127.1|
+|14,784 → 64|Prefill / Decode|1,116.6 / 108.3|2,243.1 / 118.7|
+|29,974 → 64|Prefill / Decode|—|2,203.6 / 127.6|
+
+Windows x64, FP16 KV, empty cache, temperature 0, thinking off. Adaptive MTP was active unless marked off. Prompts through 3,612 tokens used a 4K context and two runs per setting, averaged. The MTP-off, 16K and 32K results are single runs. GPU contention excluded all six standard 32K runs. Fast mode peaked at 21.42 GiB of dedicated VRAM at 32K.
+
+## Settings and validation
+
+- Set `QWEN4_MTP=0` to turn off MTP entirely or `QWEN4_MTP_SAMPLE=0` to turn it off only for positive temperatures. At positive temperatures, `top_p=1` uses ordinary sampling. A shared seed does not guarantee identical text across methods.
+- We verified first responses and finish reasons across six models in seven configurations on the RX 7900 XTX. All seven released dedicated VRAM to 0 B on unload and allowed port reuse after shutdown. Other GPUs, including RDNA4, remain experimental.
 
 When using function tools, check whether the model requested every call. In the IQ4_XS test, a question about two cities returned only Tokyo. Explicitly requesting two parallel calls produced both results in JSON and SSE.
 
