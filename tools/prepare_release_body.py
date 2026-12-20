@@ -5,6 +5,11 @@ import re
 
 
 def section(text, japanese):
+    # ZIP and repository notes use local paths. Releases need tag-pinned images.
+    version = re.search(r"^# OmegaHIP (v[0-9.]+) ", text, re.M)
+    if version:
+        base = "https://github.com/kanten2/OmegaHIP/raw/refs/tags/" + version[1] + "/docs/images/"
+        text = text.replace("](../../docs/images/", "](" + base)
     lines = text.strip().splitlines()
     if lines and lines[0].startswith("# OmegaHIP "):
         lines.pop(0)

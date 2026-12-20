@@ -7,6 +7,8 @@ All 210 switches passed across 7 configurations and 42 directions.
 
 Tested on Windows x64 with an RX 7900 XTX (24 GiB). We retained OS caches and excluded initial loads and warm-up. For switches between 35B-class models, median times from model selection to the ready indicator ranged from 4.106 to 4.791 seconds across directions (5 runs each).
 
+![Eight updates covering Qwen4 generation, long prompts, 27B models and GPU selection](../../docs/images/v013-updates-en.png)
+
 ## What’s new since v0.1.2
 
 1. **Faster Qwen4 generation with Adaptive MTP.** On the RX 7900 XTX at temperature 0, OmegaHIP adjusts the verification width from 2 to 4 and returns to ordinary decoding when speculation stops helping.
@@ -20,7 +22,15 @@ Tested on Windows x64 with an RX 7900 XTX (24 GiB). We retained OS caches and ex
 
 **Start with standard prefill.** To try faster long prompts, set `$env:QWEN4_PREFILL_FAST_WMMA="1"` in PowerShell before launch. Rounding can change the answer. Set it to `"0"` and restart to restore standard prefill.
 
-## Qwen4 performance
+## Qwen4 speed comparison (UD-IQ3_XXS)
+
+We tested the published v0.1.2 build and the v0.1.3 release candidate with the same model and prompts. Prefill for a 3,612-token prompt rose from **681.5 to 1,569.5 token/s (2.30×)**. Decode for a counting task with a 36-token prompt rose from **142.0 to 246.3 token/s (1.73×)**.
+
+![Qwen4 UD-IQ3_XXS prefill and decode rates, median of four runs per build](../../docs/images/v013-speed-en.png)
+
+RX 7900 XTX, 4,096-token context, temperature 0, thinking off, empty KV cache and 64 output tokens. Both builds used default MTP settings. Decode excludes the first token. Figures are medians of four runs per build in ABBA and BAAB order (A = v0.1.2, B = v0.1.3).
+
+## Qwen4 performance (UD-IQ4_XS)
 
 We tested `UD-IQ4_XS` on an RX 7900 XTX (24 GiB). Prefill measures prompt processing. Decode measures generation after the first token.
 
@@ -34,6 +44,10 @@ We tested `UD-IQ4_XS` on an RX 7900 XTX (24 GiB). Prefill measures prompt proces
 |29,974 → 64|Prefill / Decode|—|2,203.6 / 127.6|
 
 Windows x64, FP16 KV, empty cache, temperature 0, thinking off. Adaptive MTP was active unless marked off. Prompts through 3,612 tokens used a 4K context and two runs per setting, averaged. The MTP-off, 16K and 32K results are single runs. GPU contention excluded all six standard 32K runs. Fast mode peaked at 21.42 GiB of dedicated VRAM at 32K.
+
+## Model switching time
+
+![Median times for 42 directions, from 1.474 to 4.791 seconds. Rows are sources and columns are destinations.](../../docs/images/v013-switch-en.png)
 
 ## Settings and validation
 

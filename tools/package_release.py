@@ -14,6 +14,8 @@ ZIP = ROOT / f"dist/omega-hip-v{VERSION}-windows-x64.zip"
 ASSETS = ROOT / "release/v1"
 IMAGES = tuple(f"docs/images/{chart}-{lang}.png"
                for lang in ("en", "ja") for chart in ("chat", "overview", "switch", "prefill", "decode"))
+NOTE_IMAGES = tuple(f"docs/images/v013-{chart}-{lang}.png"
+                    for lang in ("en", "ja") for chart in ("updates", "speed", "switch"))
 NOTES = ("release/v1/RELEASE_NOTES.md", "release/v1/RELEASE_NOTES.ja.md")
 
 
@@ -80,7 +82,7 @@ def package(meta):
              "licenses/ggml-MIT.txt": (ASSETS / "ggml-MIT.txt").read_bytes(),
              "licenses/Rust.html": (sysroot / "share/doc/rust/COPYRIGHT-library.html").read_bytes(),
              "licenses/crates.txt": notices(meta["packages"])}
-    for name in ("LICENSE-MIT", "LICENSE-APACHE", *IMAGES, *NOTES):
+    for name in ("LICENSE-MIT", "LICENSE-APACHE", *IMAGES, *NOTE_IMAGES, *NOTES):
         files[name] = (ROOT / name).read_bytes()
     for name in ("README.md", "README.ja.md"):
         files[name] = zip_readme((ROOT / name).read_bytes())
