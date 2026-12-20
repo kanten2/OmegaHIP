@@ -7,7 +7,7 @@ $ErrorActionPreference='Stop'
 Get-ChildItem Env: | Where-Object Name -Match '^(INKLING_|QWEN)' | ForEach-Object {
     [Environment]::SetEnvironmentVariable($_.Name,$null,'Process')
 }
-$archive=(Resolve-Path 'dist/omega-hip-v0.1.2-windows-x64.zip').Path
+$archive=(Resolve-Path 'dist/omega-hip-v0.1.3-windows-x64.zip').Path
 if((Get-FileHash $archive).Hash -ne (Get-Content "$archive.sha256").Split(' ')[0]){throw 'Checksum mismatch'}
 $parent=(Resolve-Path -LiteralPath $TempParent).Path
 $folder='OmegaHIP setup '+[guid]::NewGuid().ToString('N')
@@ -53,7 +53,7 @@ try {
     Push-Location -LiteralPath $root
     try {
         $help=.\omega-hip.exe --help
-        if($LASTEXITCODE -or $help[0] -notlike 'OmegaHIP v0.1.2*'){throw 'Help failed'}
+        if($LASTEXITCODE -or $help[0] -notlike 'OmegaHIP v0.1.3*'){throw 'Help failed'}
         .\omega-hip.exe inspect-dflash .\models\Qwen3.8-27B-UD-Q4_K_M.gguf .\models\Qwen3.8-27B-DFlash2-Q4_K_M.gguf
         if($LASTEXITCODE){throw 'Qwen draft failed'}
         .\omega-hip.exe inspect-dflash .\models\Inkling-2-Mini-UD-Q4_K_M.gguf .\models\Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf

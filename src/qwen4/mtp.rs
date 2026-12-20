@@ -4,7 +4,7 @@ use std::io::Write;
 
 pub(super) struct Draft {
     pub block:Layer, head:Hc, pub enorm:Ptr, pub hnorm:Ptr, pub eh:Matrix,
-    pub hc:DeviceBuffer, pub width:usize,
+    pub hc_stage:DeviceBuffer, pub hc_carry:DeviceBuffer, pub width:usize,
 }
 
 pub(super) fn copy(hip:&QwenHip,dst:Ptr,src:Ptr,n:usize)->Result<()> {
@@ -51,12 +51,13 @@ impl Draft {
     let eh=mat("eh_proj",2*x.d,x.d)?;
     let enorm=norm("enorm",x.d)?;
     let hnorm=norm("hnorm",x.hidden)?;
-    // Row 0 is the zero carry for BOS. Row p+1 is the target output at p.
-    let hc=zero(hip,(x.limit+1)*x.hidden*4)?;
+    // Compact 64-row staging buffer (2 MiB) + 1-row carry (32 KiB, zero at BOS).
+    let hc_stage=zero(hip,64*x.hidden*4)?;
+    let hc_carry=zero(hip,x.hidden*4)?;
     hip.sync()?;
-    Ok(Self{block,head,enorm,hnorm,eh,hc,width})
+    Ok(Self{block,head,enorm,hnorm,eh,hc_stage,hc_carry,width})
  }
- pub fn step(&self,b:&batch::Batch,check:bool,o:&Ops,arena:&DeviceBuffer,stride:usize,embed:Ptr,output:Matrix,
+ pub fn step(&self,b:&batch::Batch,check:bool,o:&Ops,arena:&DeviceBuffer,stride:usize,embed:Ptr,embed_fmt:u32,output:Matrix,
     positions:&DeviceBuffer,attention:Option<&DeviceBuffer>,pos:usize,id:u32,prev:Ptr,
     logits:Ptr,host:&mut [u8],predict:bool,mut trace:Option<&mut std::fs::File>)->Result<u32>{
     let x=o.x;
@@ -68,23 +69,38 @@ impl Draft {
     macro_rules! save {($p:expr,$n:expr)=>{if let Some(f)=trace.as_mut(){
         let mut b=vec![0;4*($n)];hip.sync()?;hip.copy_d2h_sync(&mut b,$p)?;f.write_all(&b)?;
     }}}
-    go!(o,"hc_embed",(grid(d,256).0,1,1),256,0;embed,k,id,d);
+    let bw=b.decode_bw();
+    go!(o,if embed_fmt==13{"hc_embed_q5k"}else{"hc_embed"},(grid(d,256).0,1,1),256,0;embed,k,id,d);
     go!(o,"hc_norm",(1,1,1),256,0;k,self.enorm,v,d,x.eps.to_bits());
     o.norm(prev,self.hnorm,normed)?;
     save!(prev,h);
-    for s in 0..x.h{
-        copy(hip,v.wrapping_byte_add(d*4),normed.wrapping_byte_add(s*d*4),d*4)?;
-        o.pack(v,2*d)?;
-        o.dense(self.eh,packed,state.wrapping_byte_add(s*d*4))?;
+    if bw!=0 {
+        b.draft_eh(self.eh,v,normed,packed,state)?;
+    }else{
+        for s in 0..x.h{
+            copy(hip,v.wrapping_byte_add(d*4),normed.wrapping_byte_add(s*d*4),d*4)?;
+            o.pack(v,2*d)?;
+            o.dense(self.eh,packed,state.wrapping_byte_add(s*d*4))?;
+        }
     }
     save!(state,h);
     let l=&self.block;
     o.hc(state,&l.attn)?;
     let Mixer::Attn{index,q,k:wk,v:wv,qn:nq,kn:nk,out,kc,vc}=&l.mix else{unreachable!()};
     if let Some(w)=index{o.index(w,pos,1,up,down,scores,ids)?;}
-    o.dense(*q,packed,qz)?;
-    o.dense(*wk,packed,k)?;
-    o.dense(*wv,packed,v)?;
+    if bw&BW_DENSE!=0 && q.fmt==8 {
+        go!(o,"q4_bw_q8_wave1",(grid(q.n,4).0,1,1),128,0;q.w,packed,qz,q.k,q.n,q.k/32,q.n);
+    }else if bw&BW_DENSE!=0 && q.fmt==13 {
+        go!(o,"q4_bw_q5k_wave1",(grid(q.n,4).0,1,1),128,0;q.w,packed,qz,q.k,q.n);
+    }else{
+        o.dense(*q,packed,qz)?;
+    }
+    if bw&BW_SMALL!=0 && wk.fmt==8 && wv.fmt==8 && wk.k==wv.k && wk.n==wv.n {
+        go!(o,"q4_bw_q8_pair_cta256",(wk.n as u32,2,1),256,0;wk.w,wv.w,packed,k,v,wk.k,wk.n,wk.n,0);
+    }else{
+        o.dense(*wk,packed,k)?;
+        o.dense(*wv,packed,v)?;
+    }
     let p=positions.offset(pos*4);
     go!(o,"qwen_gqa_qknorm_rope_kv",grid(x.heads+x.kv,1),256,0;qz,k,v,*nq,*nk,p,qn,gate,kc.ptr(),vc.ptr(),x.heads,x.kv,x.rope,x.theta.to_bits(),x.eps.to_bits());
     // During catch-up only K, V and the index survive this row.
@@ -92,23 +108,63 @@ impl Draft {
     let scale=(x.hd as f32).sqrt().recip().to_bits();
     if let Some(buf)=attention.filter(|_|pos>=64){
         let heads=x.heads as u32;
-        go!(o,"qwen_gqa_scores",((pos+1).min(128) as u32,heads,1),x.hd/2,0;qn,kc.ptr(),p,buf.ptr(),x.kv,x.hd,x.limit,scale);
-        o.mask(buf.ptr(),ids,pos,1)?;
-        go!(o,"qwen_gqa_probs",(heads,1,1),x.hd,0;buf.ptr(),p,x.limit);
-        go!(o,"qwen4_gqa_values",((x.hd/32) as u32,heads,1),256,0;buf.ptr(),gate,vc.ptr(),p,packed,x.kv,x.hd,x.limit);
+        if o.compact_sparse {
+            let parts=(pos+1).min(2051).div_ceil(4).min(128) as u32;
+            go!(o,"qsa_gqa_scores_compact",(parts,heads/4,1),128,0;qn,kc.ptr(),p,buf.ptr(),ids,x.kv,x.hd,scale);
+            go!(o,"qsa_gqa_probs_compact",(heads,1,1),256,0;buf.ptr(),p);
+            go!(o,"qsa_gqa_values_compact",((x.hd/32) as u32,heads/4,1),256,0;buf.ptr(),gate,vc.ptr(),p,ids,packed,x.kv,x.hd);
+        }else{
+            go!(o,"qwen_gqa_scores",((pos+1).min(128) as u32,heads,1),x.hd/2,0;qn,kc.ptr(),p,buf.ptr(),x.kv,x.hd,x.limit,scale);
+            o.mask(buf.ptr(),ids,pos,1)?;
+            go!(o,"qwen_gqa_probs",(heads,1,1),x.hd,0;buf.ptr(),p,x.limit);
+            go!(o,"qwen4_gqa_values",((x.hd/32) as u32,heads,1),256,0;buf.ptr(),gate,vc.ptr(),p,packed,x.kv,x.hd,x.limit);
+        }
     }else{
-        go!(o,"qwen_gqa_half_v",grid(x.heads,1),x.hd,(x.limit+x.hd+2)*4;qn,gate,kc.ptr(),vc.ptr(),p,packed,x.heads,x.kv,scale);
+        go!(o,"qwen_gqa_half_v",grid(x.heads,1),x.hd,(64+x.hd+2)*4;qn,gate,kc.ptr(),vc.ptr(),p,packed,x.heads,x.kv,scale);
     }
-    o.dense(*out,packed,branch)?;
+    if bw&BW_DENSE!=0 && out.fmt==8 {
+        go!(o,"q4_bw_q8_wave1",(grid(out.n,4).0,1,1),128,0;out.w,packed,branch,out.k,out.n,out.k/32,out.n);
+    }else if bw&BW_DENSE!=0 && out.fmt==13 {
+        go!(o,"q4_bw_q5k_wave1",(grid(out.n,4).0,1,1),128,0;out.w,packed,branch,out.k,out.n);
+    }else{
+        o.dense(*out,packed,branch)?;
+    }
     o.add(state,branch)?;
     save!(state,h);
     o.hc(state,&l.ffn)?;
     go!(o,"q4_router_rows",grid(x.ne+1,1),256,0;l.router,l.shared_router,mixed,scores,d,x.ne);
     go!(o,"q4_router_select",grid(1,1),32,0;scores,ids,weights,x.ne,x.top);
-    o.experts(l.gate,l.sg,ids,false,gate)?;
-    o.experts(l.up,l.su,ids,false,up)?;
+    if bw&BW_MOE!=0 && l.gate.fmt==l.up.fmt && matches!(l.gate.fmt,18|21|23) && l.gate.stride==l.up.stride {
+        go!(o,"q4_bw_moe_gu_fused",(grid(x.ff,4).0,1,x.top as u32),128,0;
+            l.gate.w,l.up.w,l.gate.fmt,packed,gate,up,d,x.ff,ids,l.gate.stride,x.top);
+    }else{
+        o.routed(l.gate,ids,false,gate)?;
+        o.routed(l.up,ids,false,up)?;
+    }
+    if bw&BW_SMALL!=0 && l.sg.fmt==8 && l.su.fmt==8 {
+        go!(o,"q4_bw_q8_pair_cta256",(x.ff as u32,2,1),256,0;l.sg.w,l.su.w,packed,gate,up,d,x.ff,(x.top+1)*x.ff,x.top*x.ff);
+    }else{
+        let off=x.top*x.ff*4;
+        o.dense(l.sg,packed,gate.wrapping_byte_add(off))?;
+        o.dense(l.su,packed,up.wrapping_byte_add(off))?;
+    }
     go!(o,"q4_product_pack",grid((x.top+1)*x.ff,256),256,0;gate,up,packed);
-    o.experts(l.down,l.sd,ids,true,down)?;
+    if bw&BW_MOE!=0 && l.down.k==512 && matches!(l.down.fmt,21|23) {
+        go!(o,"q4_bw_moe_down_sub16",(grid(l.down.n,8).0,1,x.top as u32),128,0;
+            l.down.w,l.down.fmt,packed,down,l.down.k,l.down.n,ids,l.down.stride,x.top);
+    }else if bw&BW_MOE!=0 && l.down.fmt==12 {
+        go!(o,"q4_bw_moe_down_q4k",(grid(l.down.n,16).0,1,x.top as u32),128,0;
+            l.down.w,packed,down,l.down.k,l.down.n,ids,l.down.stride,x.top);
+    }else{
+        o.routed(l.down,ids,true,down)?;
+    }
+    let sd_in=packed.wrapping_byte_add(x.top*l.sd.k/32*40);
+    let sd_out=down.wrapping_byte_add(x.top*l.sd.n*4);
+    if bw&BW_SMALL!=0 && l.sd.fmt==8 {
+        go!(o,"q4_bw_q8_wave1",(grid(l.sd.n,4).0,1,1),128,0;l.sd.w,sd_in,sd_out,l.sd.k,l.sd.n,l.sd.k/32,l.sd.n);
+    }else{
+        o.dense(l.sd,sd_in,sd_out)?;
+    }
     go!(o,"q4_merge_add",grid(d,128),128,0;branch,down,weights,state,low.wrapping_byte_add(x.r*4),d,x.top,x.h);
     save!(state,h);
     o.hc(state,&self.head)?;
@@ -195,4 +251,152 @@ mod tests{
     }
     Ok(())
  }
+}
+
+// Delay the timing decision until the measured prefix is representative.
+// A run with almost no useful proposals still leaves speculation promptly.
+#[cfg(test)]
+pub fn recalibrated(rounds:usize,accepted:usize,ms:f64,base:f64)->bool {
+    (rounds>=5 && accepted*4<rounds) ||
+    (rounds>=20 && accepted<rounds && ms>base*(rounds+accepted) as f64*1.05)
+}
+
+/// Spike-resilient windowed MTP fallback tracker (16-round sliding window, drops top-2 OS/WDDM spikes).
+#[derive(Default)]
+pub struct RecoveryTracker {
+    window: Vec<(f64, usize)>,
+    cursor: usize,
+    total_rounds: usize,
+    total_accepted: usize,
+}
+impl RecoveryTracker {
+    const CAP: usize = 16;
+    pub fn record(&mut self, round_ms: f64, accepted: usize) {
+        self.total_rounds += 1;
+        self.total_accepted += accepted;
+        if self.window.len() < Self::CAP {
+            self.window.push((round_ms, accepted));
+        } else {
+            self.window[self.cursor] = (round_ms, accepted);
+            self.cursor = (self.cursor + 1) % Self::CAP;
+        }
+    }
+    pub fn should_fallback(&self, base: f64) -> bool {
+        if self.total_rounds >= 5 && self.total_accepted * 4 < self.total_rounds {
+            return true;
+        }
+        if self.window.len() < Self::CAP {
+            return false;
+        }
+        // Never permanently kill MTP on a transient 16-round terminology dip when overall acceptance is strong (>=50%).
+        if self.total_accepted * 2 >= self.total_rounds {
+            return false;
+        }
+        let win_acc: usize = self.window.iter().map(|&(_, a)| a).sum();
+        if win_acc * 4 < Self::CAP {
+            return true;
+        }
+        // At >=50% recent acceptance, Phase A width-2 verification is always net-positive;
+        // never permanently demote due to transient OS/WDDM latency spikes.
+        if win_acc * 2 >= Self::CAP {
+            return false;
+        }
+        // Trimmed mean over the 14 fastest rounds (drops top-2 OS/WDDM spikes).
+        let mut times: [f64; Self::CAP] = [0.0; Self::CAP];
+        for (i, &(t, _)) in self.window.iter().enumerate() { times[i] = t; }
+        times.sort_by(|a, b| a.total_cmp(b));
+        let trimmed_ms: f64 = times[..Self::CAP - 2].iter().sum::<f64>() * (Self::CAP as f64 / (Self::CAP - 2) as f64);
+        trimmed_ms > base * (Self::CAP + win_acc) as f64 * 1.05
+    }
+}
+
+#[derive(Default)]
+pub struct Adaptive {
+    streak:usize,
+    w2_rounds:usize,
+    w2_tokens:usize,
+    w2_ms:f64,
+    wide_rounds:usize,
+    wide_misses:usize,
+    wide_tokens:usize,
+    wide_ms:f64,
+    locked_w2:bool,
+}
+impl Adaptive {
+    pub fn width(&self)->usize {
+        if self.locked_w2 { return 2; }
+        match self.streak {0..=7=>2,8=>3,_=>4}
+    }
+    #[cfg(test)]
+    pub fn record(&mut self,m:usize,keep:usize){
+        self.streak=if keep==m{self.streak+1}else{0};
+    }
+    pub fn record_timed(&mut self,m:usize,keep:usize,round_ms:f64){
+        if m==2 {
+            self.w2_rounds+=1;
+            self.w2_tokens+=keep;
+            self.w2_ms+=round_ms;
+        } else {
+            self.wide_rounds+=1;
+            self.wide_tokens+=keep;
+            self.wide_ms+=round_ms;
+            if keep<m { self.wide_misses+=1; }
+            if (self.wide_rounds<=4 && self.wide_misses>=2)
+                || (self.wide_rounds>=4 && self.w2_rounds>=8 && self.wide_tokens>0 && self.w2_tokens>0
+                    && (self.wide_ms/self.wide_tokens as f64) > (self.w2_ms/self.w2_tokens as f64)*1.02)
+            {
+                self.locked_w2=true;
+            }
+        }
+        self.streak=if !self.locked_w2 && keep==m{self.streak+1}else{0};
+    }
+}
+#[test]
+fn adaptive_rejection_and_calibration(){
+    for keep in 1..=4 {
+        let mut policy=Adaptive::default();
+        for _ in 0..8 {assert_eq!(policy.width(),2);policy.record(2,2)}
+        assert_eq!(policy.width(),3);
+        policy.record(3,3);
+        assert_eq!(policy.width(),4);
+        policy.record(4,keep);
+        assert_eq!(policy.width(),if keep==4{4}else{2});
+    }
+    // Cost-aware auto-fallback: repeated misses on wide probes lock to fixed width 2.
+    let mut p=Adaptive::default();
+    for _ in 0..8 { p.record_timed(2,2,10.0); }
+    assert_eq!(p.width(),3);
+    p.record_timed(3,1,12.0);
+    for _ in 0..8 { p.record_timed(2,2,10.0); }
+    assert_eq!(p.width(),3);
+    p.record_timed(3,2,12.0);
+    for _ in 0..10 { p.record_timed(2,2,10.0); }
+    assert_eq!(p.width(),2);
+    assert!(!recalibrated(12,4,170.,9.));
+    assert!(recalibrated(5,0,65.,9.));
+    assert!(recalibrated(20,8,275.,9.));
+    // High cumulative acceptance (>=50%) must survive a transient 16-round terminology dip.
+    let mut rt=RecoveryTracker::default();
+    for _ in 0..120 { rt.record(9.0, 1); }
+    for _ in 0..13 { rt.record(10.0, 0); }
+    for _ in 0..3 { rt.record(9.0, 1); }
+    assert!(!rt.should_fallback(7.0));
+    assert!(!recalibrated(20,14,260.,9.));
+
+    // Spike-resilient tracker: 2 huge WDDM spikes with 75% acceptance must NOT fallback.
+    let mut tr=RecoveryTracker::default();
+    for i in 0..20 {
+        let ms = if i==3 || i==11 { 120.0 } else { 9.0 };
+        let acc = usize::from(i % 4 != 0);
+        tr.record(ms, acc);
+        assert!(!tr.should_fallback(7.5));
+    }
+    // Sustained low acceptance (<25%) still bails out at round 5.
+    let mut low=RecoveryTracker::default();
+    for _ in 0..5 { low.record(9.0, 0); }
+    assert!(low.should_fallback(7.5));
+    // Sustained genuinely slow 31% acceptance (5/16) falls back even without spikes.
+    let mut slow=RecoveryTracker::default();
+    for i in 0..16 { slow.record(16.0, usize::from(i < 5)); }
+    assert!(slow.should_fallback(7.5));
 }

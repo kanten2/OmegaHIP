@@ -9,6 +9,8 @@ import subprocess
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
+VERSION = re.search(r'(?m)^version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"', (ROOT / "Cargo.toml").read_text(encoding="utf8"))[1]
+ZIP = ROOT / f"dist/omega-hip-v{VERSION}-windows-x64.zip"
 ASSETS = ROOT / "release/v1"
 IMAGES = tuple(f"docs/images/{chart}-{lang}.png"
                for lang in ("en", "ja") for chart in ("chat", "overview", "switch", "prefill", "decode"))
@@ -84,7 +86,9 @@ def package(meta):
         files[name] = zip_readme((ROOT / name).read_bytes())
     for name in ["start-webui.bat", "start-webui.ps1", "router.example.json", "NOTICE.ja.txt"]:
         files[name] = (ASSETS / name).read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
-    out = ROOT / "dist/omega-hip-v0.1.2-windows-x64.zip"
+    if subprocess.check_output([exe, "--version"]).strip() != VERSION.encode():
+        raise ValueError("Binary version does not match Cargo.toml")
+    out = ZIP
     out.parent.mkdir(exist_ok=True)
     for name, data in files.items():
         if name.lower().endswith((".dll", ".gguf", ".pdb", ".exe")) and name != exe.name:

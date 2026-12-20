@@ -39,9 +39,9 @@ impl Trunk<'_> {
     fn matrix(&self,name:&str,k:usize,n:usize,experts:usize)->Result<Matrix> {
         let shape=[k,n,experts];
         let (w,fmt)=if experts==1 {
-            self.get(name,&shape[..2],&[8,12,14])?
+            self.get(name,&shape[..2],&[8,12,13,14])?
         } else {
-            self.get(name,&shape,&[12,18,21,23])?
+            self.get(name,&shape,&[12,13,18,21,23])?
         };
         let stride=i32::try_from(self.model.info(name)?.byte_len()?/experts)?;
         Ok(Matrix{w,fmt,k,n,experts,stride})
@@ -54,7 +54,7 @@ struct Layer {
     attn:Hc,ffn:Hc,mix:Mixer,router:Ptr,shared_router:Ptr,
     gate:Matrix,up:Matrix,down:Matrix,sg:Matrix,su:Matrix,sd:Matrix,
 }
-const CONTEXT:usize=4096;
+const CONTEXT:usize=131072;
 const POOL:usize=4;
 const BUDGET:usize=2048;
 const FIRST_SPARSE:usize=BUDGET+POOL;
@@ -76,8 +76,8 @@ mod qsa_tests {
         assert_eq!(index_grid(2050,1),(false,false));
         assert_eq!(index_grid(2051,1),(true,true));
         assert_eq!(index_grid(2052,1),(false,true));
-        for width in [1,32,64,128] {
-            for start in 0..=CONTEXT-width {
+        for width in [1,32,64,128,192,256,274,512] {
+            for start in (0..=4096-width).chain(std::iter::once(CONTEXT-width)) {
                 let visible=start+1..=start+width;
                 assert_eq!(index_grid(start,width),(
                     visible.clone().any(|n|n%4==0),
@@ -220,47 +220,176 @@ macro_rules! go {
 }
 #[path="batch.rs"]
 mod batch;
+#[path="config.rs"]
+mod config;
+use config::*;
 #[path="mtp.rs"]
 mod mtp;
+#[path="decode_graph.rs"]
+mod decode_graph;
+const SPLIT_AFTER:usize=64;
+
 
 pub(crate) fn mtp_bytes(m:&Model)->Option<usize>{
     mtp::inventory(m).ok()?.iter().try_fold(640usize<<20,|n,s|n.checked_add(s.1))
 }
+
+struct ArenaViews {
+    state:Ptr,packed:Ptr,normed:Ptr,low:Ptr,gates:Ptr,mixed:Ptr,
+    qz:Ptr,k:Ptr,v:Ptr,qn:Ptr,kn:Ptr,gate:Ptr,branch:Ptr,
+    scores:Ptr,ids:Ptr,weights:Ptr,up:Ptr,down:Ptr,
+}
+impl ArenaViews {
+    fn from_arena(arena:&DeviceBuffer,stride:usize)->Self{
+        let [state,packed,normed,low,gates,mixed,qz,k,v,qn,kn,gate,branch,scores,ids,weights,up,down]=
+            std::array::from_fn(|i|arena.offset(i*stride));
+        Self{state,packed,normed,low,gates,mixed,qz,k,v,qn,kn,gate,branch,scores,ids,weights,up,down}
+    }
+}
+
+struct ScalarStep<'a> {
+    layers:&'a [Layer], pl:&'a PleLayer, embed:Ptr, embed_fmt:u32, head:&'a Hc, output:Matrix,
+    vocab:usize, pos:usize, n:usize, id:u32,
+    scalar:u8, bw:u8, fuse:bool, moe_wave:bool, coarse:bool,
+    local_top:bool, gpu_greedy:bool,
+    pos_buf:&'a DeviceBuffer, attention:Option<&'a DeviceBuffer>,
+    logits:&'a DeviceBuffer, verify:Option<&'a batch::Batch<'a>>,
+    audit:Option<&'a std::path::Path>, trace_history:bool,
+}
+
+fn gather_ple_rows(ple:&Ple, row_bytes:usize, data:&[u8], history:&[u32], pos:usize, id:u32,
+                   rows:&mut Vec<usize>, bytes:&mut Vec<u8>) {
+    ple.indices(&history[..pos],id,rows);
+    for &row in rows.iter() {
+        let off=row*row_bytes;
+        bytes.extend_from_slice(&data[off..off+row_bytes]);
+    }
+}
+
+fn pick_token(
+    o:&Ops<'_>, av:&ArenaViews, logits:&DeviceBuffer, vocab:usize, pos:usize,
+    gpu_greedy:bool, local_top:bool, verify:Option<&batch::Batch<'_>>,
+    sampler:&mut Sampler, host:&mut [u8], output_rows:&mut Option<std::fs::File>,
+) -> Result<u32> {
+    let hip=o.hip;
+    if !gpu_greedy && !local_top{hip.sync()?;}
+    let draw=if sampler.greedy() { None } else { Some(sampler.gpu_sample_params()) };
+    let picked=match draw {
+        None if local_top=>{
+            hip.sync()?;
+            let mut id=[0u8;4];
+            hip.copy_d2h_sync(&mut id,av.qz)?;
+            let id=u32::from_le_bytes(id);
+            if id as usize>=vocab{return Err(format!("invalid logit at {pos}").into())}
+            id as i32
+        }
+        None if gpu_greedy=>{
+            verify.unwrap().read_ids(1,vocab)?[0] as i32
+        }
+        Some(params) if sampler.qwen_gpu() => o.sample_gpu(av,logits.ptr(),vocab,params)?,
+        _ => -2,
+    };
+    if picked == -2 {
+        if sampler.qwen_gpu() && draw.is_some_and(|p|p.top_p==1.)
+            && std::env::var("QWEN_SAMPLE_TRACE").as_deref()==Ok("1") {
+            eprintln!("QWEN_FULL_FALLBACK");
+        }
+        hip.copy_d2h_sync(host,logits.ptr())?;
+        if let Some(file)=output_rows{
+            use std::io::Write;
+            file.write_all(host)?;
+        }
+        let mut best=f32::NEG_INFINITY;
+        let mut token=0;
+        for (i,b) in host.chunks_exact(4).enumerate(){
+            let v=f32::from_le_bytes(b.try_into()?);
+            if !v.is_finite(){return Err(format!("nonfinite logit {i} at {pos}").into())}
+            if v>best{best=v;token=i as u32;}
+        }
+        if let Some(params)=draw {
+            let scores:Vec<_>=host.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+            token=sampler.select_with_draw(&scores,params.u) as u32;
+        }
+        Ok(token)
+    } else if (picked as usize)<vocab {
+        Ok(picked as u32)
+    } else {
+        Err(format!("invalid sampled token {picked} at {pos}").into())
+    }
+}
+
 struct Ops<'a>{
     hc_fused:bool,
+    compact_sparse:bool,
+    qsa_scores:Option<DeviceBuffer>,
     hip:&'a QwenHip, _module:LoadedModule,funcs:BTreeMap<&'static str,Ptr>,
     x:&'a Dims,packed:Ptr,normed:Ptr,low:Ptr,gates:Ptr,mixed:Ptr,
 }
 impl Ops<'_>{
  // Scratch is borrowed from the subsequent MoE stage, before routing.
  fn index(&self,w:&Indexer,pos:usize,m:usize,q:Ptr,k:Ptr,scores:Ptr,keep:Ptr)->Result<()>{
+    self.index_profiled(w,pos,m,q,k,scores,keep,None,None)
+ }
+ fn index_profiled(&self,w:&Indexer,pos:usize,m:usize,q:Ptr,k:Ptr,scores:Ptr,keep:Ptr,step:Option<Ptr>,mut profile:Option<&mut PrefillEvents>)->Result<()>{
     let z=m as u32;
     let x=self.x;
-    go!(self,"ple_bf16",(32,1,z),128,0;w.k,self.mixed,k,x.d,128);
-    go!(self,"qsa_store",(z,1,1),128,0;k,w.raw.ptr(),pos);
+    let bf16_tile=if m>=64 && self.funcs.contains_key("ple_bf16_tile_16") {Some(("ple_bf16_tile_16",16usize))}
+        else if m>=64 && self.funcs.contains_key("ple_bf16_tile_8") {Some(("ple_bf16_tile_8",8usize))}
+        else {None};
+    if let Some((name,tile))=bf16_tile {
+        go!(self,name,(32,grid(m,tile).0,1),128,0;w.k,self.mixed,k,x.d,128,m);
+    }else{
+        go!(self,"ple_bf16",(32,1,z),128,0;w.k,self.mixed,k,x.d,128);
+    }
+    let at=step.map_or(pos,|p|p as usize);
+    go!(self,if step.is_some(){"graph_qsa_store"}else{"qsa_store"},(z,1,1),128,0;k,w.raw.ptr(),at);
     let (complete,sparse)=index_grid(pos,m);
     if sparse {
-        go!(self,"ple_bf16",(128,1,z),128,0;w.q,self.mixed,q,x.d,512);
+        if let Some((name,tile))=bf16_tile {
+            go!(self,name,(128,grid(m,tile).0,1),128,0;w.q,self.mixed,q,x.d,512,m);
+        }else{
+            go!(self,"ple_bf16",(128,1,z),128,0;w.q,self.mixed,q,x.d,512);
+        }
     }
-    if sparse || complete {
-        go!(self,"qsa_norm",(if sparse{5}else{1},z,1),128,0;
-            q,w.raw.ptr(),w.pool.ptr(),w.qn,w.kn,pos,x.eps.to_bits(),x.theta.to_bits());
+    if sparse || complete || step.is_some() {
+        go!(self,if step.is_some(){"graph_qsa_norm"}else{"qsa_norm"},(if sparse{5}else{1},z,1),128,0;
+            q,w.raw.ptr(),w.pool.ptr(),w.qn,w.kn,at,x.eps.to_bits(),x.theta.to_bits());
     }
     if sparse {
-        go!(self,"qsa_score",((pos+m).div_ceil(16) as u32,z,1),128,0;q,w.pool.ptr(),scores,pos);
-        go!(self,"qsa_select",(z,1,1),1024,0;scores,keep,pos);
+        if let Some(ev)=profile.as_mut(){ev.mark("index_projection_norm")?;}
+        let use_compact_index=step.is_none() && (self.compact_sparse || (m>=64 && self.funcs.contains_key("qsa_gqa_scores_wmma")));
+        if use_compact_index {
+            let max_pools=x.limit/POOL;
+            let sptr=self.qsa_scores.as_ref().map_or(scores,|b|b.ptr());
+            go!(self,"qsa_score_stride",((pos+m).div_ceil(16) as u32,z,1),128,0;q,w.pool.ptr(),sptr,pos,max_pools);
+            if let Some(ev)=profile.as_mut(){ev.mark("index_score")?;}
+            go!(self,"qsa_select_compact",(z,1,1),256,0;sptr,keep,pos,max_pools);
+        }else{
+            go!(self,if step.is_some(){"graph_qsa_score"}else{"qsa_score"},((if step.is_some(){self.x.limit}else{pos+m}).div_ceil(16) as u32,z,1),128,0;q,w.pool.ptr(),scores,at);
+            if let Some(ev)=profile.as_mut(){ev.mark("index_score")?;}
+            go!(self,if step.is_some(){"graph_qsa_select"}else{"qsa_select"},(z,1,1),1024,0;scores,keep,at);
+        }
     }
     Ok(())
  }
  fn mask(&self,buf:Ptr,keep:Ptr,pos:usize,m:usize)->Result<()>{
+    self.mask_at(buf,keep,pos,m,None)
+ }
+ fn mask_at(&self,buf:Ptr,keep:Ptr,pos:usize,m:usize,step:Option<Ptr>)->Result<()>{
+    let at=step.map_or(pos,|p|p as usize);
     if pos+m>=FIRST_SPARSE {
-        go!(self,"qsa_mask",((pos+m).div_ceil(256) as u32,self.x.heads as u32,m as u32),256,0;
-            buf,keep,pos,self.x.limit);
+        go!(self,if step.is_some(){"graph_qsa_mask"}else{"qsa_mask"},((if step.is_some(){self.x.limit}else{pos+m}).div_ceil(256) as u32,self.x.heads as u32,m as u32),256,0;
+            buf,keep,at,self.x.limit);
     }
     Ok(())
  }
  fn dense(&self,w:Matrix,input:Ptr,out:Ptr)->Result<()>{
     go!(self,"dense_proj",grid(w.n,16),128,0;w.w,w.fmt,input,out,w.k,w.n,0,0);
+    Ok(())
+ }
+ fn pair(&self,a:Matrix,b:Matrix,u:Ptr,v:Ptr)->Result<()>{
+    debug_assert_eq!((a.k,a.n,a.fmt,b.fmt),(b.k,b.n,8,8));
+    go!(self,"q4_decode_pair",(grid(a.n,16).0,2,1),128,0;a.w,b.w,self.packed,u,v,a.k,a.n);
     Ok(())
  }
  fn pack(&self,input:Ptr,n:usize)->Result<()>{
@@ -273,17 +402,38 @@ impl Ops<'_>{
     Ok(())
  }
  fn hc(&self,state:Ptr,h:&Hc)->Result<()>{
+    self.hc_after(state,h,None,None)
+ }
+ fn hc_after(&self,state:Ptr,h:&Hc,residual:Option<Ptr>,hc_scratch:Option<Ptr>)->Result<()>{
     let x=self.x;
     // The output head requires separate rounding and has no injection rows.
-    if self.hc_fused && h.down.n==x.r+x.h && h.down.fmt==8 && h.up.fmt==8
+    if self.hc_fused && h.down.n==x.r+x.h && h.down.fmt==8 && matches!(h.up.fmt,8|14)
         && x.d%256==0 && x.d<=4096 && x.r%32==0 && x.r<=256 {
-        go!(self,"hc_norm_pack",grid(x.h,1),x.d/4,x.d*4;state,h.norm,self.normed,self.packed,x.d,x.eps.to_bits());
-        go!(self,"hc_down_act",grid(h.down.n,1),256,0;h.down.w,self.packed,self.low,x.hidden,x.r,x.h);
+        if let Some(branch)=residual {
+            go!(self,"hc_add_norm_pack",grid(x.h,1),x.d/4,x.d*4;state,branch,self.low.wrapping_byte_add(x.r*4),h.norm,self.normed,self.packed,x.d,x.eps.to_bits());
+        }else{
+            go!(self,"hc_norm_pack",grid(x.h,1),x.d/4,x.d*4;state,h.norm,self.normed,self.packed,x.d,x.eps.to_bits());
+        }
+        if let Some(partials)=hc_scratch {
+            go!(self,"q4_bw_hc_down_split4",(h.down.n as u32,4,1),64,0;h.down.w,self.packed,partials,x.hidden,h.down.n);
+            go!(self,"q4_bw_hc_down_reduce",(h.down.n as u32,1,1),32,0;partials,self.low,h.down.n,x.r,x.h);
+        }else{
+            go!(self,"hc_down_act",grid(h.down.n,1),256,0;h.down.w,self.packed,self.low,x.hidden,x.r,x.h);
+        }
         self.pack(self.low,x.r)?;
-        go!(self,"hc_up_wave",grid(x.hidden,4),128,0;h.up.w,self.packed,self.gates,x.r);
+        if h.up.fmt==14 {
+            if self.funcs.contains_key("q4_bw_q6_wave1") {
+                go!(self,"q4_bw_q6_wave1",(grid(x.hidden,4).0,1,1),128,0;h.up.w,self.packed,self.gates,x.r,x.hidden);
+            }else{
+                self.dense(h.up,self.packed,self.gates)?;
+            }
+        }else{
+            go!(self,"hc_up_wave",grid(x.hidden,4),128,0;h.up.w,self.packed,self.gates,x.r);
+        }
         go!(self,"hc_mix_pack",grid(x.d,256),256,0;self.normed,self.gates,self.mixed,self.packed,x.d,x.h);
         return Ok(())
     }
+    if let Some(branch)=residual{self.add(state,branch)?;}
     self.norm(state,h.norm,self.normed)?;
     self.pack(self.normed,x.hidden)?;
     self.dense(h.down,self.packed,self.low)?;
@@ -300,7 +450,7 @@ impl Ops<'_>{
     go!(self,"hc_add",(grid(x.d,256).0,x.h as u32,1),256,0;state,branch,self.low.wrapping_byte_add(x.r*4),x.d);
     Ok(())
  }
- fn experts(&self,w:Matrix,shared:Matrix,ids:Ptr,down:bool,out:Ptr)->Result<()>{
+ fn routed(&self,w:Matrix,ids:Ptr,down:bool,out:Ptr)->Result<()>{
     let top=self.x.top;
     let gx=grid(w.n,4).0;
     if w.fmt==18 {
@@ -308,8 +458,271 @@ impl Ops<'_>{
     }else{
         go!(self,"routed_projection",(gx,1,top as u32),128,0;w.w,w.fmt,self.packed,out,w.k,w.n,ids,down,w.stride);
     }
-    let input=if down {self.packed.wrapping_byte_add(top*w.k/32*40)}else{self.packed};
-    self.dense(shared,input,out.wrapping_byte_add(top*w.n*4))
+    Ok(())
+ }
+ // Qwen4's projection has no fused Choice output. Reuse the dead
+ // projection workspace after the head (one stride per temporary).
+ fn sample_gpu(&self,av:&ArenaViews,logits:Ptr,vocab:usize,params:crate::hip::GpuSampleParams)->Result<i32>{
+    let [ctrl,groups,mass,top,maximum,out]=[av.packed,av.normed,av.low,av.gates,av.mixed,av.qz];
+    let bytes:[u8;24]=unsafe{std::mem::transmute(params)};
+    self.hip.copy_h2d_sync(ctrl,&bytes)?;
+    if params.top_p==1. {
+        go!(self,"qwen_full_pass1",(128,1,1),256,0; logits,vocab,ctrl,mass,top);
+        go!(self,"qwen_full_pass2",(1,1,1),256,0; logits,vocab,ctrl,mass,top,out);
+    } else {
+        go!(self,"qwen_sample_groups",(128,1,1),256,0; logits,vocab,groups);
+        go!(self,"d2_gpu_sample_pass1",(128,1,1),256,0;
+            groups,128,logits,vocab,ctrl,mass,top,maximum);
+        go!(self,"d2_gpu_sample_pass2",(1,1,1),256,0; mass,top,maximum,ctrl,out);
+    }
+    self.hip.sync()?;
+    let mut result=[0;4];
+    self.hip.copy_d2h_sync(&mut result,out)?;
+    Ok(i32::from_le_bytes(result))
+ }
+ fn forward_scalar_step(
+    &self, av:&ArenaViews, s:&ScalarStep<'_>, step:Option<Ptr>, features:Ptr,
+    events:&mut Option<&mut PrefillEvents>,
+    trace:&mut Option<std::io::BufWriter<std::fs::File>>,
+ ) -> Result<()> {
+    let x=self.x;
+    let (d,h)=(x.d,x.hidden);
+    let hip=self.hip;
+    let ArenaViews{state,packed,normed,low,gates,mixed,qz,k,v,qn,kn,gate,branch,scores,ids,weights,up,down}=*av;
+    let (pos,n,scalar,bw,fuse,moe_wave,coarse)=(s.pos,s.n,s.scalar,s.bw,s.fuse,s.moe_wave,s.coarse);
+    macro_rules! mark{($name:expr)=>{if let Some(ev)=events.as_mut(){
+        if !coarse || matches!($name,"indexer"|"hc_attn"|"hc_ffn"|"delta_out"|"gqa_out"|"merge"|"ple"){ev.mark($name)?;}
+    }}}
+    macro_rules! dump {
+        ($tag:expr,$ptr:expr,$len:expr)=>{{
+            if let Some(f)=trace.as_mut().filter(|_|pos+1==n || s.trace_history){
+                use std::io::Write;
+                let name=$tag;
+                let mut buf=vec![0u8;4*($len)];
+                hip.sync()?;
+                hip.copy_d2h_sync(&mut buf,$ptr)?;
+                for v in [pos,name.len(),buf.len()/4]{f.write_all(&(v as u32).to_le_bytes())?;}
+                f.write_all(name.as_bytes())?;
+                f.write_all(&buf)?;
+            }
+        }}
+    }
+    dump!("ple_embd",features,d);
+    if let Some(p)=step{
+        go!(self,if s.embed_fmt==13{"batch_embed_q5k"}else{"batch_embed"},(grid(d,256).0,x.h as u32,1),256,0;s.embed,state,p.wrapping_byte_add(8),d);
+    }else{
+        go!(self,if s.embed_fmt==13{"hc_embed_q5k"}else{"hc_embed"},(grid(d,256).0,x.h as u32,1),256,0;s.embed,state,s.id,d);
+    }
+    mark!("input");
+    dump!("hc_init",state,h);
+
+    for (idx,l) in s.layers.iter().enumerate(){
+        if idx==s.pl.layer{
+            go!(self,"ple_bf16",grid(h,4),128,0;s.pl.key,features,k,d,h);
+            go!(self,"ple_bf16",grid(d,4),128,0;s.pl.value,features,v,d,d);
+            self.norm(k,s.pl.nk,kn)?;
+            self.norm(state,s.pl.nq,qn)?;
+            go!(self,"ple_gate",grid(x.h,1),256,0;qn,kn,v,gate,d);
+            self.norm(gate,s.pl.nc,normed)?;
+            if let Some(p)=step{
+                go!(self,"graph_ple_conv",grid(h,256),256,0;state,normed,gate,s.pl.conv,s.pl.history.ptr(),h,x.kern,x.dil,p,1);
+            }else{
+                go!(self,"ple_conv",grid(h,256),256,0;state,normed,gate,s.pl.conv,s.pl.history.ptr(),h,x.kern,x.dil,pos);
+            }
+            mark!("ple");
+            dump!(format!("ple_gated_value-{idx}"),gate,h);
+            dump!(format!("ple_out-{idx}"),state,h);
+        }
+        self.hc_after(state,&l.attn,None,(bw&BW_HC!=0).then_some(scores))?;
+        mark!("hc_attn");
+        dump!(format!("inject-{idx}"),low.wrapping_byte_add(x.r*4),x.h);
+        dump!(format!("hc_mixed-{idx}"),mixed,d);
+        dump!(format!("hc_gate-{idx}"),gates,h);
+        dump!(format!("hc_norm-{idx}"),normed,h);
+        match &l.mix{
+            Mixer::Delta{qz:w,ba,conv,bias,a,norm,out,history,state:memory}=>{
+                if bw&BW_DENSE!=0 && w.fmt==14 {
+                    go!(self,"q4_bw_q6_wave1",(grid(w.n,4).0,1,1),128,0;w.w,packed,qz,w.k,w.n);
+                }else if bw&BW_DENSE!=0 && w.fmt==13 {
+                    go!(self,"q4_bw_q5k_wave1",(grid(w.n,4).0,1,1),128,0;w.w,packed,qz,w.k,w.n);
+                }else{
+                    self.dense(*w,packed,qz)?;
+                }
+                if scalar&1!=0 && ba.fmt==8 {
+                    go!(self,"q4_decode_ba",grid(ba.n,16),128,0;ba.w,packed,k,*a,*bias,ba.k,x.vh);
+                }else{
+                    self.dense(*ba,packed,k)?;
+                    go!(self,"delta_controls",grid(1,1),x.vh,0;k,*a,*bias,x.vh);
+                }
+                mark!("delta_in");
+                dump!(format!("linear_attn_qkv_mixed-{idx}"),qz,x.conv);
+                go!(self,"qwen_gdn_conv_silu_l2",grid(x.conv,128),128,0;qz,*conv,history.ptr(),v,x.conv,2*x.kh*x.vd,1,x.eps.to_bits());
+                go!(self,"qwen_gdn_state_step",(x.vh as u32,8,1),128,0;v,k.wrapping_byte_add(x.vh*4),k,memory.ptr(),qn,x.conv,x.kh,x.vh,1);
+                go!(self,"qwen_gdn_norm_gate_pack",grid(x.vh,1),128,0;qn,qz.wrapping_byte_add(x.conv*4),*norm,packed,x.vh,x.eps.to_bits());
+                mark!("delta_state");
+                dump!(format!("raw-{idx}"),qn,x.vh*x.vd);
+                if bw&BW_DENSE!=0 && out.fmt==8 {
+                    go!(self,"q4_bw_q8_wave1",(grid(out.n,4).0,1,1),128,0;out.w,packed,branch,out.k,out.n,out.k/32,out.n);
+                }else{
+                    self.dense(*out,packed,branch)?;
+                }
+                mark!("delta_out");
+                dump!(format!("linear_attn_out-{idx}"),branch,d);
+            }
+            Mixer::Attn{index,q,k:wk,v:wv,qn:nq,kn:nk,out,kc,vc}=>{
+                if let Some(w)=index {
+                    self.index_profiled(w,pos,1,up,down,scores,ids,step,None)?;
+                    mark!("indexer");
+                }
+                if bw&BW_DENSE!=0 && q.fmt==8 {
+                    go!(self,"q4_bw_q8_wave1",(grid(q.n,4).0,1,1),128,0;q.w,packed,qz,q.k,q.n,q.k/32,q.n);
+                }else{
+                    self.dense(*q,packed,qz)?;
+                }
+                if bw&BW_SMALL!=0 && wk.fmt==8 && wv.fmt==8 && wk.k==wv.k && wk.n==wv.n {
+                    go!(self,"q4_bw_q8_pair_cta256",(wk.n as u32,2,1),256,0;wk.w,wv.w,packed,k,v,wk.k,wk.n,wk.n,0);
+                }else if scalar&2!=0 && wk.fmt==8 && wv.fmt==8 {
+                    self.pair(*wk,*wv,k,v)?;
+                }else{
+                    self.dense(*wk,packed,k)?;
+                    self.dense(*wv,packed,v)?;
+                }
+                let pos_ptr=step.unwrap_or_else(||s.pos_buf.offset(pos*4));
+                go!(self,"qwen_gqa_qknorm_rope_kv",grid(x.heads+x.kv,1),256,0;qz,k,v,*nq,*nk,pos_ptr,qn,gate,kc.ptr(),vc.ptr(),x.heads,x.kv,x.rope,x.theta.to_bits(),x.eps.to_bits());
+                mark!("gqa_qkv");
+                dump!(format!("Qcur-{idx}"),qn,x.hd*x.heads);
+                let scale=(x.hd as f32).sqrt().recip().to_bits();
+                if let Some(buf)=s.attention.filter(|_|pos>=SPLIT_AFTER){
+                    let heads=x.heads as u32;
+                    if self.compact_sparse && step.is_none() {
+                        let parts=(pos+1).min(2051).div_ceil(4).min(128) as u32;
+                        go!(self,"qsa_gqa_scores_compact",(parts,heads/4,1),128,0;
+                            qn,kc.ptr(),pos_ptr,buf.ptr(),ids,x.kv,x.hd,scale);
+                        go!(self,"qsa_gqa_probs_compact",(heads,1,1),256,0;
+                            buf.ptr(),pos_ptr);
+                        go!(self,"qsa_gqa_values_compact",((x.hd/32) as u32,heads/4,1),256,0;
+                            buf.ptr(),gate,vc.ptr(),pos_ptr,ids,packed,x.kv,x.hd);
+                    }else{
+                        let parts=if step.is_some(){128}else{(pos+1).min(128) as u32};
+                        go!(self,"qwen_gqa_scores",(parts,heads,1),x.hd/2,0;
+                            qn,kc.ptr(),pos_ptr,buf.ptr(),x.kv,x.hd,x.limit,scale);
+                        self.mask_at(buf.ptr(),ids,pos,1,step)?;
+                        if let Some(dir)=s.audit.filter(|_|pos+1==n && n==2052){batch::audit_row(hip,dir,pos,idx,"mask",ids,513)?;}
+                        go!(self,"qwen_gqa_probs",(heads,1,1),x.hd,0;
+                            buf.ptr(),pos_ptr,x.limit);
+                        go!(self,"qwen4_gqa_values",((x.hd/32) as u32,heads,1),256,0;
+                            buf.ptr(),gate,vc.ptr(),pos_ptr,packed,x.kv,x.hd,x.limit);
+                    }
+                }else{
+                    go!(self,"qwen_gqa_half_v",grid(x.heads,1),x.hd,(SPLIT_AFTER+x.hd+2)*4;
+                        qn,gate,kc.ptr(),vc.ptr(),pos_ptr,packed,x.heads,x.kv,scale);
+                }
+                mark!("attention");
+                if bw&BW_DENSE!=0 && out.fmt==8 {
+                    go!(self,"q4_bw_q8_wave1",(grid(out.n,4).0,1,1),128,0;out.w,packed,branch,out.k,out.n,out.k/32,out.n);
+                }else{
+                    self.dense(*out,packed,branch)?;
+                }
+                mark!("gqa_out");
+                dump!(format!("attn_out-{idx}"),branch,d);
+            }
+        }
+        if !fuse {self.add(state,branch)?;}
+        self.hc_after(state,&l.ffn,fuse.then_some(branch),(bw&BW_HC!=0).then_some(scores))?;
+        let route=fuse && moe_wave && scalar&2!=0 && bw&BW_SMALL==0 && (l.sg.fmt,l.su.fmt)==(8,8);
+        mark!("hc_ffn");
+        dump!(format!("moe_input-{idx}"),mixed,d);
+        dump!(format!("hc_combine-{idx}"),state,h);
+        if moe_wave {
+            go!(self,"q4_router_rows",grid(x.ne+1,1),256,0;l.router,l.shared_router,mixed,scores,d,x.ne);
+            if route {
+                go!(self,"q4_route_shared",grid(1+2*x.ff/16,1),128,0;scores,ids,weights,x.ne,x.top,l.sg.w,l.su.w,packed,gate,up,d,x.ff);
+            }else{
+                go!(self,"q4_router_select",grid(1,1),32,0;scores,ids,weights,x.ne,x.top);
+            }
+        }else{
+            go!(self,"qwen_moe_router_scores",grid(x.ne+1,4),128,0;l.router,l.shared_router,mixed,scores,d,x.ne);
+            go!(self,"qwen_moe_top8_select",grid(1,1),256,0;scores,ids,weights,1f32.to_bits());
+        }
+        mark!("router");
+        if let Some(dir)=s.audit.filter(|_|pos+1==n){batch::audit_row(hip,dir,pos,idx,"ids",ids,x.top)?;}
+        dump!(format!("weights-{idx}"),weights,x.top+1);
+        dump!(format!("ids-{idx}"),ids,x.top);
+        dump!(format!("ffn_moe_logits-{idx}"),scores,x.ne);
+        if bw&BW_MOE!=0 && l.gate.fmt==l.up.fmt && matches!(l.gate.fmt,18|21|23) && l.gate.stride==l.up.stride {
+            go!(self,"q4_bw_moe_gu_fused",(grid(x.ff,4).0,1,x.top as u32),128,0;
+                l.gate.w,l.up.w,l.gate.fmt,packed,gate,up,d,x.ff,ids,l.gate.stride,x.top);
+        }else{
+            self.routed(l.gate,ids,false,gate)?;
+            self.routed(l.up,ids,false,up)?;
+        }
+        if !route {
+            let off=x.top*x.ff*4;
+            if bw&BW_SMALL!=0 && l.sg.fmt==8 && l.su.fmt==8 {
+                go!(self,"q4_bw_q8_pair_cta256",(x.ff as u32,2,1),256,0;l.sg.w,l.su.w,packed,gate,up,d,x.ff,(x.top+1)*x.ff,x.top*x.ff);
+            }else if scalar&2!=0 && l.sg.fmt==8 && l.su.fmt==8 {
+                self.pair(l.sg,l.su,gate.wrapping_byte_add(off),up.wrapping_byte_add(off))?;
+            }else{
+                self.dense(l.sg,packed,gate.wrapping_byte_add(off))?;
+                self.dense(l.su,packed,up.wrapping_byte_add(off))?;
+            }
+        }
+        mark!("gate_up");
+        dump!(format!("ffn_moe_up-{idx}"),up,x.top*x.ff);
+        dump!(format!("ffn_moe_gate-{idx}"),gate,x.top*x.ff);
+        let len=(x.top+1)*x.ff;
+        if moe_wave {
+            go!(self,"q4_product_pack",grid(len,256),256,0;gate,up,packed);
+        }else{
+            go!(self,"moe_product",grid(len,256),256,0;gate,up,len);
+            self.pack(gate,len)?;
+        }
+        mark!("activation");
+        if bw&BW_MOE!=0 && l.down.k==512 && matches!(l.down.fmt,21|23) {
+            go!(self,"q4_bw_moe_down_sub16",(grid(l.down.n,8).0,1,x.top as u32),128,0;
+                l.down.w,l.down.fmt,packed,down,l.down.k,l.down.n,ids,l.down.stride,x.top);
+        }else if bw&BW_MOE!=0 && l.down.fmt==12 {
+            go!(self,"q4_bw_moe_down_q4k",(grid(l.down.n,16).0,1,x.top as u32),128,0;
+                l.down.w,packed,down,l.down.k,l.down.n,ids,l.down.stride,x.top);
+        }else{
+            self.routed(l.down,ids,true,down)?;
+        }
+        let sd_in=packed.wrapping_byte_add(x.top*l.sd.k/32*40);
+        let sd_out=down.wrapping_byte_add(x.top*l.sd.n*4);
+        if bw&BW_SMALL!=0 && l.sd.fmt==8 {
+            go!(self,"q4_bw_q8_wave1",(grid(l.sd.n,4).0,1,1),128,0;l.sd.w,sd_in,sd_out,l.sd.k,l.sd.n,l.sd.k/32,l.sd.n);
+        }else{
+            self.dense(l.sd,sd_in,sd_out)?;
+        }
+        mark!("down");
+        dump!(format!("projected-{idx}"),down,(x.top+1)*d);
+        if moe_wave {
+            go!(self,"q4_merge_add",grid(d,128),128,0;branch,down,weights,state,low.wrapping_byte_add(x.r*4),d,x.top,x.h);
+        }else{
+            go!(self,"moe_merge",grid(d,256),256,0;branch,down,weights,d,x.top);
+            self.add(state,branch)?;
+        }
+        mark!("merge");
+        if let Some(dir)=s.audit.filter(|_|pos+1==n){batch::audit_row(hip,dir,pos,idx,"state",state,h)?;}
+        dump!(format!("l_last-{idx}"),state,h);
+        dump!(format!("ffn_out-{idx}"),branch,d);
+    }
+
+    if pos+1>=n{
+        self.hc(state,s.head)?;
+        mark!("head");
+        dump!("result_norm",mixed,d);
+        self.dense(s.output,packed,s.logits.ptr())?;
+        mark!("logits");
+        dump!("result_output",s.logits.ptr(),s.vocab);
+        if s.local_top{
+            go!(self,"mtp_groups",(256,1,1),256,0;s.logits.ptr(),packed,s.vocab);
+            go!(self,"qwen_vocab_argmax",(1,1,1),256,0;packed,256,qz);
+        }else if s.gpu_greedy{
+            s.verify.unwrap().reduce(s.logits.ptr(),s.vocab,0)?;
+        }
+    }
+    Ok(())
  }
 }
 pub(crate) fn run()->Result<()>{
@@ -324,7 +737,8 @@ pub(crate) fn run()->Result<()>{
     // Local regression harness: one worker, multiple consecutive requests.
     if let Some(path)=std::env::var_os("QWEN4_TEST_CASES"){
         let cases:Vec<(Vec<u32>,usize)>=serde_json::from_slice(&std::fs::read(path)?)?;
-        return with_engine(runtime,&paths,CONTEXT,false,boot,|generate|{
+        let case_ctx=cases.iter().map(|(p,n)|p.len().saturating_add(*n).saturating_sub(1)).max().unwrap_or(4096).max(4096);
+        return with_engine(runtime,&paths,case_ctx,false,boot,|generate|{
             let startup=boot.elapsed().as_secs_f64()*1000.;
             let mut reports=Vec::new();
             for (prompt,n) in cases{
@@ -375,7 +789,7 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
     let files=Shards::open(paths)?;
     let m=&files.files[0];
     if m.architecture()!="qwen4exp"{return Err("expected qwen4exp".into())}
-    if !(1..=CONTEXT).contains(&max_pos){return Err("Qwen4 context outside 1..4096".into())}
+    if !(1..=CONTEXT).contains(&max_pos){return Err("Qwen4 context outside 1..131072".into())}
     let x=Dims::read(m,max_pos.max(2048))?;
     let vocab=m.vocab_size();
     let ends=m.end_tokens()?;
@@ -396,34 +810,17 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
     if caps.wave_size!=32 || !caps.has_dp4a{
         return Err("need RDNA3/4 Wave32 and dp4a".into())
     }
-    let setting=std::env::var_os("QWEN4_MTP");
-    let auto=setting.is_none() && server && crate::autoconfig::autoconfig_enabled()
-        && crate::autoconfig::qwen4_mtp_default(&caps)
-        && ["QWEN4_HC_FUSED","QWEN4_MOE_WAVE"].iter().all(|key|std::env::var(key).map_or(true,|v|v=="1"));
-    let batch_override=std::env::var("QWEN4_PREFILL_BATCH");
-    let requested=std::env::var("QWEN4_PREFILL_FAST");
-    let fast=requested.as_deref().map_or_else(
-        |_| server && crate::autoconfig::autoconfig_enabled() && crate::autoconfig::verified_xtx(&caps),
-        |v|v=="1");
-    // Extra prompt scratch and transposed V. No change to the verification journal.
-    let wide=batch_override.as_deref()==Ok("128") || (batch_override.is_err() && fast);
-    let total_budget=total+if wide {160<<20} else if fast {8<<20} else {0};
     let extra=||mtp::inventory(m).map(|spans|spans.iter().map(|s|s.1).sum::<usize>()+640*1024*1024);
-    let reserve=if setting.as_deref()==Some(std::ffi::OsStr::new("1")){
-        extra()?
-    }else if auto{
-        extra().ok().filter(|n|crate::autoconfig::budget("qwen4exp",caps.vram_free_bytes,
-            total_budget+n,max_pos,true,false).is_ok()).unwrap_or(0)
-    }else{0};
-    let use_mtp=reserve!=0;
-    crate::autoconfig::budget("qwen4exp",caps.vram_free_bytes,total_budget+reserve,max_pos,true,false)?;
+    let cfg=Qwen4Config::load(&caps,server,max_pos,total,extra)?;
+    let use_mtp=cfg.use_mtp;
+    crate::autoconfig::budget("qwen4exp",caps.vram_free_bytes,cfg.total_budget+cfg.reserve,max_pos,true,false)?;
     let mut regions=Vec::new();
     for (off,len) in spans { regions.push((off,hip.upload_file_region(m.path(),off,len)?)); }
     let mut trunk=Trunk{model:m,regions};
     let layers=(0..x.layers).map(|i|layer(&trunk,&hip,&x,i)).collect::<Result<Vec<_>>>()?;
     let d=x.d;
     let h=x.hidden;
-    let embed=trunk.get("token_embd.weight",&[d,vocab],&[20])?.0;
+    let (embed,embed_fmt)=trunk.get("token_embd.weight",&[d,vocab],&[13,20])?;
     let output=trunk.matrix("output.weight",d,vocab,1)?;
     let head=Hc{norm:trunk.norm("output_hc_norm.weight",h)?,down:trunk.matrix("output_hc_down.weight",h,x.r,1)?,up:trunk.matrix("output_hc_up.weight",x.r,h,1)?};
     let pl=PleLayer{layer:1,key:trunk.get("blk.1.ple_key.weight",&[d,h],&[30])?.0,
@@ -435,9 +832,36 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
     let image=crate::hip_core::hip_images!("qwen4-forward");
     let module=LoadedModule::from_image(&hip.api,image)?;
     let mut funcs=BTreeMap::new();
-    for name in "q4_router_rows q4_router_select q4_product_pack q4_merge_add hc_norm_pack hc_down_act hc_up_wave hc_mix_pack dense_proj qwen_pack_q8 hc_norm hc_low hc_mix hc_head_mix hc_add iq3_mmvq routed_projection hc_embed ple_bf16 ple_gate ple_conv delta_controls qwen_gdn_conv_silu_l2 qwen_gdn_state_step qwen_gdn_norm_gate_pack qwen_gqa_qknorm_rope_kv qwen_gqa_half_v qsa_store qsa_norm qsa_score qsa_select qsa_mask qwen_gqa_scores qwen_gqa_probs qwen4_gqa_values qwen_moe_router_scores qwen_moe_top8_select moe_product moe_merge".split_whitespace(){
+    for name in "q4_router_rows q4_router_select q4_product_pack q4_merge_add hc_norm_pack hc_down_act hc_up_wave hc_mix_pack dense_proj qwen_pack_q8 hc_norm hc_low hc_mix hc_head_mix hc_add iq3_mmvq routed_projection hc_embed hc_embed_q5k ple_bf16 ple_gate ple_conv delta_controls qwen_gdn_conv_silu_l2 qwen_gdn_state_step qwen_gdn_norm_gate_pack qwen_gqa_qknorm_rope_kv qwen_gqa_half_v qsa_store qsa_norm qsa_score qsa_select qsa_mask qwen_gqa_scores qwen_gqa_probs qwen4_gqa_values qwen_moe_router_scores qwen_moe_top8_select moe_product moe_merge".split_whitespace(){
         funcs.insert(name,module.func(&CString::new(name)?)?);
     }
+    let (fused,scalar_graph,verify_graph)=(cfg.fused,cfg.scalar_graph,cfg.verify_graph);
+    let _decode_module=if fused || scalar_graph {
+        let aux=LoadedModule::from_image(&hip.api,crate::hip_core::hip_images!("qwen4-mtp"))?;
+        for &name in decode_graph::SYMBOLS.iter().chain(["batch_embed","batch_embed_q5k"].iter()){
+            funcs.insert(name,aux.func(&CString::new(name)?)?);
+        }
+        Some(aux)
+    }else{None};
+    eprintln!("Q4 decode fused={fused} graph={scalar_graph} verify_graph={verify_graph}");
+    let (decode_fast,decode_bw)=(cfg.decode_fast,cfg.decode_bw);
+    if decode_fast!=0 {
+        for name in ["q4_decode_pair","q4_decode_ba","mtp_groups","qwen_vocab_argmax"] {
+            funcs.insert(name,module.func(&CString::new(name)?)?);
+        }
+    }
+    if decode_bw!=0 {
+        for name in BW_SYMBOLS {
+            funcs.insert(name,module.func(&CString::new(name)?)?);
+        }
+    }
+    let compact_sparse=x.limit>4096 || std::env::var("QWEN4_SPARSE_COMPACT").as_deref()==Ok("1");
+    if compact_sparse {
+        for name in ["qsa_score_stride","qsa_select_compact","qsa_gqa_scores_compact","qsa_gqa_probs_compact","qsa_gqa_values_compact"] {
+            funcs.insert(name,module.func(&CString::new(name)?)?);
+        }
+    }
+    eprintln!("QWEN4 decode mask={decode_fast} bw={decode_bw} compact_sparse={compact_sparse}");
     let stride=4*((x.top+1)*d).max(x.conv+x.vd*x.vh).max(h);
     let _sample_module=if server {
         if stride < 8192 || vocab > 128*256*8 {return Err("unsupported GPU sampler dimensions".into())}
@@ -448,38 +872,18 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
         Some(sm)
     } else {None};
     let arena=hip.alloc(18*stride)?;
-    let [state,packed,normed,low,gates,mixed,qz,k,v,qn,kn,gate,branch,scores,ids,weights,up,down]=std::array::from_fn(|i|arena.offset(i*stride));
-    let hc_fused=std::env::var("QWEN4_HC_FUSED").map_or(server||use_mtp,|v|v=="1");
-    let moe_wave=std::env::var("QWEN4_MOE_WAVE").map_or(server||use_mtp,|v|v=="1");
-    let o=Ops{hc_fused,hip:&hip,x:&x,_module:module,funcs,packed,normed,low,gates,mixed};
+    let av=ArenaViews::from_arena(&arena,stride);
+    let (hc_fused,moe_wave)=(cfg.hc_fused,cfg.moe_wave);
+    let qsa_scores=if x.limit>65536 {Some(hip.alloc((x.limit/POOL)*4)?)}else{None};
+    let o=Ops{hc_fused,compact_sparse,qsa_scores,hip:&hip,x:&x,_module:module,funcs,packed:av.packed,normed:av.normed,low:av.low,gates:av.gates,mixed:av.mixed};
     let pos_buf=hip.alloc(x.limit*4)?;
     hip.copy_h2d_sync(pos_buf.ptr(),&(0..x.limit as u32).flat_map(u32::to_le_bytes).collect::<Vec<_>>())?;
     let logits=hip.alloc(vocab*4)?;
-    // Qwen4's projection has no fused Choice output. Reuse the dead
-    // projection workspace after the head (one stride per temporary).
-    let sample_gpu = |params:crate::hip::GpuSampleParams| -> Result<i32> {
-        let [ctrl,groups,mass,top,maximum,out] = [packed,normed,low,gates,mixed,qz];
-        let bytes: [u8;24] = unsafe { std::mem::transmute(params) };
-        hip.copy_h2d_sync(ctrl,&bytes)?;
-        if params.top_p==1. {
-            go!(o,"qwen_full_pass1",(128,1,1),256,0; logits.ptr(),vocab,ctrl,mass,top);
-            go!(o,"qwen_full_pass2",(1,1,1),256,0; logits.ptr(),vocab,ctrl,mass,top,out);
-        } else {
-        go!(o,"qwen_sample_groups",(128,1,1),256,0; logits.ptr(),vocab,groups);
-        go!(o,"d2_gpu_sample_pass1",(128,1,1),256,0;
-            groups,128,logits.ptr(),vocab,ctrl,mass,top,maximum);
-        go!(o,"d2_gpu_sample_pass2",(1,1,1),256,0; mass,top,maximum,ctrl,out);
-        }
-        hip.sync()?;
-        let mut result=[0;4];
-        hip.copy_d2h_sync(&mut result,out)?;
-        Ok(i32::from_le_bytes(result))
-    };
 
     if server && std::env::var("QWEN_SAMPLE_CHECK").as_deref()==Ok("1") {
         Sampler::check_full(vocab,|bytes,params|{
             hip.copy_h2d_sync(logits.ptr(),bytes)?;
-            sample_gpu(params)
+            o.sample_gpu(&av,logits.ptr(),vocab,params)
         })?;
         // Repeat on real device buffers with a fixed draw, including
         // a nucleus fitting globally but overflowing a single block.
@@ -496,7 +900,7 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
             let mut gpu=Sampler::new(0.7,p,Some(42));
             for _ in 0..4 {
                 let params=gpu.gpu_sample_params();
-                let id=sample_gpu(params)?;
+                let id=o.sample_gpu(&av,logits.ptr(),vocab,params)?;
                 let expected=cpu.select(&scores);
                 let actual=if id == -2 {
                     gpu.select_with_draw(&scores,params.u)
@@ -510,37 +914,35 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
     }
 
     let mut host=vec![0u8;vocab*4];
+    let mut spec_buf=[0u8;1024+8192+4];
     let mut rows=Vec::new();
     let mut bytes=Vec::new();
-    let width=match batch_override.as_deref(){
-        Ok("32")=>32, Ok("64")=>64, Ok("128")=>128,
-        Err(_) if fast && hc_fused && moe_wave=>128,
-        Err(_) if server && crate::autoconfig::autoconfig_enabled()
-            && hc_fused && moe_wave && caps.name.eq_ignore_ascii_case("AMD Radeon RX 7900 XTX")
-            && layers.iter().all(|l| [&l.attn,&l.ffn].iter().all(|a|a.down.fmt==8 && a.up.fmt==8))=>64,
-        Ok("0"|"1")|Err(_)=>1,
-        _=>return Err("expected QWEN4_PREFILL_BATCH=0|1|32|64|128".into())
-    };
+    let all_q8_hc=layers.iter().all(|l| [&l.attn,&l.ffn].iter().all(|a|a.down.fmt==8 && matches!(a.up.fmt,8|14)));
+    let width=cfg.prefill_width(&caps,server,all_q8_hc)?;
     let batch=if width>1 && max_pos>2{
-        if !layers.iter().all(|l| [&l.attn,&l.ffn].iter().all(|a|a.down.fmt==8 && a.up.fmt==8)){
+        if !all_q8_hc{
             return Err("batch HC requires Q8_0".into())
         }
-        Some(batch::Batch::new(&hip,&x,width,stride,fast)?)
+        let wave=cfg.wide_auto || std::env::var("QWEN4_PREFILL_V2").as_deref()==Ok("1");
+        eprintln!("qwen4_prefill width={width} wave32={wave} auto={}",cfg.wide_auto);
+        let moe_width=if cfg.use_wide {
+            crate::autoconfig::q4_moe_width(cfg.wide_auto,std::env::var("QWEN4_MOE_GROUPED").ok().as_deref())
+        }else{0};
+        eprintln!("qwen4_moe grouped={moe_width} min=64");
+        Some(batch::Batch::new(&hip,&x,width,stride,cfg.fast,wave,moe_width,cfg.wide_auto,cfg.use_wide && cfg.xtx)?)
     }else{None};
     let gpu=PleGpu::new(&hip,t,ple.sizes.len()*if use_mtp{width.max(4)}else{width})?;
     // Keep the single launch for short histories. Reuse one FP32 score
     // buffer across all attention layers and positions on this stream.
-    const SPLIT_AFTER: usize = 64;
-    let parallel=max_pos>=FIRST_SPARSE || std::env::var("QWEN4_GQA_PARALLEL").map_or(server||use_mtp,|v|v=="1");
+
+    let parallel=cfg.parallel;
     let attention=if parallel && max_pos>SPLIT_AFTER {
-        Some(hip.alloc(x.heads*x.limit*4)?)
+        Some(hip.alloc(x.heads*(if compact_sparse{2056}else{x.limit})*4)?)
     }else{None};
-    let coarse=!server && std::env::var("QWEN4_PROFILE").as_deref()==Ok("coarse");
-    let profile=coarse || !server && std::env::var("QWEN4_PROFILE").as_deref()==Ok("1");
-    let mut events=if profile{Some(PrefillEvents::new(&hip.api,hip.stream,14*x.layers+8)?)}else{None};
-    let mode=std::env::var("QWEN4_PLE_MODE").unwrap_or_else(|_|"mmap".into());
-    if !matches!(mode.as_str(),"mmap"|"ram") {return Err("expected QWEN4_PLE_MODE=mmap|ram".into())}
-    let bench=!server && std::env::var("QWEN4_PLE_BENCH").as_deref()==Ok("1");
+    let (coarse,detail,profile)=(cfg.coarse,cfg.detail,cfg.profile);
+    let mut events=if profile{Some(PrefillEvents::new(&hip.api,hip.stream,if detail{48*x.layers+16}else{28*x.layers+8})?)}else{None};
+    let mode=cfg.ple_mode.clone();
+    let bench=cfg.ple_bench;
     let disk=bench.then(||forward_mem::volume(table.path())).transpose()?;
     let sample=||disk.as_ref().map(forward_mem::sample).transpose();
     hip.sync()?;
@@ -562,27 +964,32 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
     }else{mapped};
     let preload_ms=load.elapsed().as_secs_f64()*1000.;
     let ready=sample()?;
+    crate::startup::add("weight_transfer_ms",weights_at.elapsed());
+    let mtp_start=Instant::now();
+    let draft=if use_mtp{Some(crate::startup::draft(||mtp::Draft::load(&mut trunk,&hip,&x))?)}else{None};
     let mut prefix = Prefix::default();
-    let snapshot = if (server && std::env::var("QWEN4_PREFIX_CACHE").as_deref() != Ok("0")) || (!server && std::env::var("QWEN4_EXTEND").as_deref()==Ok("1")) {
+    let snapshot = if cfg.prefix_cache {
         let mut buffers = vec![&pl.history];
         for layer in &layers {
             if let Mixer::Delta { history, state, .. } = &layer.mix {
                 buffers.extend([history, state]);
             }
         }
+        if let Some(a)=&draft { buffers.push(&a.hc_carry); }
         Some(Snapshot::new(&hip, buffers)?)
     } else { None };
-    crate::startup::add("weight_transfer_ms",weights_at.elapsed());
-    let mtp_start=Instant::now();
-    let draft=if use_mtp{Some(crate::startup::draft(||mtp::Draft::load(&mut trunk,&hip,&x))?)}else{None};
     let mut valid=0usize;
+    let (verify_fast,calibrated)=(cfg.verify_fast,cfg.calibrated);
+    let adaptive=cfg.adaptive_requested && width>=192 && batch.is_some();
     let verify=if let Some(a)=&draft{
+        eprintln!("Qwen4 MTP verify_fast={verify_fast} calibrated={calibrated} adaptive={adaptive}");
         for l in &layers{
-            if [&l.attn,&l.ffn].iter().any(|h|h.down.fmt!=8 || h.up.fmt!=8){
-                return Err("NextN verification requires Q8 HC".into())
+            if [&l.attn,&l.ffn].iter().any(|h|h.down.fmt!=8 || !matches!(h.up.fmt,8|14)){
+                return Err("NextN verification requires Q8/Q6 HC".into())
             }
         }
-        let b=batch::Batch::verifier(&hip,&x,a.width,stride,&layers,&pl)?;
+        let b=batch::Batch::verifier(&hip,&x,if adaptive{4}else{a.width},stride,&layers,&pl,
+            verify_fast,decode_bw,batch.as_ref().filter(|_|adaptive))?;
         if !server && std::env::var_os("QWEN4_LOGITS").is_some(){
             let mut tie=vec![0u8;vocab*4];
             for id in [vocab-1,1,254,65536]{tie[id*4..id*4+4].copy_from_slice(&1f32.to_le_bytes());}
@@ -595,12 +1002,15 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
     let load_ms=if use_mtp{hip.sync()?;mtp_start.elapsed().as_secs_f64()*1000.}else{0.};
     crate::startup::set("mtp_load_ms",load_ms);
     crate::startup::set("mtp",use_mtp);
+    let mut graphs=decode_graph::Graphs::new(&hip);
     let mut calls=0usize;
     serve(&mut |mut history:Vec<u32>,count:usize,sampler:&mut Sampler,emit:&mut dyn FnMut(Option<usize>)->Result<bool>| {
     let n=history.len();
     if n==0 || count==0 || count>max_pos || n+count-1>max_pos || history.iter().any(|&i|i as usize>=vocab){
         return Err("invalid IDs or length beyond all-visible QSA range".into())
     }
+    let builds=graphs.builds.len();
+    let launches=graphs.launches;
     let trial=calls;
     calls+=1;
     let request_start = Instant::now();
@@ -612,6 +1022,9 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
             n
         }
     };
+    if cache_n==0 {
+        if let Some(a)=&draft { a.hc_carry.zero_async(hip.stream)?; }
+    }
     if trial!=0 && cache_n==0 {
         pl.history.zero_async(hip.stream)?;
         for l in &layers {
@@ -623,7 +1036,8 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
         }
     }
     valid=valid.min(cache_n);
-    let enabled=use_mtp && sampler.greedy() && hc_fused && moe_wave;
+    let spec_sample=!sampler.greedy() && sampler.use_nucleus() && decode_bw&BW_DENSE!=0 && output.fmt==14 && o.funcs.contains_key("d2_gpu_sample_pass1") && std::env::var("QWEN4_MTP_SAMPLE").as_deref()!=Ok("0");
+    let enabled=use_mtp && (sampler.greedy() || spec_sample) && hc_fused && moe_wave;
     let recover=std::env::var("QWEN4_MTP_FALLBACK").as_deref()!=Ok("0");
     let oracle=std::env::var("QWEN4_MTP_ORACLE").ok().filter(|_|!server && enabled)
         .map(|s|s.split(',').map(str::parse::<u32>).collect::<std::result::Result<Vec<_>,_>>()).transpose()?;
@@ -631,8 +1045,10 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
     let mut draft_trace=std::env::var_os("QWEN4_MTP_TRACE").filter(|_|!server && enabled).map(std::fs::File::create).transpose()?;
     let (mut rounds,mut accepts,mut proposals,mut restores)=(0usize,0usize,0usize,0usize);
     let (mut draft_ms,mut verify_ms,mut catchup_ms,mut base_ms)=(0.,0.,0.,0.);
+    let mut policy=mtp::Adaptive::default();
+    let mut widths=[0usize;3];
+    let mut kept=[[0usize;4];3];
     let mut recovered=false;
-    let skipped=recover && enabled && mtp::skip(n-valid,count);
     let mut catchup_rows=0;
     let mut initial_ms=0.;
     let scalar_history=!server && std::env::var("QWEN4_MTP_SCALAR_HISTORY").as_deref()==Ok("1");
@@ -645,6 +1061,7 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
             std::fs::File::create(PathBuf::from(path).join(format!("{trial}.bin")))
         }else{std::fs::File::create(path)}
     }).transpose()?;
+    let audit=std::env::var_os("QWEN4_LAYER_AUDIT").filter(|_|!server).map(std::path::PathBuf::from);
     let trace_history=std::env::var_os("QWEN4_HISTORY").is_some() && n<=64;
     let mut trace=std::env::var_os("QWEN4_TRACE").filter(|_|!server).map(std::fs::File::create).transpose()?.map(std::io::BufWriter::new);
     let trial_before=sample()?;
@@ -670,9 +1087,20 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
             gather_ms[0]+=gather.elapsed().as_secs_f64()*1000.;
             if let Some(ev)=&mut events{ev.restart()?;}
             let features=gpu.upload(&bytes)?;
-            b.run(&layers,&pl,embed,&history[cursor..end],features,cursor,pos_buf.offset(cursor*4),&mut events)?;
-            if let Some(a)=&draft{
-                mtp::copy(&hip,a.hc.offset((cursor+1)*h*4),b.residual(),(end-cursor)*h*4)?;
+            b.run(&layers,&pl,embed,embed_fmt,&history[cursor..end],features,cursor,pos_buf.offset(cursor*4),&mut events,audit.as_deref(),false,false)?;
+            if let (Some(a),Some(v))=(&draft,&verify){
+                if !scalar_history && draft_trace.is_none() {
+                    v.history_chunk(a,embed,embed_fmt,&history[cursor..end],b.residual(),cursor,&pos_buf)?;
+                    valid=end;
+                }else{
+                    for p in cursor..end {
+                        let hc_ptr=if p==cursor{a.hc_carry.ptr()}else{b.residual().wrapping_byte_add((p-cursor-1)*h*4)};
+                        a.step(v,false,&o,&arena,stride,embed,embed_fmt,output,&pos_buf,attention.as_ref(),p,history[p],
+                            hc_ptr,logits.ptr(),&mut host,false,if p<2{draft_trace.as_mut()}else{None})?;
+                    }
+                    mtp::copy(&hip,a.hc_carry.ptr(),b.residual().wrapping_byte_add((end-cursor-1)*h*4),h*4)?;
+                    valid=end;
+                }
             }
             if let Some(ev)=&events{
                 for (label,ms) in ev.totals()?{*sums[0].entry(label).or_default()+=f64::from(ms);}
@@ -685,6 +1113,9 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
             }
         }
     }
+    let skipped=recover && enabled && mtp::skip(n.saturating_sub(valid),count);
+    let mut capture_cost=0.;
+    let mut tracker=mtp::RecoveryTracker::default();
     let mut next=cursor;
     let mut baseline_steps=0;
     'decode: for pos in cursor..n+count-1{
@@ -695,17 +1126,17 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
             let begin=Instant::now();
             let missing=pos-valid;
             catchup_rows+=missing;
-            while valid<pos{
+            if valid<pos{
                 if server && !emit(None)?{finish="cancelled";hip.sync()?;break 'decode}
                 if scalar_history || (valid<2 && draft_trace.is_some()){
-                    a.step(b,false,&o,&arena,stride,embed,output,&pos_buf,attention.as_ref(),valid,history[valid],
-                        a.hc.offset(valid*h*4),logits.ptr(),&mut host,false,if valid<2{draft_trace.as_mut()}else{None})?;
-                    valid+=1;
+                    for p in valid..pos {
+                        a.step(b,false,&o,&arena,stride,embed,embed_fmt,output,&pos_buf,attention.as_ref(),p,history[p],
+                            a.hc_stage.offset((p-valid)*h*4),logits.ptr(),&mut host,false,if p<2{draft_trace.as_mut()}else{None})?;
+                    }
                 }else{
-                    let end=(valid+64).min(pos);
-                    b.history(a,embed,&history[valid..end],valid,pos_buf.offset(valid*4))?;
-                    valid=end;
+                    b.history(a,embed,embed_fmt,&history[valid..pos],a.hc_stage.ptr(),valid,pos_buf.offset(valid*4))?;
                 }
+                valid=pos;
             }
             if missing>0{
                 hip.sync()?;
@@ -713,57 +1144,156 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
                 if rounds==0{initial_ms=catchup_ms;}
             }
             let start_round=Instant::now();
-            let m=a.width.min(n+count-1-pos);
+            let m=if spec_sample {2} else {(if adaptive{policy.width()}else{a.width}).min(n+count-1-pos)};
             let mut inputs=vec![history[pos]];
+            let mut draft_dist=Vec::new();
+            // Reuse the idle Down workspace. Keep both verification logits
+            // intact while reading a contiguous mass/top-8/maximum summary.
+            let mut extract_dist=|s:&Sampler,lptr:Ptr,host_tmp:&mut [u8]|->Result<Vec<(usize,f64)>>{
+                let ctrl=av.down;
+                let groups=ctrl.wrapping_byte_add(32);
+                let mass=ctrl.wrapping_byte_add(1056);
+                let top=ctrl.wrapping_byte_add(2080);
+                let maximum=ctrl.wrapping_byte_add(10272);
+                let mut params=[0u8;24];
+                params[8..16].copy_from_slice(&s.temperature().to_le_bytes());
+                hip.copy_h2d_sync(ctrl,&params)?;
+                go!(&o,"qwen_sample_groups",(128,1,1),256,0;lptr,vocab,groups);
+                go!(&o,"d2_gpu_sample_pass1",(128,1,1),256,0;
+                    groups,128,lptr,vocab,ctrl,mass,top,maximum);
+                hip.copy_d2h_sync(&mut spec_buf,mass)?;
+                if let Some(dist) = s.certified_nucleus(&spec_buf,vocab)? {
+                    return Ok(dist);
+                }
+                hip.copy_d2h_sync(host_tmp,lptr)?;
+                s.full_distribution(host_tmp)
+            };
             for j in 0..m-1{
-                let hidden=if j==0{a.hc.offset(pos*h*4)}else{state};
-                let predicted=a.step(b,output_rows.is_some(),&o,&arena,stride,embed,output,&pos_buf,attention.as_ref(),pos+j,inputs[j],
+                let hidden=if j==0{a.hc_carry.ptr()}else{av.state};
+                let predicted=a.step(b,output_rows.is_some(),&o,&arena,stride,embed,embed_fmt,output,&pos_buf,attention.as_ref(),pos+j,inputs[j],
                     hidden,logits.ptr(),&mut host,true,if j==0 && pos<2{draft_trace.as_mut()}else{None})?;
-                inputs.push(oracle.as_ref().and_then(|v|v.get(pos+j+1-n)).copied().unwrap_or(predicted));
+                if spec_sample {
+                    draft_dist=extract_dist(sampler,logits.ptr(),&mut host)?;
+                    inputs.push(sampler.sample_sparse(&draft_dist) as u32);
+                }else{
+                    inputs.push(oracle.as_ref().and_then(|v|v.get(pos+j+1-n)).copied().unwrap_or(predicted));
+                }
             }
             // Chained rows used draft residuals. Only the first row used target HC.
             valid=pos+1;
-            draft_ms+=start_round.elapsed().as_secs_f64()*1000.;
+            let round_draft_ms=start_round.elapsed().as_secs_f64()*1000.;
+            draft_ms+=round_draft_ms;
             let verifying=Instant::now();
             let mut staged=history.clone();
             staged.extend_from_slice(&inputs[1..]);
             bytes.clear();
             for j in pos..pos+m{
-                ple.indices(&staged[..j],staged[j],&mut rows);
-                for &row in &rows{
-                    let off=row*t.row_bytes;
-                    bytes.extend_from_slice(&data[off..off+t.row_bytes]);
-                }
+                gather_ple_rows(&ple,t.row_bytes,data,&staged,j,staged[j],&mut rows,&mut bytes);
             }
-            let features=gpu.upload(&bytes)?;
-            b.run(&layers,&pl,embed,&inputs,features,pos,pos_buf.offset(pos*4),&mut None)?;
+            let capture=verify_graph && m==2 && count>=16 && !profile && trace.is_none() && audit.is_none();
             let mut saved=Vec::new();
-            for j in 0..m{
-                o.hc(b.residual().wrapping_byte_add(j*h*4),&head)?;
-                o.dense(output,packed,logits.ptr())?;
-                b.reduce(logits.ptr(),vocab,j)?;
-                if output_rows.is_some(){
-                    hip.sync()?;
-                    hip.copy_d2h_sync(&mut host,logits.ptr())?;
-                    saved.push(host.clone());
+            let mut heads=||->Result<()>{
+                if (2..=4).contains(&m) && decode_bw&BW_DENSE!=0 && output.fmt==14 {
+                    if m==2 {
+                        o.hc(b.residual(),&head)?;
+                        mtp::copy(&hip,av.up,av.packed,(d/32)*40)?;
+                        o.hc(b.residual().wrapping_byte_add(h*4),&head)?;
+                        let logits1=b.scratch_logits();
+                        go!(o,"q4_bw_q6_m2",(grid(output.n,4).0,1,1),128,0;output.w,av.up,av.packed,logits.ptr(),logits1,output.k,output.n);
+                        b.reduce(logits.ptr(),vocab,0)?;
+                        b.reduce(logits1,vocab,1)?;
+                        if output_rows.is_some(){
+                            hip.sync()?;
+                            hip.copy_d2h_sync(&mut host,logits.ptr())?;
+                            saved.push(host.clone());
+                            hip.copy_d2h_sync(&mut host,logits1)?;
+                            saved.push(host.clone());
+                        }
+                    }else{
+                        let q8_bytes=(d/32)*40;
+                        for j in 0..m{
+                            o.hc(b.residual().wrapping_byte_add(j*h*4),&head)?;
+                            mtp::copy(&hip,av.up.wrapping_byte_add(j*q8_bytes),av.packed,q8_bytes)?;
+                        }
+                        let out_all=b.scratch_logits();
+                        let kname=if m==3{"q4_bw_q6_m3"}else{"q4_bw_q6_m4"};
+                        go!(o,kname,(grid(output.n,4).0,1,1),128,0;output.w,av.up,out_all,output.k,output.n);
+                        for j in 0..m{
+                            let lp=out_all.wrapping_byte_add(j*vocab*4);
+                            b.reduce(lp,vocab,j)?;
+                            if output_rows.is_some(){
+                                hip.sync()?;
+                                hip.copy_d2h_sync(&mut host,lp)?;
+                                saved.push(host.clone());
+                            }
+                        }
+                    }
+                    return Ok(())
                 }
-            }
-            let ids=b.read_ids(m,vocab)?;
-            let predicted=&ids[..m];
-            for (j,row) in saved.iter().enumerate(){
-                if mtp::argmax(row)?!=predicted[j]{return Err("verification argmax mismatch".into())}
-            }
-            let mut keep=mtp::accepted(&inputs,predicted)+1;
+                for j in 0..m{
+                    o.hc(b.residual().wrapping_byte_add(j*h*4),&head)?;
+                    o.dense(output,av.packed,logits.ptr())?;
+                    b.reduce(logits.ptr(),vocab,j)?;
+                    if let Some(_) = output_rows.as_ref(){
+                        hip.sync()?;
+                        hip.copy_d2h_sync(&mut host,logits.ptr())?;
+                        saved.push(host.clone());
+                    }
+                }
+                Ok(())
+            };
+            // Logit dumps need the same head scratch once per row. Keep their
+            // synchronous copies outside capture; this mode is fixed per engine.
+            let save_rows=output_rows.is_some();
+            let before=graphs.builds.len();
+            graphs.run(capture,true,pos,&inputs,&bytes,&gpu,|step,features|{
+                b.run(&layers,&pl,embed,embed_fmt,&inputs,features,pos,step.unwrap_or_else(||pos_buf.offset(pos*4)),&mut None,None,step.is_some(),fused && m==2)?;
+                if !save_rows {heads()?;}
+                Ok(())
+            })?;
+            if save_rows {heads()?;}
+            let build_ms=graphs.builds[before..].iter().map(|v|v.1).sum::<f64>();
+            let (pred_vec, mut keep)=if spec_sample {
+                let t0_dist=extract_dist(sampler,logits.ptr(),&mut host)?;
+                let t1_dist=extract_dist(sampler,b.scratch_logits(),&mut host)?;
+                let (t0,t1)=sampler.speculative_verify_dists(&draft_dist,inputs[1] as usize,&t0_dist,&t1_dist);
+                if let Some(bonus)=t1 { (vec![t0,bonus],2usize) } else { (vec![t0,0],1usize) }
+            }else{
+                let ids=b.read_ids(m,vocab)?;
+                for (j,row) in saved.iter().enumerate(){
+                    if mtp::argmax(row)?!=ids[j]{return Err("verification argmax mismatch".into())}
+                }
+                let k=mtp::accepted(&inputs,&ids[..m])+1;
+                (ids[..m].to_vec(),k)
+            };
+            let predicted=&pred_vec[..m];
             if let Some(end)=predicted[..keep].iter().position(|&v|v as u64==ple.eos||ends.contains(&(v as usize))){keep=end+1;}
             if keep<m{
                 // Append-only KV and pooled keys above the cursor are never read before overwrite.
                 b.restore(&layers,&pl,pos,m,keep)?;
                 restores+=1;
             }
-            mtp::copy(&hip,a.hc.offset((pos+1)*h*4),b.residual(),keep*h*4)?;
-            verify_ms+=verifying.elapsed().as_secs_f64()*1000.;
+            if keep>1 {
+                mtp::copy(&hip,a.hc_stage.ptr(),b.residual(),(keep-1)*h*4)?;
+            }
+            mtp::copy(&hip,a.hc_carry.ptr(),b.residual().wrapping_byte_add((keep-1)*h*4),h*4)?;
+            capture_cost+=build_ms;
+            let round_verify_ms=verifying.elapsed().as_secs_f64()*1000.;
+            verify_ms+=round_verify_ms;
             rounds+=1; proposals+=m-1; accepts+=keep-1;
-            if recover && mtp::fallback(a.width,rounds,accepts,draft_ms+verify_ms+(catchup_ms-initial_ms),base_ms/3.){recovered=true;}
+            widths[m-2]+=1;
+            kept[m-2][keep-1]+=1;
+            let round_ms=(round_draft_ms+round_verify_ms-build_ms).max(0.0);
+            tracker.record(round_ms,keep-1);
+            if adaptive{policy.record_timed(m,keep,round_ms);}
+            if recover {
+                let cost=draft_ms+verify_ms-capture_cost+(catchup_ms-initial_ms);
+                recovered=if calibrated{
+                    tracker.should_fallback(base_ms/3.)
+                }else{
+                    mtp::fallback(if adaptive{2}else{a.width},rounds,accepts,cost,base_ms/3.)
+                };
+            }
             for (j,&token) in predicted[..keep].iter().enumerate(){
                 if let Some(file)=&mut output_rows{use std::io::Write;file.write_all(&saved[j])?;}
                 history.push(token);
@@ -776,206 +1306,68 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
         if enabled && pos>=n && baseline_steps<3{single=Some(Instant::now());}
 
         if pos+1==n {
+            if let (Some(a),Some(v))=(&draft,&verify) {
+                if valid<pos {
+                    if scalar_history || draft_trace.is_some() {
+                        for p in valid..pos {
+                            a.step(v,false,&o,&arena,stride,embed,embed_fmt,output,&pos_buf,attention.as_ref(),p,history[p],
+                                a.hc_stage.offset((p-valid)*h*4),logits.ptr(),&mut host,false,if p<2{draft_trace.as_mut()}else{None})?;
+                        }
+                    }else{
+                        v.history(a,embed,embed_fmt,&history[valid..pos],a.hc_stage.ptr(),valid,pos_buf.offset(valid*4))?;
+                    }
+                    valid=pos;
+                }
+            }
             if let Some(saved) = &snapshot { saved.transfer(&hip,false)?; }
         }
         let part=usize::from(pos>=n);
+        let scalar=if pos>=n {decode_fast}else{0};
+        let bw=if pos>=n {decode_bw}else{0};
         let id=history[pos];
 
         let sample_row=!coarse || pos>=n-1 || (pos<n-1 && (pos-cursor)%64==0);
         let mut events=events.as_mut().filter(|_|sample_row);
-        macro_rules! mark{($name:expr)=>{if let Some(ev)=&mut events{
-            if !coarse || matches!($name,"indexer"|"hc_attn"|"hc_ffn"|"delta_out"|"gqa_out"|"merge"|"ple"){ev.mark($name)?;}
-        }}}
-        macro_rules! dump {
-            ($tag:expr,$ptr:expr,$len:expr)=>{{
-                if let Some(f)=trace.as_mut().filter(|_|pos+1==n || trace_history){
-                    use std::io::Write;
-                    let name=$tag;
-                    let mut buf=vec![0u8;4*($len)];
-                    hip.sync()?;
-                    hip.copy_d2h_sync(&mut buf,$ptr)?;
-                    for v in [pos,name.len(),buf.len()/4]{f.write_all(&(v as u32).to_le_bytes())?;}
-                    f.write_all(name.as_bytes())?;
-                    f.write_all(&buf)?;
-                }
-            }}
-        }
         let now=Instant::now();
         bytes.clear();
-        ple.indices(&history[..pos],id,&mut rows);
-        for &row in &rows {
-            let off=row*t.row_bytes;
-            bytes.extend_from_slice(&data[off..off+t.row_bytes]);
-        }
+        gather_ple_rows(&ple,t.row_bytes,data,&history,pos,id,&mut rows,&mut bytes);
         let gathered=now.elapsed().as_secs_f64()*1000.;
         gather_ms[part]+=gathered;
         if bench {gather_us.push(gathered*1000.);}
         if let Some(ev)=&mut events{ev.restart()?;}
-        let features=gpu.upload(&bytes)?;
-        dump!("ple_embd",features,d);
-        go!(o,"hc_embed",(grid(d,256).0,x.h as u32,1),256,0;embed,state,id,d);
-        mark!("input");
-            dump!("hc_init",state,h);
-
-        for (idx,l) in layers.iter().enumerate(){
-            if idx==pl.layer{
-                go!(o,"ple_bf16",grid(h,4),128,0;pl.key,features,k,d,h);
-                go!(o,"ple_bf16",grid(d,4),128,0;pl.value,features,v,d,d);
-                o.norm(k,pl.nk,kn)?;
-                o.norm(state,pl.nq,qn)?;
-                go!(o,"ple_gate",grid(x.h,1),256,0;qn,kn,v,gate,d);
-                o.norm(gate,pl.nc,normed)?;
-                go!(o,"ple_conv",grid(h,256),256,0;state,normed,gate,pl.conv,pl.history.ptr(),h,x.kern,x.dil,pos);
-                mark!("ple");
-            dump!(format!("ple_gated_value-{idx}"),gate,h);
-            dump!(format!("ple_out-{idx}"),state,h);
-            }
-            o.hc(state,&l.attn)?;
-            mark!("hc_attn");
-            dump!(format!("inject-{idx}"),low.wrapping_byte_add(x.r*4),x.h);
-            dump!(format!("hc_mixed-{idx}"),mixed,d);
-            dump!(format!("hc_gate-{idx}"),gates,h);
-            dump!(format!("hc_norm-{idx}"),normed,h);
-            match &l.mix{
-                Mixer::Delta{qz:w,ba,conv,bias,a,norm,out,history,state:memory}=>{
-                    o.dense(*w,packed,qz)?;
-                    o.dense(*ba,packed,k)?;
-                    go!(o,"delta_controls",grid(1,1),x.vh,0;k,*a,*bias,x.vh);
-                    mark!("delta_in");
-            dump!(format!("linear_attn_qkv_mixed-{idx}"),qz,x.conv);
-                    go!(o,"qwen_gdn_conv_silu_l2",grid(x.conv,128),128,0;qz,*conv,history.ptr(),v,x.conv,2*x.kh*x.vd,1,x.eps.to_bits());
-                    go!(o,"qwen_gdn_state_step",(x.vh as u32,8,1),128,0;v,k.wrapping_byte_add(x.vh*4),k,memory.ptr(),qn,x.conv,x.kh,x.vh,1);
-                    go!(o,"qwen_gdn_norm_gate_pack",grid(x.vh,1),128,0;qn,qz.wrapping_byte_add(x.conv*4),*norm,packed,x.vh,x.eps.to_bits());
-                    mark!("delta_state");
-            dump!(format!("raw-{idx}"),qn,x.vh*x.vd);
-                    o.dense(*out,packed,branch)?;
-                    mark!("delta_out");
-            dump!(format!("linear_attn_out-{idx}"),branch,d);
-                }
-                Mixer::Attn{index,q,k:wk,v:wv,qn:nq,kn:nk,out,kc,vc}=>{
-                    if let Some(w)=index {
-                        o.index(w,pos,1,up,down,scores,ids)?;
-                        mark!("indexer");
+        let gpu_greedy=enabled && sampler.greedy() && output_rows.is_none();
+        let local_top=scalar&4!=0 && sampler.greedy() && !enabled && output_rows.is_none();
+        let capture=scalar_graph && pos>=n && count>=16 && sampler.greedy() && !profile && trace.is_none() && audit.is_none();
+        let before=graphs.builds.len();
+        let step_ctx=ScalarStep{
+            layers:&layers,pl:&pl,embed,embed_fmt,head:&head,output,vocab,pos,n,id,
+            scalar,bw,fuse:fused && pos>=n,moe_wave,coarse,local_top,gpu_greedy,
+            pos_buf:&pos_buf,attention:attention.as_ref(),logits:&logits,
+            verify:verify.as_ref(),audit:audit.as_deref(),trace_history,
+        };
+        graphs.run(capture,attention.is_some(),pos,&[id],&bytes,&gpu,|step,features|{
+            o.forward_scalar_step(&av,&step_ctx,step,features,&mut events,&mut trace)
+        })?;
+        if let (Some(a),Some(v))=(&draft,&verify){
+            let off=(pos-valid)*h*4;
+            mtp::copy(&hip,a.hc_stage.offset(off),a.hc_carry.ptr(),h*4)?;
+            mtp::copy(&hip,a.hc_carry.ptr(),av.state,h*4)?;
+            if pos+1-valid==64 {
+                if scalar_history || draft_trace.is_some() {
+                    for p in valid..pos+1 {
+                        a.step(v,false,&o,&arena,stride,embed,embed_fmt,output,&pos_buf,attention.as_ref(),p,history[p],
+                            a.hc_stage.offset((p-valid)*h*4),logits.ptr(),&mut host,false,if p<2{draft_trace.as_mut()}else{None})?;
                     }
-                    o.dense(*q,packed,qz)?;
-                    o.dense(*wk,packed,k)?;
-                    o.dense(*wv,packed,v)?;
-                    let pos_ptr=pos_buf.offset(pos*4);
-                    go!(o,"qwen_gqa_qknorm_rope_kv",grid(x.heads+x.kv,1),256,0;qz,k,v,*nq,*nk,pos_ptr,qn,gate,kc.ptr(),vc.ptr(),x.heads,x.kv,x.rope,x.theta.to_bits(),x.eps.to_bits());
-                    mark!("gqa_qkv");
-            dump!(format!("Qcur-{idx}"),qn,x.hd*x.heads);
-                    let scale=(x.hd as f32).sqrt().recip().to_bits();
-                    if let Some(buf)=attention.as_ref().filter(|_|pos>=SPLIT_AFTER){
-                        let parts=(pos+1).min(128) as u32;
-                        let heads=x.heads as u32;
-                        go!(o,"qwen_gqa_scores",(parts,heads,1),x.hd/2,0;
-                            qn,kc.ptr(),pos_ptr,buf.ptr(),x.kv,x.hd,x.limit,scale);
-                        o.mask(buf.ptr(),ids,pos,1)?;
-                        go!(o,"qwen_gqa_probs",(heads,1,1),x.hd,0;
-                            buf.ptr(),pos_ptr,x.limit);
-                        go!(o,"qwen4_gqa_values",((x.hd/32) as u32,heads,1),256,0;
-                            buf.ptr(),gate,vc.ptr(),pos_ptr,packed,x.kv,x.hd,x.limit);
-                    }else{
-                        go!(o,"qwen_gqa_half_v",grid(x.heads,1),x.hd,(x.limit+x.hd+2)*4;
-                            qn,gate,kc.ptr(),vc.ptr(),pos_ptr,packed,x.heads,x.kv,scale);
-                    }
-                    mark!("attention");
-                    o.dense(*out,packed,branch)?;
-                    mark!("gqa_out");
-            dump!(format!("attn_out-{idx}"),branch,d);
+                }else{
+                    v.history(a,embed,embed_fmt,&history[valid..pos+1],a.hc_stage.ptr(),valid,pos_buf.offset(valid*4))?;
                 }
+                valid=pos+1;
             }
-            o.add(state,branch)?;
-            o.hc(state,&l.ffn)?;
-            mark!("hc_ffn");
-            dump!(format!("moe_input-{idx}"),mixed,d);
-            dump!(format!("hc_combine-{idx}"),state,h);
-            if moe_wave {
-                go!(o,"q4_router_rows",grid(x.ne+1,1),256,0;l.router,l.shared_router,mixed,scores,d,x.ne);
-                go!(o,"q4_router_select",grid(1,1),32,0;scores,ids,weights,x.ne,x.top);
-            }else{
-                go!(o,"qwen_moe_router_scores",grid(x.ne+1,4),128,0;l.router,l.shared_router,mixed,scores,d,x.ne);
-                go!(o,"qwen_moe_top8_select",grid(1,1),256,0;scores,ids,weights,1f32.to_bits());
-            }
-            mark!("router");
-            dump!(format!("weights-{idx}"),weights,x.top+1);
-            dump!(format!("ids-{idx}"),ids,x.top);
-            dump!(format!("ffn_moe_logits-{idx}"),scores,x.ne);
-            o.experts(l.gate,l.sg,ids,false,gate)?;
-            o.experts(l.up,l.su,ids,false,up)?;
-            mark!("gate_up");
-            dump!(format!("ffn_moe_up-{idx}"),up,x.top*x.ff);
-            dump!(format!("ffn_moe_gate-{idx}"),gate,x.top*x.ff);
-            let len=(x.top+1)*x.ff;
-            if moe_wave {
-                go!(o,"q4_product_pack",grid(len,256),256,0;gate,up,packed);
-            }else{
-                go!(o,"moe_product",grid(len,256),256,0;gate,up,len);
-                o.pack(gate,len)?;
-            }
-            mark!("activation");
-            o.experts(l.down,l.sd,ids,true,down)?;
-            mark!("down");
-            dump!(format!("projected-{idx}"),down,(x.top+1)*d);
-            if moe_wave {
-                go!(o,"q4_merge_add",grid(d,128),128,0;branch,down,weights,state,low.wrapping_byte_add(x.r*4),d,x.top,x.h);
-            }else{
-                go!(o,"moe_merge",grid(d,256),256,0;branch,down,weights,d,x.top);
-                o.add(state,branch)?;
-            }
-            mark!("merge");
-            dump!(format!("l_last-{idx}"),state,h);
-            dump!(format!("ffn_out-{idx}"),branch,d);
         }
-        if let Some(a)=&draft{mtp::copy(&hip,a.hc.offset((pos+1)*h*4),state,h*4)?;}
         if pos+1>=n{
-            o.hc(state,&head)?;
-            mark!("head");
-            dump!("result_norm",mixed,d);
-            o.dense(output,packed,logits.ptr())?;
-            mark!("logits");
-            dump!("result_output",logits.ptr(),vocab);
-            let gpu_greedy=enabled && output_rows.is_none();
-            if !gpu_greedy{hip.sync()?;}
-            let draw=if sampler.greedy() { None } else { Some(sampler.gpu_sample_params()) };
-            let picked=match draw {
-                None if gpu_greedy=>{
-                    let b=verify.as_ref().unwrap();
-                    b.reduce(logits.ptr(),vocab,0)?;
-                    b.read_ids(1,vocab)?[0] as i32
-                }
-                Some(params) if sampler.qwen_gpu() => sample_gpu(params)?,
-                _ => -2,
-            };
-            let token=if picked == -2 {
-                if sampler.qwen_gpu() && draw.is_some_and(|p|p.top_p==1.)
-                    && std::env::var("QWEN_SAMPLE_TRACE").as_deref()==Ok("1") {
-                    eprintln!("QWEN_FULL_FALLBACK");
-                }
-                hip.copy_d2h_sync(&mut host,logits.ptr())?;
-                if let Some(file)=&mut output_rows{
-                    use std::io::Write;
-                    file.write_all(&host)?;
-                }
-                let mut best=f32::NEG_INFINITY;
-                let mut token=0;
-                for (i,b) in host.chunks_exact(4).enumerate(){
-                    let v=f32::from_le_bytes(b.try_into()?);
-                    if !v.is_finite(){return Err(format!("nonfinite logit {i} at {pos}").into())}
-                    if v>best{best=v;token=i as u32;}
-                }
-                if let Some(params)=draw {
-                    let scores:Vec<_>=host.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
-                    token=sampler.select_with_draw(&scores,params.u) as u32;
-                }
-                token
-            } else if (picked as usize)<vocab {
-                picked as u32
-            } else {
-                return Err(format!("invalid sampled token {picked} at {pos}").into());
-            };
+            let token=pick_token(&o,&av,&logits,vocab,pos,gpu_greedy,local_top,verify.as_ref(),sampler,&mut host,&mut output_rows)?;
             history.push(token);
-            if let Some(timer)=single{baseline_steps+=1;base_ms+=timer.elapsed().as_secs_f64()*1000.;}
+            if let Some(timer)=single{baseline_steps+=1;base_ms+=timer.elapsed().as_secs_f64()*1000.-graphs.builds[before..].iter().map(|v|v.1).sum::<f64>();}
         }
         if let Some(ev)=&events{
             for (label,ms) in ev.totals()?{*sums[part].entry(label).or_default()+=f64::from(ms);}
@@ -992,12 +1384,12 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
         }
     }
     let decode_ms=start.elapsed().as_secs_f64()*1000.-prompt_ms;
-    let mut report=json!({"tiles":width>1 && std::env::var("QWEN4_PREFILL_TILES").as_deref()!=Ok("0"),"batch":width,"cache_n":cache_n,"prompt":n,"finish_reason":finish,"generated":&history[n..],"prompt_ms":prompt_ms,"decode_ms":decode_ms,
+    let mut report=json!({"graph_builds":&graphs.builds[builds..],"graph_launches":[graphs.launches[0]-launches[0],graphs.launches[1]-launches[1]],"tiles":width>1 && std::env::var("QWEN4_PREFILL_TILES").as_deref()!=Ok("0"),"batch":width,"cache_n":cache_n,"prompt":n,"finish_reason":finish,"generated":&history[n..],"prompt_ms":prompt_ms,"decode_ms":decode_ms,
         "decode_steps":history.len()-n-1,"profile":profile,"moe_wave":moe_wave,"hc_fused":hc_fused,"parallel":parallel,"split_steps":if parallel{(history.len()-1).saturating_sub(SPLIT_AFTER)}else{0},"hip_ms":sums,"gather_ms":gather_ms,"trunk_bytes":total});
     if let Some(a)=&draft{
         report["mtp"]=json!({"enabled":enabled,"width":a.width,"mtp_load_ms":load_ms,"draft_ms":draft_ms,
             "verify_ms":verify_ms,"catchup_ms":catchup_ms,"accepted":accepts,"proposals":proposals,
-            "rounds":rounds,"replays":0,"restores":restores,"skipped":skipped,
+            "rounds":rounds,"widths":widths,"kept":kept,"adaptive":adaptive,"verify_fast":verify_fast,"calibrated":calibrated,"replays":0,"restores":restores,"skipped":skipped,
             "catchup_rows":catchup_rows,"initial_ms":initial_ms,"scalar_history":scalar_history,"fallback":recovered,"base_ms":base_ms});
         if server{eprintln!("{}",json!({"event":"qwen4_mtp","stats":report["mtp"]}));}
     }
@@ -1007,6 +1399,13 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
             "after":sample()?,"gather_us":gather_us});
     }
     if snapshot.is_some() && finish!="cancelled" {
+        if let (Some(a),Some(v))=(&draft,&verify) {
+            let end=history.len().saturating_sub(1);
+            if valid<end {
+                v.history(a,embed,embed_fmt,&history[valid..end],a.hc_stage.ptr(),valid,pos_buf.offset(valid*4))?;
+                valid=end;
+            }
+        }
         prefix.publish(&history,n);
     }
     Ok(Completion{

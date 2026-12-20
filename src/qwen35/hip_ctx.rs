@@ -79,7 +79,8 @@ const _: () = {
 };
 
 pub(crate) struct HipApi {
-    target: crate::hip_core::Target,
+    pub(super) target: crate::hip_core::Target,
+    pub(super) verified_xtx: bool,
     pub(super) free_at_load: usize,
     pub _lib: Library,
     pub malloc: HipMallocFn,
@@ -116,6 +117,7 @@ impl HipApi {
         unsafe {
             Ok(Rc::new(Self {
                 target: device.target()?,
+                verified_xtx: crate::autoconfig::verified_xtx(&device),
                 free_at_load: device.vram_free_bytes.min(device.vram_total_bytes),
                 malloc: *lib.get(b"hipMalloc")?,
                 free: *lib.get(b"hipFree")?,
@@ -377,6 +379,8 @@ pub(crate) struct QwenKernels {
     pub moe_probe: Option<[*mut c_void; 2]>,
     pub gdn_probe: Option<*mut c_void>,
     _sample_mod: LoadedModule,
+    pub wide: Option<[*mut c_void; 3]>,
+    pub q3k_mixer: bool,
     pub pack_half: Option<*mut c_void>,
     pub wmma: Option<([*mut c_void; 3], usize)>,
     pub mixer_batch: Option<MixerBatch>,
@@ -385,9 +389,13 @@ pub(crate) struct QwenKernels {
     pub dense_batch: [Option<(*mut c_void, u32)>; 24],
     pub dense_ordered: Option<([*mut c_void; 3], u32)>,
     pub dense_tile: Option<([*mut c_void; 3], usize)>,
+    pub decode_scores: Option<*mut c_void>,
+    pub decode_controls: Option<*mut c_void>,
     pub dense_gemv: [Option<*mut c_void>; 2],
     pub dense: Option<[*mut c_void; 4]>,
     _dense: Option<LoadedModule>,
+    q3k_embed: Option<LoadedModule>,
+    pub q3k_ffn: Option<(*mut c_void, LoadedModule)>,
     pub embed_q8_0: *mut c_void,
     pub rmsnorm_q8: *mut c_void,
     pub rms_vec4: Option<*mut c_void>,
@@ -565,6 +573,14 @@ impl QwenKernels {
         let sm = LoadedModule::from_image(api, sample_img)?;
         let prepack = std::env::var("QWEN38_PREFILL_FAST").as_deref() == Ok("1");
         Ok(Self {
+            wide: match &dm {
+                Some(module) if prepack && api.target == crate::hip_core::Target::parse("gfx1100")?
+                    && std::env::var("QWEN35_PREFILL_V2").as_deref() == Ok("1") =>
+                    Some([module.func(c"dense_wide_12")?, module.func(c"dense_wide_13")?,
+                          module.func(c"dense_wide_23")?]),
+                _ => None,
+            },
+            q3k_mixer: std::env::var("QWEN35_Q3K_MIXER").as_deref() == Ok("1"),
             pack_half: if prepack && api.target.wmma() {
                 dm.as_ref().map(|module|module.func(c"dense_pack_half")).transpose()?
             }else{None},
@@ -599,6 +615,9 @@ impl QwenKernels {
                         mask, wide, pack:module.func(c"dense_k_lanes")?,
                         k:[module.func(c"dense_k_16_12_0")?,module.func(c"dense_k_16_13_0")?],
                         iq:module.func(c"dense_pair_8_0")?,
+                        wave_scores:module.func(c"dense_wave_scores")?,
+                        tail_scores:module.func(c"dense_tail_scores")?,
+                        tail_values:module.func(c"dense_tail_values")?,
                         scores:module.func(c"dense_group_scores")?,
                         values:module.func(c"dense_group_values")?,
                     })
@@ -689,6 +708,13 @@ impl QwenKernels {
                 ], width.parse()?)),
                 _ => return Err("QWEN35_DENSE_TILE must be 0, 2, 4 or 8".into()),
             },
+            decode_scores: if api.verified_xtx {
+                dm.as_ref().map(|module| module.func(c"dense_decode_scores")).transpose()?
+            } else { None },
+            decode_controls: if api.verified_xtx {
+                dm.as_ref()
+                    .map(|module| module.func(c"dense_decode_controls")).transpose()?
+            } else { None },
             dense_gemv: if let Some(module) = &dm {
                 let mode = std::env::var("QWEN35_DENSE_GEMV");
                 match mode.as_deref() {
@@ -705,6 +731,8 @@ impl QwenKernels {
                 None => None,
             },
             _dense: dm,
+            q3k_embed: None,
+            q3k_ffn: None,
             embed_q8_0: qm.func(c"qwen_embed_q8_0")?,
             rmsnorm_q8: qm.func(c"qwen_rmsnorm_q8")?,
             rms_vec4: rms.as_ref().map(|m| m.func(c"qwen_rmsnorm_q8")).transpose()?,
@@ -796,6 +824,21 @@ pub(crate) struct QwenHip {
 }
 
 impl QwenHip {
+    // Resolve once, retaining the module for the lifetime of the function handle.
+    pub fn use_q3k_embedding(&mut self) -> Result<()> {
+        let module = LoadedModule::from_image(&self.api, crate::hip_core::hip_images!("qwen35-embed-q3k"))?;
+        self.kernels.dense.as_mut().ok_or("expected Dense kernels")?[0] = module.func(c"dense_embed_q3k")?;
+        self.kernels.q3k_embed = Some(module);
+        if self.api.target.wmma() && self.kernels.pack_half.is_some()
+            && self.kernels.wmma.is_some()
+            && std::env::var("QWEN35_Q3K_PREFILL_FAST").as_deref() == Ok("1") {
+            let ffn = LoadedModule::from_image(&self.api, crate::hip_core::hip_images!("qwen35-q3k-prefill"))?;
+            self.kernels.q3k_ffn = Some((ffn.func(c"q3k_ffn")?, ffn));
+            eprintln!("Q3K_MIXER enabled={}", self.kernels.q3k_mixer);
+        }
+        Ok(())
+    }
+
     pub fn new(runtime_bin: &Path, dense: bool) -> Result<Self> {
         let api = HipApi::load(runtime_bin)?;
         let mut stream = ptr::null_mut();
@@ -1093,6 +1136,9 @@ pub(crate) struct MixerBatch {
     pub k: [*mut c_void;2],
     pub wide: [*mut c_void;24],
     pub iq: *mut c_void,
+    pub wave_scores: *mut c_void,
+    pub tail_scores: *mut c_void,
+    pub tail_values: *mut c_void,
     pub scores: *mut c_void,
     pub values: *mut c_void,
 }

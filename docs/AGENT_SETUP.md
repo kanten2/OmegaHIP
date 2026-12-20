@@ -4,10 +4,10 @@ Given a repository URL, aim for one working local conversation. Use the [English
 
 The built-in UI defaults to Japanese for Japanese browser locales and English otherwise. A manual selection at the top right overrides this for the same origin when storage is available. Look for “GPU load complete” or “GPU へのロード完了”. Changing the interface language does not set the response language.
 
-Download the Windows ZIP and its .zip.sha256 from the [official release](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.2). Before extraction, run this line in PowerShell in the download folder. Continue only if it prints **True** and you trust the source. A checksum alone cannot identify the publisher.
+Download the Windows ZIP and its .zip.sha256 from the [official release](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.3). Before extraction, run this line in PowerShell in the download folder. Continue only if it prints **True** and you trust the source. A checksum alone cannot identify the publisher.
 
 ~~~powershell
-$z='omega-hip-v0.1.2-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
+$z='omega-hip-v0.1.3-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
 ~~~
 
 The executable is unsigned. If SmartScreen warns about an unrecognized app, check the filename and source before choosing **More info → Run anyway**. Stop on errors, a policy block or a malware alert. Keep protection enabled.
@@ -28,6 +28,8 @@ Start the folder router even with an empty `models/`. The guide links to the mod
 
 The RX 7900 XTX (24 GiB) is the tested configuration. Other cards are experimental. Check `doctor --json` for the per-model `fitness`. Estimates include the uploaded GGUF regions, workspace, context, optional draft and a 1 GiB WDDM reserve. The worker checks current free memory again. `recommended` uses normal settings. `fits_reduced` drops the draft or MTP first, then reduces cache and supported prefill widths, then limits automatic context. Explicit context stays fixed. `insufficient_vram` blocks the load. The four standard files exceed the 16, 12 and 8 GiB budgets even at minimum settings. Use the exact smaller quantization below. Unknown means the file or device could not be assessed.
 
+Qwen4 requires both shards of the same quantization (UD-IQ3_XXS or UD-IQ4_XS). On the RX 7900 XTX, leave standard prefill and Adaptive MTP enabled for first use. Keep temperature at zero for deterministic comparisons. Set QWEN4_MTP_ADAPTIVE=0 to fix the verification width or QWEN4_MTP_SAMPLE=0 to disable non-greedy speculation. Sampling with `top_p=1` uses ordinary decoding. With `0 < top_p < 1`, a width-2 draft can be verified against the target distribution. QWEN4_PREFILL_FAST_WMMA=1 is optional and can change long-prompt answers. Direct serve accepts --ctx 2..131072 subject to the memory budget.
+
 Qwen4 maps PLE in system memory. Prefer 64 GiB or more and check available RAM before switching. At 32 GiB or less, or below 8 GiB free, expect a warning. For testing only, `OMEGA_VRAM_LIMIT_GIB` and `OMEGA_RAM_LIMIT_GIB` cap reported capacities at positive whole GiB. Unset both to use physical values. These caps do not emulate slower hardware or constrain OS allocations. Rebuild with `cargo build --release --locked`.
 
 ### Candidate for 8 / 12 / 16 GiB
@@ -40,13 +42,17 @@ Check available space and get approval before downloading. Copy the command from
 
 SHA-256 `03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8`
 
+**Optional 16 GiB test model.** Place [Qwen3.5-27B-Q3_K_M.gguf](https://huggingface.co/unsloth/Qwen3.5-27B-GGUF/tree/3221f178a6b842d04f1fb42f1c413534adcc0a6a) (13.51 GB) in `models/`, rescan and check `doctor --json`. Use no DFlash 2. Context defaults to 2,048. Set `QWEN35_Q3K_CONTEXT=4096` before startup to test 4,096. The RX 7900 XTX passed both simulated 16 GiB budgets (13.67 / 13.79 GiB peak). Physical 16 GiB GPUs remain unverified. Keep 9B as the first choice.
+
+RX 7900 XTX auto-configuration enables WMMA for 64-token Q3_K FFN tiles. Accumulation order can change logits. Set `QWEN35_Q3K_PREFILL_FAST=0` before startup to restore the previous path. This optimization excludes single-token decode and RDNA4.
+
 
 
 On the RX 7900 XTX, 16/16 two-turn checks reused the prefix across four Qwen models, thinking on/off and JSON/SSE. A tool-only reply has null JSON content and no SSE text, even after thinking. Auto selection can still guess missing arguments.
 
 ## Before downloading
 
-1. Confirm the repository, tag and destination. Prefer its Windows x64 release over a source build. For v0.1.2 look for `omega-hip-v0.1.2-windows-x64.zip` and `omega-hip-v0.1.2-windows-x64.zip.sha256`. Compare the ZIP hash with the first field of the sidecar. Stop on mismatch. If assets are missing, check for a user-provided local copy and report what is missing. Do not substitute an unrelated binary.
+1. Confirm the repository, tag and destination. Prefer its Windows x64 release over a source build. For v0.1.3 look for `omega-hip-v0.1.3-windows-x64.zip` and `omega-hip-v0.1.3-windows-x64.zip.sha256`. Compare the ZIP hash with the first field of the sidecar. Stop on mismatch. If assets are missing, check for a user-provided local copy and report what is missing. Do not substitute an unrelated binary.
 2. Check the Radeon model, dedicated VRAM, RAM, Windows driver and free space. First locate the user's existing weights. Before large downloads confirm model, quantization, source, license, destination and total size including all shards, optional drafts and temporary copies. Do not silently download every model or overwrite existing files.
 3. Inspect and extract the archive into a new directory. Look for trusted HIP installations via HIP_PATH, AMD ROCm version folders under Program Files and PATH. Setup checks these sources and ROCM_PATH. Serving uses the runtime search order in the README. Use a matched set from the README. The file-drop launcher requires runtime/bin next to the executable.
 4. Never stop another inference process, reclaim a busy GPU, change firewall rules or enable Docker features without authorization. Follow applicable GPU coordination rules. If GPU availability cannot be verified, perform only offline checks and report what remains. If 19488 is occupied, use a verified free loopback port with `--listen`. Do not mistake another listener for your server.
@@ -75,6 +81,8 @@ Before downloading weights, identify the actual GPU and HIP target. For a differ
 
 After checking GPU availability, run `omega-hip.exe doctor --json` with the intended `--runtime-bin` and `--models-dir`. Inspect support, DLLs, split sets, draft pairing and ports. Use `doctor --report` for sharing. Do not upload raw logs or arbitrary model paths. Only run a benchmark on an authorized idle server after confirming the model ID in `/v1/models`. Run `omega-hip.exe bench --url http://127.0.0.1:19488 --model "<id>" --tokens 64 --json`. Use `--markdown` for a shareable table.
 
+Check the selected HIP index, skipped devices and Windows display driver. Unsupported Ryzen iGPUs are skipped automatically. In PowerShell, `$env:HIP_VISIBLE_DEVICES="1"` exposes only GPU 1 and `$env:ROCM_DEVICE="0"` selects that visible adapter. Driver updates are advisory. Only RX 7900 XTX (24 GiB) has full hardware coverage. For other cards such as RX 7600, 7800 XT or 9070 XT, review the sanitized `doctor --report` (paths, user and host names omitted) and share it with model, symptoms and reproduction steps via [GitHub Issues](https://github.com/kanten2/OmegaHIP/issues).
+
 GET `/api/system/doctor` and POST `/api/system/bench` with JSON `{"model":"<id>","tokens":64}` are local only. Cancel with POST `/api/system/bench/cancel` and `{}`. The startup object in worker `/health` and router model_ready logs uses milliseconds. Vocabulary can overlap upload. Do not sum the intervals.
 
 ## Lifecycle checks
@@ -94,7 +102,7 @@ POST `{}` as `application/json` to `/api/generation/stop`, `/api/models/cancel`,
 
 Qwen4 uses the GGUF control IDs for the example and for previous function calls, including when thinking is disabled. Keep the assistant's structured calls in history. Do not insert XML into user messages. With parallel calls disabled, OmegaHIP rejects multiple calls in the response without adding an extra instruction to the Qwen4 template. In auto mode the model can still choose text.
 
-Qwen4-35B-A3B, Qwen3.8-27B, Qwen3.6-35B-A3B and Qwen3.5-9B accept OpenAI function tools at `POST /v1/chat/completions` through the router or a direct server. Use the model ID from `/v1/models`.
+Qwen4-35B-A3B, Qwen3.8-27B, Qwen3.6-35B-A3B and Qwen3.5-9B (plus Qwen3.5-27B Q3_K_M) accept OpenAI function tools at `POST /v1/chat/completions` through the router or a direct server. Use the model ID from `/v1/models`.
 
 ```json
 {"model":"MODEL_ID","messages":[{"role":"user","content":"Get the weather in Tokyo."}],"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}],"tool_choice":"auto","parallel_tool_calls":false}

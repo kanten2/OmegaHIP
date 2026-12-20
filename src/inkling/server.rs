@@ -915,8 +915,8 @@ async fn serve_with_options(
         if !hip || opts.draft_path.is_some() {
             return Err("qwen4exp requires HIP and does not support a draft".into());
         }
-        if !(2..=4096).contains(&qwen_context) {
-            return Err("Qwen4 currently supports --ctx 2..4096".into());
+        if !(2..=131072).contains(&qwen_context) {
+            return Err("Qwen4 currently supports --ctx 2..131072".into());
         }
     }
     if matches!(architecture.as_str(), "qwen35moe" | "qwen35" | "qwen4exp") {
@@ -1219,7 +1219,12 @@ fn infer_qwen(
             (result.finish != "cancelled").then_some(result.finish)
         }
     };
-    if let Some(ids)=trace { eprintln!("QWEN_SAMPLE_IDS {ids:?}"); }
+    if let Some(ids)=trace {
+        eprintln!("QWEN_SAMPLE_IDS {ids:?}");
+        if std::env::var("QWEN_TRACE_PROMPT_IDS").as_deref()==Ok("1") {
+            eprintln!("QWEN_PROMPT_IDS {prompt:?}");
+        }
+    }
     let timings = GenerationTimings {
         // Both Qwen engines select the first ID before starting the decode timer.
         first_in_prompt: true,

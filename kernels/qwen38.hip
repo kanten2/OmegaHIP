@@ -797,7 +797,168 @@ extern "C" __global__ void dense_group_values(
 }
 
 #ifndef QWEN4_FORWARD
+
+// Phase 3-A. One wave per key, four causal queries sharing the key.
+// Preserve the four 64-channel partials and the original XOR reduction.
+// Shift the final group back inside the query buffer; only its suffix owns stores.
+extern "C" __global__ void dense_wave_scores(
+    const float* q,const __half* k,const int* pos,float* scores,
+    int kv_heads,int capacity,float scale,int m){
+    const int lane=threadIdx.x&31, heads=gridDim.y;
+    const int start=4*blockIdx.z, first=min(start,m-4);
+    const int h=first*heads+blockIdx.y, kv=blockIdx.y/(heads/kv_heads);
+    float2 query[4][4];
+    #pragma unroll
+    for(int i=0;i<4;i++)
+        for(int j=0;j<4;j++)
+            query[i][j]=reinterpret_cast<const float2*>(q)[(h+i*heads)*128+j*32+lane];
+    int end=*pos+first+4;
+    for(int t=blockIdx.x*4+threadIdx.x/32;t<end;t+=gridDim.x*4){
+        float2 key[4];
+        #pragma unroll
+        for(int j=0;j<4;j++)
+            key[j]=__half22float2(reinterpret_cast<const __half2*>(k)[(t*kv_heads+kv)*128+j*32+lane]);
+        #pragma unroll
+        for(int i=0;i<4;i++){
+            float v[4];
+            #pragma unroll
+            for(int j=0;j<4;j++)
+                v[j]=wave_reduce_sum(fmaf(query[i][j].y,key[j].y,query[i][j].x*key[j].x));
+            if(!lane && first+i>=start && t<end-3+i)
+                scores[(h+i*heads)*capacity+t]=((v[0]+v[2])+(v[1]+v[3]))*scale;
+        }
+    }
+}
+
+// The grouped prefix uses the existing entry points. A single overlapping
+// group covers the last 1..3 rows without changing the device position.
+extern "C" __global__ void dense_tail_scores(
+    const float* q,const __half* k,const int* pos,float* scores,
+    int kv_heads,int dim,int capacity,float scale,int m) {
+    constexpr int T=4;
+    __shared__ float partial[T][32];
+    const int d=threadIdx.x, lane=d&31, heads=gridDim.y;
+    const int kv=blockIdx.y/(heads/kv_heads), first=m-T;
+    const int h=first*heads+blockIdx.y, n=*pos+first+T;
+    float2 query[T];
+    #pragma unroll
+    for(int i=0;i<T;i++) query[i]=reinterpret_cast<const float2*>(q+(h+i*heads)*dim)[d];
+    for(int t=blockIdx.x;t<n;t+=gridDim.x){
+        const auto key=__half22float2(reinterpret_cast<const __half2*>(k+(t*kv_heads+kv)*dim)[d]);
+        #pragma unroll
+        for(int i=0;i<T;i++){
+            const float dot=wave_reduce_sum(fmaf(query[i].y,key.y,query[i].x*key.x));
+            if(!lane) partial[i][d/32]=dot;
+        }
+        __syncthreads();
+        const int i=d/32;
+        // When dim < 256 a wave completes multiple rows.
+        for(int j=i;j<T;j+=blockDim.x/32){
+            const float total=wave_reduce_sum(lane<blockDim.x/32?partial[j][lane]:0.f);
+            if(!lane && j>=T-m%T && t<n-T+j+1) scores[(h+j*heads)*capacity+t]=total*scale;
+        }
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ void dense_tail_values(
+    const float* probs,const float* gate,const __half* v,const int* pos,
+    Q8ActBlock* output,int kv_heads,int dim,int capacity,int m) {
+    constexpr int T=4;
+    __shared__ float row[T][32];
+    const int heads=gridDim.y, first=m-T, h=first*heads+blockIdx.y;
+    const int kv=blockIdx.y/(heads/kv_heads), n=*pos+first+1;
+    const int d=threadIdx.x, lane=d&31, j=4*(d/32), col=32*blockIdx.x+j;
+    const int stride=kv_heads*dim;
+    float sums[T][4]={};
+    for(int t=2*lane;t<n+T-1;t+=64) {
+        const int off=t*stride+kv*dim+col;
+        const auto a=*reinterpret_cast<const uint2*>(v+off);
+        const auto b=t+1<n+T-1?*reinterpret_cast<const uint2*>(v+off+stride):make_uint2(0,0);
+        #pragma unroll
+        for(int i=0;i<T;i++) {
+            const auto* p=probs+(h+i*heads)*capacity;
+            const __half2 x=__float2half2_rn(t<n+i?p[t]:0.f);
+            const __half2 y=__float2half2_rn(t+1<n+i?p[t+1]:0.f);
+            #pragma unroll
+            for(int r=0;r<2;r++) {
+                const float2 u=__half22float2(__hmul2(reinterpret_cast<const __half2*>(&a)[r],x));
+                const float2 w=__half22float2(__hmul2(reinterpret_cast<const __half2*>(&b)[r],y));
+                sums[i][2*r]+=u.x+w.x;
+                sums[i][2*r+1]+=u.y+w.y;
+            }
+        }
+    }
+    #pragma unroll
+    for(int i=0;i<T;i++) for(int r=0;r<4;r++) {
+        const float acc=wave_reduce_sum(sums[i][r]);
+        if(!lane) row[i][j+r]=acc*sigmoid_f32(gate[(h+i*heads)*dim+col+r]);
+    }
+    __syncthreads();
+    for(int i=T-m%T;i<T;i++) pack_gqa_head(row[i],output,(h+i*heads)*gridDim.x+blockIdx.x,d,32);
+}
+
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__)
 #include "qwen38_wmma.h"
 #endif
+#endif
+
+// Decode only, 27B DeltaNet. Each wave computes one of the eight local
+// sums in dot_row_q8_0. Merge in wave order BEFORE the fold32 XOR tree.
+#ifndef QWEN4_FORWARD
+extern "C" __global__ __launch_bounds__(256) void dense_decode_controls(
+        const uint8_t* alpha, const uint8_t* beta, const Q8ActBlock* x,
+        const float* a, const float* dt, float* g, float* prob) {
+    const int h = blockIdx.x;
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    const int j = 2*(lane & 3);
+    const uint8_t* row = (blockIdx.y ? beta : alpha) + h*160*34;
+    float local = 0;
+    #pragma unroll
+    for (int b = wave*8 + lane/4; b < 160; b += 64) {
+        const auto* blk = row + b*34;
+        int dot = 0;
+        #pragma unroll
+        for (int i=j; i<j+2; ++i)
+            dot = __builtin_amdgcn_sudot4(true,load_u32_align2(blk+2+4*i),true,x[b].qs[i],dot,false);
+        local += (load_f16_align2(blk)*x[b].d)*float(dot);
+    }
+    __shared__ float partial[256];
+    partial[threadIdx.x] = local;
+    __syncthreads();
+    if (!wave) {
+        float sum = 0;
+        #pragma unroll
+        for (int i=0; i<8; ++i) sum += partial[i*32+lane];
+        const float val = wave_reduce_sum(sum);
+        if (!lane) {
+            if (blockIdx.y) prob[h] = sigmoid_f32(val);
+            else g[h] = a[h]*softplus_f32(val+dt[h]);
+        }
+    }
+}
+#endif
+
+#ifndef QWEN4_FORWARD
+
+// One wave per key. Preserve the four original partial sums and XOR tree.
+extern "C" __global__ void dense_decode_scores(
+    const float* q, const __half* k, const int* pos, float* scores,
+    int kv_heads, int dim, int capacity, float scale) {
+    const int h=blockIdx.y, kv=h/(gridDim.y/kv_heads), lane=threadIdx.x&31;
+    const int n=*pos+1;
+    if(blockIdx.x*4+(threadIdx.x>>5)>=n) return;
+    float2 query[4];
+    #pragma unroll
+    for(int j=0;j<4;++j) query[j]=reinterpret_cast<const float2*>(q)[h*128+j*32+lane];
+    for(int t=blockIdx.x*4+threadIdx.x/32;t<n;t+=gridDim.x*4) {
+        float v[4];
+        #pragma unroll
+        for(int j=0;j<4;++j) {
+            const float2 key=__half22float2(reinterpret_cast<const __half2*>(k)[(t*kv_heads+kv)*128+j*32+lane]);
+            v[j]=wave_reduce_sum(fmaf(query[j].y,key.y,query[j].x*key.x));
+        }
+        if(!lane) scores[h*capacity+t]=((v[0]+v[2])+(v[1]+v[3]))*scale;
+    }
+}
 #endif

@@ -126,6 +126,20 @@ pub(crate) fn validate_small(m:&GgufModel)->Result<()>{
     validate_dense(m,&d)
 }
 
+fn dense_embedding_types(layers: usize) -> &'static [u32] {
+    if layers == 64 { &[12, 11] } else { &[12] }
+}
+
+#[test]
+fn q3k_embedding_is_27b_only() {
+    assert_eq!(dense_embedding_types(64), &[12, 11]);
+    assert_eq!(dense_embedding_types(32), &[12]);
+}
+
+pub(crate) fn validate_q3k(m: &GgufModel) -> Result<()> {
+    validate_dense(m, &Dims::from_gguf(m)?)
+}
+
 fn validate_dense(m: &GgufModel, d: &Dims) -> Result<()> {
     let check = |name: &str, shape: &[usize], types: &[u32]| -> Result<()> {
         let t = m.info(name)?;
@@ -136,7 +150,7 @@ fn validate_dense(m: &GgufModel, d: &Dims) -> Result<()> {
     };
     let n = d.n_embd;
     let matrix = &[8,11,12,13,14,20,21,23];
-    check("token_embd.weight",&[n,d.vocab],&[12])?;
+    check("token_embd.weight",&[n,d.vocab],dense_embedding_types(d.n_layer))?;
     check("output.weight",&[n,d.vocab],&[14])?;
     check("output_norm.weight",&[n],&[0])?;
     for i in 0..d.n_layer {
@@ -311,6 +325,9 @@ pub(crate) struct Qwen35Engine {
     active: Option<Qwen35State>,
     parked: Vec<CacheEntry>,
     max_slots: usize,
+    decode_fast: u8,
+    decode_attn_v2: bool,
+    gemm: Option<DenseGemm>,
     prefill_width: usize,
     clock: u64,
     ctrl_host: PinnedBox<DecodeControl>,
@@ -355,6 +372,129 @@ macro_rules! launch {
 }
 
 mod draft;
+
+// 89 and 128 rows lose to the original tail path. 192 wins on all 14 shapes.
+const GEMM_MIN: usize = 192;
+const GEMM_ROWS: usize = 512;
+
+fn chunk_len(n: usize, width: usize) -> usize {
+    if width == GEMM_ROWS && n >= GEMM_MIN { n.min(width) } else { n.min(width).min(MAX_BATCH) }
+}
+
+#[test]
+fn gemm_preserves_decode_and_partial_chunks() {
+    for n in 1..GEMM_MIN { assert_eq!(chunk_len(n,512),n.min(64)); }
+    for n in [192,193,256,269,270,274,511,512] { assert_eq!(chunk_len(n,512),n); }
+    assert_eq!(chunk_len(1298,512),512);
+    assert_eq!(chunk_len(512,64),64);
+    assert_eq!(chunk_len(512,32),32);
+    for n in 1..=4096 {
+        let mut left=n;
+        while left>0 {
+            let m=chunk_len(left,512);
+            assert!(m<=64 || (GEMM_MIN..=GEMM_ROWS).contains(&m));
+            assert!(m>0 && m<=left);
+            left-=m;
+        }
+    }
+}
+
+// Diagnostics can isolate projection families without changing the chunk plan.
+const FFN_GEMM:u8=1;
+const DELTA_GEMM:u8=2;
+const FULL_GEMM:u8=4;
+
+fn attention_mode(setting:Option<&str>,m:usize,dim:u32)->u8 {
+    if !(GEMM_MIN..=GEMM_ROWS).contains(&m) || dim!=256 {return 0}
+    match setting {Some("1")=>2,Some("tail")=>1,_=>0}
+}
+
+#[test]
+fn attention_groups_own_each_row_once(){
+    for m in [1,4,8,28,64,89,191,192,193,268,270,271,511,512] {
+        assert_eq!(attention_mode(Some("0"),m,256),0);
+        assert_eq!(attention_mode(Some("1"),m,128),0);
+        assert_eq!(attention_mode(Some("1"),m,256),if m>=192{2}else{0});
+        if m<192 {continue}
+        let mut owners=vec![0;m];
+        for start in (0..m).step_by(4) {
+            let first=start.min(m-4);
+            for i in first..first+4 { if i>=start {owners[i]+=1;} }
+        }
+        assert!(owners.iter().all(|&n|n==1));
+    }
+}
+
+struct DenseGemm {
+    parts:u8,
+    attention:u8,
+    _module: hip_ctx::LoadedModule,
+    input: *mut c_void,
+    product: *mut c_void,
+    finish: *mut c_void,
+    expand: [*mut c_void;24],
+}
+
+impl DenseGemm {
+    fn new(hip:&QwenHip) -> Result<Self> {
+        let module=hip_ctx::LoadedModule::from_image(&hip.api,crate::hip_core::hip_images!("rdna3-fp16-gemm"))?;
+        let mut expand=[std::ptr::null_mut();24];
+        for fmt in [8,11,12,13,23] {
+            expand[fmt]=module.func(&std::ffi::CString::new(format!("dequant_{fmt}"))?)?;
+        }
+        Ok(Self {
+            parts:match std::env::var("QWEN35_GEMM_DIAG").as_deref(){
+                Ok("ffn")=>FFN_GEMM,Ok("delta")=>DELTA_GEMM,Ok("full")=>FULL_GEMM,
+                Ok("none")=>0,_=>FFN_GEMM|DELTA_GEMM|FULL_GEMM,
+            },
+            attention: attention_mode(
+                crate::autoconfig::dense_attention_setting(
+                    hip.api.verified_xtx,
+                    std::env::var("QWEN35_ATTN_PREFILL_V2").ok().as_deref(),
+                ),
+                GEMM_ROWS, 256,
+            ),
+            input: module.func(c"gemm_input")?,
+            product: module.func(c"gemm_128x128")?,
+            finish: module.func(c"gemm_finish")?,
+            expand, _module:module,
+        })
+    }
+
+    fn supports(&self, fmt:i32) -> bool {
+        self.expand.get(fmt as usize).is_some_and(|p| !p.is_null())
+    }
+
+    // The GQA score allocation is idle during linear projections. Reserve
+    // two FP32 FFN planes (gate, up) followed by a reusable half stripe.
+    fn project(&self,hip:&QwenHip,s:&Scratch,stream:*mut c_void,m:usize,w:*mut c_void,
+               fmt:i32,x:*mut c_void,y:*mut c_void,k:usize,n:usize,res:*mut c_void,op:i32) -> Result<()> {
+        debug_assert!((GEMM_MIN..=GEMM_ROWS).contains(&m));
+        let plane=GEMM_ROWS*17408*4;
+        let stripe=if k==17408 {2560} else {6144};
+        let a=s.half_input.as_ref().ok_or("missing half input")?;
+        if k%1024!=0 || k>17408 || n%128!=0 || n>17408 || s.split_acc.len()<2*plane+stripe.min(n)*k*2 ||
+            a.len()<m*k*2 || !matches!(op,0|2) { return Err("invalid GEMM workspace or shape".into()); }
+        let b=s.split_acc.offset(2*plane);
+        let post=op==2 || !res.is_null();
+        let c=if post {s.split_acc.offset(plane)} else {y};
+        if op!=2 {
+            launch!(hip,self.input,((m*k/1024) as u32,1,1),(128,1,1),0,stream;x,a.ptr())?;
+        }
+        for start in (0..n).step_by(stripe) {
+            let rows=stripe.min(n-start);
+            launch!(hip,self.expand[fmt as usize],((rows*k).div_ceil(1024) as u32,1,1),(128,1,1),0,stream;
+                w,b,k as i32,start as i32,rows as i32)?;
+            launch!(hip,self.product,(rows.div_ceil(128) as u32,m.div_ceil(128) as u32,1),(128,1,1),0,stream;
+                a.ptr(),b,c,m as i32,rows as i32,k as i32,n as i32,start as i32)?;
+        }
+        if post {
+            launch!(hip,self.finish,((m*n/128) as u32,1,1),(128,1,1),0,stream;y,c,res)?;
+        }
+        Ok(())
+    }
+}
+
 
 // Diagnostic only. Use a separate run from the timing comparison.
 struct SwitchLogits {
@@ -451,10 +591,18 @@ impl Qwen35Engine {
         let d = Dims::from_gguf(&m)?;
         if dense { validate_dense(&m,&d)?; }
         crate::startup::add("gguf_open_ms",t0.elapsed());
-        let hip = crate::startup::timed("hip_init_ms",||QwenHip::new(runtime_bin,dense))?;
+        let hip = crate::startup::timed("hip_init_ms",|| -> Result<_> {
+            let mut hip = QwenHip::new(runtime_bin, dense)?;
+            if dense && m.info("token_embd.weight")?.format == 11 {
+                hip.use_q3k_embedding()?;
+            }
+            Ok(hip)
+        })?;
         let weight_start=Instant::now();
         let (path, region_start, region_len) = m.trunk_region_source(d.n_layer)?;
-        crate::autoconfig::budget(if dense && d.n_layer==32{"qwen35-9b"}else{m.architecture()}, hip.api.free_at_load, region_len, context, true, false)?;
+        crate::autoconfig::budget(if dense && d.n_layer==32{"qwen35-9b"}
+            else if dense && crate::autoconfig::gemm_requested(false) && std::env::var("QWEN35_COMPACT").as_deref()!=Ok("1") {"qwen35-gemm"}
+            else {m.architecture()}, hip.api.free_at_load, region_len, context, true, false)?;
         let weights = crate::startup::timed("main_upload_ms",||hip.upload_file_region(path, region_start, region_len))?;
         let base = weights.ptr();
         let dev = |name: &str| -> Result<*mut c_void> {
@@ -560,13 +708,38 @@ impl Qwen35Engine {
                 down_sh: dev(&p("ffn_down_shexp.weight"))?,
             });
         }
-        check_fmt("token_embd.weight", if dense { &[12] } else { &[8] })?;
+        check_fmt("token_embd.weight", if dense { dense_embedding_types(d.n_layer) } else { &[8] })?;
         check_fmt("output.weight", &[8, 12, 13, 14])?;
         check_fmt("output_norm.weight", &[0])?;
 
         let compact=std::env::var("QWEN35_COMPACT").as_deref()==Ok("1");
         let cache_slots=if compact{1}else{cache_slots};
-        let prefill_width=if compact{32}else{MAX_BATCH};
+        let decode_attn_v2 = if dense && d.n_layer == 64 && d.n_embd == 5120 && d.head_dim == 256 {
+            let enabled = crate::autoconfig::dense_decode_attention(
+                hip.api.verified_xtx && hip.kernels.decode_scores.is_some(),
+                std::env::var("QWEN35_DECODE_ATTN_V2").ok().as_deref(),
+            )?;
+            eprintln!("QWEN35 decode attention v2={}", u8::from(enabled));
+            enabled
+        } else { false };
+        let decode_fast = if dense && d.n_layer == 64 && d.n_embd == 5120 {
+            let mode = crate::autoconfig::dense_decode_mask(
+                hip.api.verified_xtx,
+                std::env::var("QWEN35_DECODE_FAST").ok().as_deref(),
+            )?;
+            eprintln!("QWEN35 decode fast mask={mode}");
+            mode
+        } else { 0 };
+        let gemm = if dense && d.n_layer==64 && !compact && hip.kernels.pack_half.is_some()
+            && hip.kernels.gqa_batch.is_some() && hip.api.target==crate::hip_core::Target::parse("gfx1100")?
+            && std::env::var("QWEN35_GEMM_PREFILL").as_deref()==Ok("1") {
+            Some(DenseGemm::new(&hip)?)
+        } else { None };
+        let prefill_width=if compact{32}else if gemm.is_some(){GEMM_ROWS}else{MAX_BATCH};
+        if dense && d.n_layer==64 {
+            if let Some(g)=&gemm {eprintln!("QWEN35 dense attention={} parts={}",g.attention,g.parts);}
+            eprintln!("QWEN35_GEMM_PREFILL={} min={GEMM_MIN} max={prefill_width}", gemm.is_some() as u8);
+        }
         let scratch = Self::alloc_scratch(&hip, &d,prefill_width)?;
         let ctrl_host = hip.pinned(DecodeControl {
             token_id: 0,
@@ -600,7 +773,7 @@ impl Qwen35Engine {
             scratch,
             active: Some(active),
             parked: Vec::new(),
-            prefill_width,
+            decode_fast, decode_attn_v2, gemm, prefill_width,
             max_slots: cache_slots.clamp(1, 16),
             clock: 0,
             ctrl_host,
@@ -679,6 +852,9 @@ impl Qwen35Engine {
         let k = &self.hip.kernels;
         let s = &self.scratch;
         let hip = &self.hip;
+        // Only decode feeds token IDs through the pinned control block.
+        // Prefill (including a one-token tail) and verification use s.tokens.
+        let fast = if m == 1 && d_tokens == s.ctrl.ptr() { self.decode_fast } else { 0 };
         let mi = m as u32;
         let ne = d.n_embd as i32;
         let lds_embd = (d.n_embd / 32 * Q8_BLOCK_BYTES) as u32;
@@ -690,7 +866,7 @@ impl Qwen35Engine {
         let coarse = events.as_deref() == Some("coarse");
         let mut profile = if coarse || events.as_deref() == Some("1") {
             // Start, embedding, up to twelve boundaries per layer, and final head.
-            Some(hip_ctx::PrefillEvents::new(&hip.api, stream, 12*self.layers.len()+3)?)
+            Some(hip_ctx::PrefillEvents::new(&hip.api, stream, 18*self.layers.len()+5)?)
         } else { None };
         macro_rules! mark {
             ($label:expr) => {
@@ -703,17 +879,24 @@ impl Qwen35Engine {
             };
         }
         let null = std::ptr::null_mut::<c_void>();
+        let gemm=self.gemm.as_ref().filter(|_|(GEMM_MIN..=GEMM_ROWS).contains(&m));
         // Verification (<=8), scalar decode and tiny tails retain their original kernels.
         let wmma = |fmt, cols: usize, rows: usize, projection: bool| {
             let (funcs, projection_min) = k.wmma?;
             if !wmma_eligible(m, cols, rows, projection, projection_min) {
                 return None;
             }
+            if k.q3k_mixer && projection && q3k_mixer_eligible(fmt,m,cols,rows)
+                || q3k_ffn_eligible(fmt, m, projection) {
+                return k.q3k_ffn.as_ref().map(|f| f.0);
+            }
+            let funcs = if m == 64 && d.n_layer == 64 { k.wide.unwrap_or(funcs) } else { funcs };
             match fmt { 12 => Some(funcs[0]), 13 => Some(funcs[1]), 23 => Some(funcs[2]), _ => None }
         };
         macro_rules! wmma_project {
             ($f:expr,$w:expr,$x:expr,$y:expr,$cols:expr,$rows:expr,$res:expr,$op:expr) => {{
-                let grid=((($rows)/16) as u32,mi.div_ceil(32),1);
+                let tiles = if k.wide.is_some_and(|wide| wide.contains(&$f)) { 1 } else { mi.div_ceil(32) };
+                let grid=((($rows)/16) as u32,tiles,1);
                 if let (Some(pack),Some(input))=(k.pack_half,&s.half_input) {
                     let nb=($cols)/32;
                     // The up projection immediately follows gate on the same stream.
@@ -732,10 +915,13 @@ impl Qwen35Engine {
         let mixer=k.mixer_batch.as_ref().filter(|_| m>=16);
         // The score workspace is free both before QKV and after the value reduction.
         let packed_input=std::cell::Cell::new(false);
+        let family=std::cell::Cell::new(DELTA_GEMM);
         macro_rules! mix_project {
             ($w:expr,$fmt:expr,$x:expr,$y:expr,$cols:expr,$rows:expr,$res:expr,$op:expr) => {{
                 let fmt=$fmt;
-                if let Some(f)=wmma(fmt,$cols,$rows,true) {
+                if let Some(g)=gemm.filter(|g| g.parts&family.get()!=0 && $op==0 && $rows>=128 && g.supports(fmt)) {
+                    g.project(hip,s,stream,m,$w,fmt,$x,$y,$cols,$rows,$res,$op)?;
+                } else if let Some(f)=wmma(fmt,$cols,$rows,true) {
                     wmma_project!(f,$w,$x,$y,$cols,$rows,$res,$op);
                 } else if let Some(v)=mixer.filter(|_| ($cols)%256==0) {
                     let grid=(($rows).div_ceil(4) as u32,mi.div_ceil(16),1);
@@ -795,7 +981,10 @@ impl Qwen35Engine {
                         }
                         _ => (func, lanes, grid_y),
                     };
-                    launch!(hip, func, (($rows).div_ceil(128/lanes) as u32, grid_y, 1), (128,1,1), 0, stream;
+                    // One wave still owns one row. Only group more independent rows.
+                    let threads = if fast & 2 != 0 && lanes == 32 && matches!($fmt, 11 | 23)
+                        && $rows >= 5120 { 256usize } else { 128 };
+                    launch!(hip, func, (($rows).div_ceil(threads/lanes) as u32, grid_y, 1), (threads as u32,1,1), 0, stream;
                         $w, $fmt, $x, $y, ($cols) as i32, ($rows) as i32, $res, $op as i32)?;
                 }
             }};
@@ -845,20 +1034,29 @@ impl Qwen35Engine {
             if let Some((df, _)) = draft { df.tap(hip,index,s.hidden.ptr(),mi)?; }
             launch!(hip, rms, (1, mi, 1), (256, 1, 1), 0, stream;
                 s.hidden.ptr(), layer.attn_norm, s.xnorm.ptr(), s.xq8.ptr(), ne, eps)?;
+            mark!("pre_norm");
             if packs {
                 dump(index, "norm_in", &s.xnorm, d.n_embd)?;
                 dump(index, "mixer_in_q8", &s.xq8, lds_embd as usize / 4)?;
             }
             packed_input.set(false);
+            family.set(if matches!(&layer.mixer,Mixer::Delta{..}) {DELTA_GEMM} else {FULL_GEMM});
             match &layer.mixer {
                 Mixer::Delta { qkv, gate, alpha, beta, dt_bias, ssm_a, conv_w, ssm_norm, ssm_out, slot } => {
                     if let Some(f) = layer.dense_formats {
                         mix_project!(*qkv,f[0],s.xq8.ptr(),s.qkv.ptr(),d.n_embd,d.conv_dim,null,0);
+                        mark!("delta_qkv");
                         mix_project!(*gate,f[1],s.xq8.ptr(),s.z.ptr(),d.n_embd,d.val_dim,null,0);
-                        mix_project!(*alpha,f[2],s.xq8.ptr(),s.g.ptr(),d.n_embd,d.h_v,null,0);
-                        mix_project!(*beta,f[3],s.xq8.ptr(),s.beta.ptr(),d.n_embd,d.h_v,null,1);
-                        launch!(hip,k.dense.unwrap()[2],(1,mi,1),(d.h_v as u32,1,1),0,stream;
-                            s.g.ptr(),*ssm_a,*dt_bias,d.h_v as i32)?;
+                        mark!("delta_gate");
+                        if let Some(ctrl) = k.decode_controls.filter(|_| fast & 1 != 0 && f[2] == 8 && f[3] == 8) {
+                            launch!(hip,ctrl,(d.h_v as u32,2,1),(256,1,1),0,stream;
+                                *alpha,*beta,s.xq8.ptr(),*ssm_a,*dt_bias,s.g.ptr(),s.beta.ptr())?;
+                        } else {
+                            mix_project!(*alpha,f[2],s.xq8.ptr(),s.g.ptr(),d.n_embd,d.h_v,null,0);
+                            mix_project!(*beta,f[3],s.xq8.ptr(),s.beta.ptr(),d.n_embd,d.h_v,null,1);
+                            launch!(hip,k.dense.unwrap()[2],(1,mi,1),(d.h_v as u32,1,1),0,stream;
+                                s.g.ptr(),*ssm_a,*dt_bias,d.h_v as i32)?;
+                        }
                     } else {
                         let q8_wgs = (d.conv_dim + d.val_dim).div_ceil(16) as u32;
                         let control_wgs = if k.parallel_controls { 2 * d.h_v as u32 } else { 2 };
@@ -886,6 +1084,7 @@ impl Qwen35Engine {
                     launch!(hip, k.gdn_conv_silu_l2, ((d.conv_dim / 128) as u32, 1, 1), (128, 1, 1), 0, stream;
                         s.qkv.ptr(), *conv_w, conv_state, s.qkv_conv.ptr(),
                         d.conv_dim as i32, (2 * d.key_dim) as i32, m as i32, eps)?;
+                    if gemm.is_some() && !coarse { mark!("delta_conv"); }
                     let ssm_state = st.ssm.offset(slot * d.h_v * d.s * d.s * 4);
                     if let Some((record, journal)) = draft.filter(|(_, save)| *save)
                         .and_then(|(df, _)| df.record_slot(*slot, m)) {
@@ -925,6 +1124,7 @@ impl Qwen35Engine {
                         dump(index, "mixer_out_q8", &s.mix_q8, d.val_dim / 32 * 10)?;
                     }
                     if let Some(f) = layer.dense_formats {
+                        mark!("delta_pack");
                         mix_project!(*ssm_out,f[4],s.mix_q8.ptr(),s.hidden_attn.ptr(),d.val_dim,d.n_embd,s.hidden.ptr(),0);
                     } else {
                     launch!(hip, k.q8_0_proj, ((d.n_embd / 16) as u32, mi, 1), (128, 1, 1),
@@ -937,8 +1137,11 @@ impl Qwen35Engine {
                     let kvd = d.n_head_kv * d.head_dim;
                     if let Some(f) = layer.dense_formats {
                         mix_project!(*q,f[0],s.xq8.ptr(),s.qg.ptr(),d.n_embd,qgd,null,0);
+                        mark!("full_q");
                         mix_project!(*wk,f[1],s.xq8.ptr(),s.k.ptr(),d.n_embd,kvd,null,0);
+                        mark!("full_k");
                         mix_project!(*wv,f[2],s.xq8.ptr(),s.v.ptr(),d.n_embd,kvd,null,0);
+                        mark!("full_v");
                     } else {
                         launch!(hip, k.gqa_qkv_proj, ((qgd + 2 * kvd).div_ceil(16) as u32, mi, 1), (128, 1, 1), lds_embd, stream;
                             *q, *wk, *wv, s.xq8.ptr(), s.qg.ptr(), s.k.ptr(), s.v.ptr(),
@@ -973,22 +1176,42 @@ impl Qwen35Engine {
                         let dim = d.head_dim as u32;
                         let cap = self.context as i32;
                         let partitions = self.context.min(64usize.div_ceil(m).max(4)) as u32;
-                        let grouped=mixer.filter(|_| mi%4==0
+                        let mode=gemm.filter(|_|dim==256).map_or(0,|g|g.attention);
+                        let grouped=mixer.filter(|_| (mi%4==0 || mode!=0)
                             && matches!(dim,64|128|256));
                         if let Some(v)=grouped.filter(|v| v.mask&8!=0) {
-                            launch!(hip,v.scores,(partitions*4,heads,mi/4),(dim/2,1,1),0,stream;
-                                s.q.ptr(),kc,d_pos,s.split_acc.ptr(),d.n_head_kv as i32,dim as i32,
-                                cap,scale)?;
+                            if mode==2 {
+                                launch!(hip,v.wave_scores,(partitions,heads,mi.div_ceil(4)),(128,1,1),0,stream;
+                                    s.q.ptr(),kc,d_pos,s.split_acc.ptr(),d.n_head_kv as i32,cap,scale,mi as i32)?;
+                            } else {
+                                launch!(hip,v.scores,(partitions*4,heads,mi/4),(dim/2,1,1),0,stream;
+                                    s.q.ptr(),kc,d_pos,s.split_acc.ptr(),d.n_head_kv as i32,dim as i32,
+                                    cap,scale)?;
+                                if mi%4!=0 {
+                                    launch!(hip,v.tail_scores,(partitions*4,heads,1),(dim/2,1,1),0,stream;
+                                        s.q.ptr(),kc,d_pos,s.split_acc.ptr(),d.n_head_kv as i32,dim as i32,cap,scale,mi as i32)?;
+                                }
+                            }
                         } else {
+                            // The graph reads the live position. Exclude prefill tails and draft verification.
+                            let scores = if self.decode_attn_v2 && m == 1 && d_tokens == s.ctrl.ptr() {
+                                k.decode_scores.unwrap_or(scores)
+                            } else { scores };
                             launch!(hip, scores, (partitions, heads, mi), (dim/2, 1, 1), 0, stream;
                                 s.q.ptr(), kc, d_pos, s.split_acc.ptr(), d.n_head_kv as i32, dim as i32, cap, scale)?;
                         }
+                        mark!("scores");
                         launch!(hip, probs, (heads, 1, mi), (dim, 1, 1), 0, stream;
                             s.split_acc.ptr(), d_pos, cap)?;
+                            mark!("softmax");
                         if let Some(v)=grouped.filter(|v| v.mask&16!=0) {
                             launch!(hip,v.values,(dim/32,heads,mi/4),(256,1,1),0,stream;
                                 s.split_acc.ptr(),s.gate.ptr(),vc,d_pos,s.mix_q8.ptr(),
                                 d.n_head_kv as i32,dim as i32,cap)?;
+                            if mi%4!=0 {
+                                launch!(hip,v.tail_values,(dim/32,heads,1),(256,1,1),0,stream;
+                                    s.split_acc.ptr(),s.gate.ptr(),vc,d_pos,s.mix_q8.ptr(),d.n_head_kv as i32,dim as i32,cap,mi as i32)?;
+                            }
                         } else {
                             launch!(hip, values, (dim/32, heads, mi), (256, 1, 1), 0, stream;
                                 s.split_acc.ptr(), s.gate.ptr(), vc, d_pos, s.mix_q8.ptr(),
@@ -1045,7 +1268,12 @@ impl Qwen35Engine {
                 let inputs=shared.filter(|v| (v.mask&1!=0 && g && u) || (v.mask&2!=0 && (g || u)));
                 let gate=wmma(layer.gate_fmt,d.n_embd,d.ffn,false);
                 let up=wmma(layer.up_fmt,d.n_embd,d.ffn,false);
-                if let Some((a,b))=gate.zip(up) {
+                if let Some(v)=gemm.filter(|v| v.parts&FFN_GEMM!=0 && v.supports(layer.gate_fmt) && v.supports(layer.up_fmt)) {
+                    v.project(hip,s,stream,m,layer.gate_exps,layer.gate_fmt,s.xq8.ptr(),tmp,d.n_embd,d.ffn,null,0)?;
+                    mark!("ffn_gate");
+                    v.project(hip,s,stream,m,layer.up_exps,layer.up_fmt,s.xq8.ptr(),tmp,d.n_embd,d.ffn,null,2)?;
+                    mark!("ffn_up");
+                } else if let Some((a,b))=gate.zip(up) {
                     wmma_project!(a,layer.gate_exps,s.xq8.ptr(),tmp,d.n_embd,d.ffn,null,0);
                     mark!("ffn_gate");
                     wmma_project!(b,layer.up_exps,s.xq8.ptr(),tmp,d.n_embd,d.ffn,null,2);
@@ -1085,7 +1313,9 @@ impl Qwen35Engine {
                 launch!(hip,pack,(d.ffn.div_ceil(1024) as u32,mi,1),(256,1,1),0,stream;
                     tmp,s.inter_q8.ptr(),d.ffn as i32)?;
                 mark!("ffn_pack");
-                if let Some(f)=wmma(layer.down_fmt,d.ffn,d.n_embd,false) {
+                if let Some(v)=gemm.filter(|v| v.parts&FFN_GEMM!=0 && v.supports(layer.down_fmt)) {
+                    v.project(hip,s,stream,m,layer.down_exps,layer.down_fmt,s.inter_q8.ptr(),s.hidden.ptr(),d.ffn,d.n_embd,s.hidden_attn.ptr(),0)?;
+                } else if let Some(f)=wmma(layer.down_fmt,d.ffn,d.n_embd,false) {
                     wmma_project!(f,layer.down_exps,s.inter_q8.ptr(),s.hidden.ptr(),d.ffn,d.n_embd,s.hidden_attn.ptr(),0);
                 } else if let Some(v)=shared.filter(|v| v.mask&4!=0 && matches!(layer.down_fmt,12|13)) {
                     launch!(hip,v.pack,((d.ffn/8).div_ceil(256) as u32,mi,1),(256,1,1),0,stream;
@@ -1184,9 +1414,11 @@ impl Qwen35Engine {
                 dump(d.n_layer, "head_input", &s.final_q8, d.n_embd / 32 * 10)?;
             }
             let groups = d.vocab.div_ceil(16) as u32;
+            mark!("head_norm");
             launch!(hip, k.vocab_proj, (groups, 1, 1), (128, 1, 1), lds_embd.max(128), stream;
                 self.output, self.output_fmt, s.final_q8.ptr(), s.logits.ptr(), s.groups.ptr(),
                 d.vocab as i32, ne)?;
+            mark!("vocab");
             if sample && self.ctrl_host.get().sample.top_p==1. {
                 self.full_sample(stream)?;
             } else if sample {
@@ -1220,7 +1452,7 @@ impl Qwen35Engine {
         let mut i = 0;
         while i < n {
             if cancelled(){return Ok(())}
-            let m = (n - i).min(self.prefill_width);
+            let m = chunk_len(n-i,self.prefill_width);
             let ids: Vec<i32> = tokens[i..i + m].iter().map(|&t| t as i32).collect();
             let bytes: Vec<u8> = ids.iter().flat_map(|v| v.to_le_bytes()).collect();
             self.hip.sync()?;
@@ -1693,6 +1925,33 @@ unsafe fn hip_ctx_d2d(hip: &QwenHip, dst: *mut c_void, src: *const c_void, len: 
     Ok(())
 }
 
+
+// Only DeltaNet gate and full-attention Q, with no residual.
+fn q3k_mixer_eligible(fmt:i32, m:usize, cols:usize, rows:usize) -> bool {
+    fmt == 11 && m == 64 && cols == 5120 && matches!(rows, 6144 | 12288)
+}
+
+#[test]
+fn q3k_mixer_dispatch() {
+    for rows in [6144,12288] {
+        assert!(q3k_mixer_eligible(11,64,5120,rows));
+        for width in [1,8,16,32,63,65] { assert!(!q3k_mixer_eligible(11,width,5120,rows)); }
+    }
+    assert!(!q3k_mixer_eligible(11,64,5120,1024));
+    assert!(!q3k_mixer_eligible(12,64,5120,6144));
+}
+
+fn q3k_ffn_eligible(fmt: i32, width: usize, projection: bool) -> bool {
+    fmt == 11 && width == 64 && !projection
+}
+
+#[test]
+fn q3k_dispatch_only_full_ffn_tiles() {
+    assert!(q3k_ffn_eligible(11,64,false));
+    for m in [1,8,16,32,63,65] { assert!(!q3k_ffn_eligible(11,m,false)); }
+    assert!(!q3k_ffn_eligible(11,64,true));
+    assert!(!q3k_ffn_eligible(12,64,false));
+}
 
 fn wmma_eligible(m: usize, cols: usize, rows: usize, projection: bool, projection_min: usize) -> bool {
     m >= 16 && cols % 256 == 0 && rows % 16 == 0 && (!projection || m >= projection_min)

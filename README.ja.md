@@ -1,12 +1,9 @@
-# OmegaHIP v0.1.2｜Radeon でローカルチャット
+# OmegaHIP v0.1.3｜Radeon でローカルチャット
 
-<!-- github-banner -->
-![OmegaHIP v0.1.2 の7つの更新内容。自動セットアップからモデル切り替えの高速化まで](docs/images/OmegaHIP-v0.1.2-seven-social.png)
+**Qwen4 を使う方へ**　RX 7900 XTX は標準精度の Prefill と、検証幅を自動で調整する Adaptive MTP で起動します。設定変更は不要です。
 
-[**7つの更新内容を詳しく見る** · PNG 1800 × 3160](docs/images/OmegaHIP-v0.1.2-seven-ja.png)
-
-Qwen4 のデコード速度は、8 課題で各応答の先頭トークンを除いた計 444 トークンと合計デコード時間から算出しました。
-<!-- /github-banner -->
+- `UD-IQ3_XXS` または [UD-IQ4_XS](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-IQ4_XS) の同じ量子化の2分割ファイルを揃えてください。長い入力には `serve --ctx` で最大 131,072 位置を指定できます。VRAM に余裕が必要です。
+- 高速 Prefill は任意です。起動前に PowerShell で `$env:QWEN4_PREFILL_FAST_WMMA="1"` を設定します。長文で回答が変わる場合があります。標準設定に戻すには `$env:QWEN4_PREFILL_FAST_WMMA="0"` で再起動します。
 
 Windows x64 用の Rust / HIP 推論エンジンです。内蔵チャットと OpenAI 互換 API を使えます。配布版の起動に Rust・Python・環境変数の設定は不要です。
 
@@ -24,6 +21,8 @@ Windows x64 用の Rust / HIP 推論エンジンです。内蔵チャットと O
 </details>
 
 ## RX 7900 XTX での応答時間とモデル切り替え時間
+
+以下の表と図は過去の開発時の計測です。v0.1.3 の結果は[リリースノート](release/v1/RELEASE_NOTES.ja.md)をご覧ください。
 
 内蔵チャットでは、会話を保ったままモデルを切り替えられます。Windows x64・VRAM 24 GiB で、**生成速度**、質問送信から**最初の本文が届くまで（TTFT）**、送信から**回答完了まで（E2E）**を測定しました。
 
@@ -79,15 +78,15 @@ Qwen4 と Qwen3.6 は 35B-A3B、Qwen3.8 は 27B、Inkling は 2 Mini です。Qw
 
 ## 1. 内蔵 Web UI で始める
 
-[公式リリース](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.2) から Windows ZIP と同名の .zip.sha256 を保存します。展開前に両方を置いたフォルダーで PowerShell を開き、次の 1 行を実行してください。ハッシュだけでは発行元を証明できません。入手元を信頼でき、**True** と表示された場合だけ進みます。
+[公式リリース](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.3) から Windows ZIP と同名の .zip.sha256 を保存します。展開前に両方を置いたフォルダーで PowerShell を開き、次の 1 行を実行してください。ハッシュだけでは発行元を証明できません。入手元を信頼でき、**True** と表示された場合だけ進みます。
 
 ~~~powershell
-$z='omega-hip-v0.1.2-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
+$z='omega-hip-v0.1.3-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
 ~~~
 
 実行ファイルは未署名です。SmartScreen が未認識のアプリと表示した場合はファイル名と入手元を再確認してから **詳細情報 → 実行** を選びます。エラー、管理ポリシーによる禁止、脅威の検出時は中止してください。保護機能は無効にしません。
 
-1. **ZIP を展開します。** GitHub Releases の `omega-hip-v0.1.2-windows-x64.zip` と同名の `.sha256` を取得し、SHA-256 を照合してから新しい書き込み可能なフォルダーに全展開します。ソース ZIP に実行ファイルはありません。対応する AMD ドライバーと Microsoft Visual C++ x64 ランタイムを用意します。
+1. **ZIP を展開します。** GitHub Releases の `omega-hip-v0.1.3-windows-x64.zip` と同名の `.sha256` を取得し、SHA-256 を照合してから新しい書き込み可能なフォルダーに全展開します。ソース ZIP に実行ファイルはありません。対応する AMD ドライバーと Microsoft Visual C++ x64 ランタイムを用意します。
 2. **DLL を準備します。** 下記の `omega-hip.exe setup --dry-run` と `omega-hip.exe setup --apply`、または第3節の手動配置を使います。
 3. **本体 GGUF を `models/` に置きます。** 最初は1機種で十分です。Qwen4 は2分割の両方が必要です。任意のドラフトは対応する本体と同じ場所に置きます。 配置後に `omega-hip.exe doctor` を実行します。
 4. **`start-webui.bat` をダブルクリックします。** [内蔵チャット](http://127.0.0.1:19488/) でモデルを選び、「GPU へのロード完了」が表示されたら質問します。ブラウザーが開かない場合はコンソールの Web UI URL を開いてください。生成だけを中断するには画面の「停止」、サーバーの終了はコンソールで Ctrl+C を押します。確認が出たら Y を入力します。
@@ -109,6 +108,12 @@ Qwen4 の PLE はシステム RAM も使います。64 GiB 以上を推奨し、
     hf download unsloth/Qwen3.5-9B-GGUF Qwen3.5-9B-Q4_K_M.gguf --revision 3885219b6810b007914f3a7950a8d1b469d598a5 --local-dir models
 
 SHA-256 `03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8`
+
+**16 GiB 向け追加候補**　[Qwen3.5-27B-Q3_K_M.gguf](https://huggingface.co/unsloth/Qwen3.5-27B-GGUF/tree/3221f178a6b842d04f1fb42f1c413534adcc0a6a)（13.51 GB）を `models/` に置き、再スキャン後に `doctor --json` で確認します。DFlash 2 なし、既定は 2,048 です。4,096 を試す場合は起動前に `QWEN35_Q3K_CONTEXT=4096` を設定します。RX 7900 XTX の 16 GiB 制限試験で専用ピークは順に 13.67／13.79 GiB でした。物理 16 GiB GPU は未検証で、初回導入の推奨は引き続き 9B です。
+
+RX 7900 XTX の自動設定では、幅 64 の Q3_K FFN に WMMA を使います。計算順による数値差があるため、従来の経路へ戻す場合は起動前に `QWEN35_Q3K_PREFILL_FAST=0` を設定してください。幅 1 の Decode と RDNA4 には適用しません。
+
+カーネル再ビルド時は `python -B tools/build_hip_targets.py --rocm <ROCm> --ggml <ggml-src> --nvfp4 <nvfp4-src> --only qwen35-embed-q3k qwen35-q3k-prefill` を実行し、末尾の `--only qwen35-embed-q3k qwen35-q3k-prefill` を `--verify` に替えて全件検査後、`cargo build --release --locked` を実行します。
 
 
 
@@ -139,6 +144,10 @@ SHA-256 `03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8`
 起動前に `omega-hip.exe doctor` を実行します。既定では実行ファイル横の models を調べます。別配置なら `--models-dir <フォルダー> --runtime-bin <フォルダー>` を追加します。DLL は下記のサーバーと同じ順で探索します。OK はファイル名・依存 DLL・HIP の前提確認です。重みの完全性やメモリへの収容は実際のロードで確認してください。WARN は未検証 GPU、VRAM、分割不足、ポート使用中などを示します。FAIL は表示された不足項目を確認してください。
 
 共有には `omega-hip.exe doctor --report`、自動処理には `--json` を使います。内蔵 UI は「生成設定 → 環境診断・ベンチマーク」で表示・コピーできます。共有用のモデル名は標準の系列名に限定し、独自のファイル名やパスを省きます。投稿前に機器構成を確認してください。
+
+実機で全項目を確認したのは RX 7900 XTX（24 GiB）のみです。RX 7600 / 7800 XT / 9070 XT などでの動作報告を歓迎します。`omega-hip.exe doctor --report` はローカルパス・ユーザー名・ホスト名を自動除外します。内容を確認し、モデル名・症状・再現手順を添えて [GitHub Issues](https://github.com/kanten2/OmegaHIP/issues) へお寄せください。
+
+Ryzen 内蔵 GPU が混在する場合、非対応 GPU を飛ばし、対応する単体 GPU のうち VRAM 最大のものを優先します。起動前に PowerShell で `$env:HIP_VISIBLE_DEVICES="1"` とすると GPU 1 だけが見えます。この状態で `$env:ROCM_DEVICE="0"` は**表示範囲の先頭**を指定します。非対応 GPU を明示指定すると別のカードへ切り替えず停止します。
 
 サーバーを起動して一覧の ID を選択し、「簡易ベンチマーク実行」を押します。CLI は `omega-hip.exe bench --url http://127.0.0.1:19488 --model "<ID>" --tokens 64 --markdown`。CLI ルーターの既定ポートは 19486。`--json` も使えます。実行中は中断できます。
 
@@ -211,9 +220,11 @@ RX 7900 XTX で生成停止後も Inkling 2 Mini がロードされたまま維�
 |本体 GGUF|HIP|llama.dll と依存 DLL|nvfp4_hip.dll|
 |---|:---:|:---:|:---:|
 |Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf ＋第2ファイル|必要|不要|不要|
+|Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf ＋第2ファイル|必要|不要|不要|
 |Qwen3.8-27B-UD-Q4_K_M.gguf|必要|必要|不要|
 |Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf|必要|必要|不要|
 |Qwen3.5-9B-Q4_K_M.gguf|必要|必要|不要|
+|Qwen3.5-27B-Q3_K_M.gguf|必要|必要|不要|
 |Inkling-2-Mini-UD-Q4_K_M.gguf|必要|必要|必要|
 
 ここで紹介する `llama.dll`、`nvfp4_hip.dll` などの外部 DLL は `gfx1100` でのみ実機確認しています。別の GPU では、必要な DLL と依存ファイルが使用する GPU・ドライバー・HIP ランタイムに適合するか、導入前に確認してください。
@@ -234,7 +245,7 @@ RX 7900 XTX で生成停止後も Inkling 2 Mini がロードされたまま維�
 .\omega-hip.exe inspect-dflash .\models\Inkling-2-Mini-UD-Q4_K_M.gguf .\models\Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf
 ~~~
 
-ヘルプの先頭は `OmegaHIP v0.1.2`。検査成功時は終了コード0で `layers=`、`width=`、`block=`、`window=`、`mask=`、`tensors=`、`taps=` が表示されます。Qwen4・Qwen3.6 でこの検査は不要です。
+ヘルプの先頭は `OmegaHIP v0.1.3`。検査成功時は終了コード0で `layers=`、`width=`、`block=`、`window=`、`mask=`、`tensors=`、`taps=` が表示されます。Qwen4・Qwen3.6 でこの検査は不要です。
 
 **起動**　BAT 起動中なら次の2行は飛ばします。1行目はブラウザーを開かない自動ルーター、2行目は Qwen3.8 ペアの単体起動例です。どちらか1行だけ実行します。切り替えるときは自分で起動したサーバーを先に終了します。
 
@@ -339,14 +350,32 @@ RX 7900 XTX で開発段階の実装を比較した記録です。図ごとに�
 
 実機検証した 24 GiB 版のサーバーでは、自動設定で次の 2 経路を使います。個別に戻す場合はルーターまたはサーバーの起動前に PowerShell で設定します。
 
+- RX 7900 XTX の 27B Dense GEMM プリフィル（192〜512 行）で `QWEN35_ATTN_PREFILL_V2=1` が既定です。wave32 内積と端数の4行共有を使います。端数対応のみは `tail`、従来経路は `0`。長文直後の短い追加質問が遅くなる場合があります。再ビルド手順は以下です。 `python -B tools/build_hip_targets.py --rocm <ROCm> --ggml <ggml-src> --nvfp4 <nvfp4-src> --only qwen38` → `cargo build --release --locked`
+- RX 7900 XTX の27B Dense 幅1デコードで `QWEN35_DECODE_FAST=1` が既定です。起動前に `0` を設定すると従来経路に戻ります。`controls` は DeltaNet 制御射影の融合のみ、`wg` は GEMV のワークグループ変更のみを使います。再ビルドは上記と同じ qwen38 と release の手順です。
+- RX 7900 XTX では起動前に `QWEN35_DECODE_ATTN_V2=1` を指定すると、27B Dense の幅 1 Decode で wave32 の Attention スコア計算を試せます。未指定と `0` は従来経路です。再ビルド手順は上記と共通です。
+- RX 7900 XTX では Qwen4 の `QWEN4_DECODE_FAST`（幅1融合と GPU argmax）、`QWEN4_MTP_VERIFY_FAST`（検証融合）、`QWEN4_MTP_CALIBRATED`（復帰判定）の既定値は 1 です。実験用の `QWEN4_MTP_ADAPTIVE=1` は Prefill バッファが使える場合（幅192以上）に固定幅を上書きし、幅2〜4を選びます。すべて起動前に `0` を指定すると従来経路に戻ります。再ビルドは上記の HIP と Cargo の手順を使います。
+- RX 7900 XTX の `QWEN4_DECODE_FUSED` は残差加算とルーティング周辺の演算を融合します。`QWEN4_DECODE_GRAPH` は通常幅 1、`QWEN4_MTP_VERIFY_GRAPH` は検証幅 2 の greedy 生成に HIP Graph を使います（要求 16 トークン以上）。各設定の既定値は `0`。全て `0` で従来経路、`1` で有効です。再ビルドは `python -B tools/build_hip_targets.py --rocm <ROCm> --ggml <ggml-src> --nvfp4 <nvfp4-src> --only qwen4-mtp`、続いて `cargo build --release --locked` を実行します。
+- RX 7900 XTX の Qwen4 Prefill は `QWEN4_MOE_WMMA_EXPS`（既定 `1`）で切替可能です。`1` は `gu_iq4xs,down_iq4xs,down_q4k`、`0` は追加分を無効化。カンマ区切りで個別指定でき、実験用に `gu_iq3xxs`、`gu_iq3s` と `all`（全 5 区分）も選べます。IQ3_S Down は独立した `QWEN4_MOE_DOWN_FAST` で制御します。再ビルドは `python -B tools/build_hip_targets.py --rocm <ROCm> --ggml <ggml-src> --nvfp4 <nvfp4-src> --only qwen4-batch` → `cargo build --release --locked`
+- 27B Dense の幅 64 が対象です。`QWEN35_PREFILL_V2=1`（既定オフ） は gfx1100 で Q4_K／Q5_K／IQ4_XS の重みを 4 タイルで共有します。`QWEN35_Q3K_MIXER=1` は Q3_K_M の DeltaNet Gate と Full Q に Q3_K FFN カーネルを使います。RX 7900 XTX のみ自動で有効になり、`QWEN35_Q3K_MIXER=0` で解除できます。事前変換と WMMA が必要です。両方 `0` で従来経路に戻ります。ソースからの再ビルドは HIP ビルド手順で `qwen38` を全 5 ISA 向けに更新し、Rust を再ビルドします。
 - `$env:QWEN38_PREFILL_FAST="0"` で入力の事前変換を無効化します。高速経路は従来の FP16 WMMA の適用幅と FP32 累算を維持し、Q8 入力の変換結果を複数の出力行と Gate・Up で再利用します。
-- `$env:QWEN4_PREFILL_FAST="0"` で従来の幅 64 と V 読込に戻します。高速経路は幅 128 で expert のペア数に応じて起動範囲を制限し、時系列に隣り合う V をまとめて読みます。`QWEN4_PREFILL_BATCH` の明示指定が幅の自動設定より優先されます。KV の保存形式と MTP 検証幅は維持します。
+- RX 7900 XTX の Qwen4 は最大 512 行と GQA スコアの wave32 計算（64 行以上、累積 256 位置以上）を自動選択します。作業領域を追加で 864 MiB 見込みます。`QWEN4_GEMM_PREFILL=0` と `QWEN4_PREFILL_V2=0` で従来の幅 128 に戻せます。片方でも明示すると自動選択を解除します。手動で同じ構成にするには順に `wide` と `1` を指定します。手動拡幅時は `QWEN4_GEMM_MAX=256` で上限を下げられます。
+- B-3b では HC Up を64行以上、DeltaNet QZ を256行以上で整数 WMMA に切り替えます。GQA V3 と共有高速化を切り、`hc`、`qz`、`1` で各射影または両方を試せます。
+- Qwen4 の `QWEN4_INT8_WMMA=exact` は B-3b の密行列経路です。`full` は整数内積を厳密に保ちますが、FP32 の加算順が変わり、expert 選択や出力に差が出るため実験専用です。切り分けには `full-qz`、`full-delta`、`full-hc`、`full-gqa`、2群併用の `full-dh`、`full-dg`、`full-hg` を使えます。
+- RX 7900 XTX の Qwen4 自動拡幅 Prefill では、64行以上の HC・PLE・Indexer・ルーター・Q8_0/Q6_K 射影に16行タイルを使用します。`QWEN4_PREFILL_B3=0` で B-2、`1` で HC・PLE・ルーターの8行共有、`16` で16行共有を指定できます。再生成は `--only qwen4-batch`、全ターゲットを `--verify` で検査後、`cargo build --release --locked` を実行します。
+- RX 7900 XTX の Qwen4 拡幅 Prefill 用の実験機能です。`QWEN4_GQA_V3=score` は64行以上・累積256位置以上で K を4ヘッド、`value` は64行以上で V を2ヘッドで共有します。`1` は両方です。expert 8行共有時の `QWEN4_MOE_TILE16=iq3s` は256行以上の IQ3_S に16行タイルを使い、`1` は64行以上で全ルーティング型を試します。B-3c の比較候補は `value` と `iq3s` の併用、両方 `0` で復帰します。再生成・検査は上記と同じです。
+- RX 7900 XTX の Qwen4 B-4a（従来オプション、Prefill 64行以上）。`QWEN4_GQA_V3=sparse` は2,052位置から非選択の完結ブロックを省き、`value-sparse` は V の2ヘッド共有も使います。共有 expert の Q8_0 射影は `QWEN4_SHARED_FAST=1` で独立に有効化します。両方 `0` で B-3b に戻ります。`qwen4-batch` を再生成し、5 ISA 検査後に `cargo build --release --locked` を実行します。
+- RX 7900 XTX の Qwen4 B-4c（RX 7900 XTX の既定に採用）。`QWEN4_INT8_WMMA=exact-v3` は QZ を192行、長 K 内積を64行（HC は256行）から高速化します。`exact-v3-qz` と `exact-v3-q8` で個別に試せます。`QWEN4_MOE_DOWN_FAST=1` は IQ3_S Down の完全な8行タイル2枚を組にします。`QWEN4_INT8_WMMA=exact-v2` と `QWEN4_MOE_DOWN_FAST=0` で B-4b に戻ります。`--only qwen4-int8 qwen4-batch` で再生成し、`--verify` 後に `cargo build --release --locked` を実行します。
+- RX 7900 XTX の Qwen4 Prefill（B-4b）。`QWEN4_GQA_V3=sparse-v` は疎内積と分岐なしの2ヘッド V 共有を併用し、`QWEN4_SHARED_FAST=1` は Gate/Up に pair8、Down に順序保存の整数 WMMA を使います。`QWEN4_INT8_WMMA=exact-v2` は64行から QZ・Attention Q、128行から HC Up を高速化します。`exact-v2-qz` と `exact-v2-q8` で個別比較できます。上記3設定を順に `0`、`0`、`exact` で B-3b、すべて `0` で B-3a に戻せます。`--only qwen4-int8` で再生成し、`--verify` 後に `cargo build --release --locked` を実行します。
+- RX 7900 XTX の Qwen4 は 64 行以上の入力バッチで expert の整数重みを最大 8 行で共有します。`QWEN4_MOE_GROUPED=0` で従来のペア、`1` で 8 行、`4` で診断用の 4 行です。Rust ビルド前の再生成対象は `--only qwen4-batch qwen4-mtp` です。
+- gfx1100 の FP16 密行列 GEMM は実験用です。`QWEN4_GEMM_PREFILL=1` は生成差やツール回答の重複を生じる場合があります。診断用に `hc`、`delta`、`attn` またはこの順で 2 種を `+` で結合した指定が使えます。補助モジュールのビルド対象は `--only qwen4-gemm` です。
+- `QWEN4_EXPERT_TRACE=1` は診断用の読み戻しを伴うので速度比較では無効にします。 再ビルドと検査 `python -B tools/build_hip_targets.py --only qwen4-score` → `python -B tools/build_hip_targets.py --verify` → `cargo build --release --locked`
+- `$env:QWEN4_PREFILL_FAST="0"` で従来の幅 64 と V 読込に戻します。高速経路は expert のペア数に応じて起動範囲を制限し、時系列に隣り合う V をまとめて読みます。`QWEN4_PREFILL_BATCH=32` または `64` を指定すると拡幅を無効にします。KV の保存形式と MTP 検証幅は維持します。
 
 明示的に有効化する場合は各変数を `"1"` にします。WMMA の適用条件は従来どおりで、RDNA4 は非 WMMA 経路を使います。再ビルドは `python tools/build_hip_targets.py --rocm <ROCm> --ggml <ggml-src> --nvfp4 <nvfp4-src> --only qwen38 qwen4-forward qwen4-batch qwen4-mtp` を実行し、続けて `--only` 以降を `--verify` に置き換えて全体を検査し、`cargo build --release --locked` を実行します。
 
 ### Qwen4 内蔵 MTP
 
-ルーターと `serve` は Radeon RX 7900 XTX（gfx1100・24 GiB）で追加重みと空きメモリがある場合、温度 0 の生成に幅 2（1 候補）を使います。サンプリングは通常生成です。長文に対して生成上限が小さい場合などは履歴構築を省きます。採択率が低い場合や検証が遅い場合は通常 40 層に戻ります。追加メモリはモデル解放まで保持します。
+ルーターと `serve` は Radeon RX 7900 XTX（gfx1100・24 GiB）で追加重みと空きメモリがある場合、温度 0 では幅 2 から開始し、採択状況に応じて幅 3・4 も使います。幅固定は `QWEN4_MTP_ADAPTIVE=0` です。温度が正のときは `0 < top_p < 1` などの条件を満たすと幅 2 の投機生成を使います。`top_p=1` では投機を行いません。GPU の候補だけで top_p の対象を確定できない場合は全語彙を読み戻します。`QWEN4_MTP_SAMPLE=0` でサンプリング時の投機を停止できます。方式が異なると同じシードでも回答は変わる場合があります。長文に対して生成上限が小さい場合などは履歴構築を省きます。採択率が低い場合や検証が遅い場合は通常 40 層に戻ります。追加メモリはモデル解放まで保持します。
 
 追加ロードとメモリを避けるには、起動前に PowerShell で `$env:QWEN4_MTP="0"` を指定します。`"1"` で明示的に有効化できます。他 GPU は未検証です。比較用に `QWEN4_MTP_WIDTH` で 2・3・4 を選べます。`QWEN4_MTP_FALLBACK=0` は事前判定と自動復帰を無効化し、`QWEN4_MTP_SCALAR_HISTORY=1` は診断用 CLI で履歴構築を逐次処理に戻します。
 
@@ -362,7 +391,7 @@ RX 7900 XTX で Qwen 4 機種 × 思考オン／オフ × JSON／SSE の 16/16 �
 
 Qwen4 は思考オフでも、書式例と過去の関数呼び出しに GGUF の専用トークンを使います。履歴には assistant の配列をそのまま残し、ユーザー本文に XML を埋め込まないでください。並列禁止時は Qwen4 のテンプレートに指示を追加せず、応答処理で複数呼び出しを拒否します。auto では通常回答も可能です。
 
-Qwen4-35B-A3B、Qwen3.8-27B、Qwen3.6-35B-A3B、Qwen3.5-9B の単体サーバーとルーターで `POST /v1/chat/completions` に OpenAI 形式の関数を渡せます。`MODEL_ID` は `/v1/models` の ID に置き換えます。
+Qwen4-35B-A3B、Qwen3.8-27B、Qwen3.6-35B-A3B、Qwen3.5-9B、開発中の Qwen3.5-27B Q3_K_M の単体サーバーとルーターで `POST /v1/chat/completions` に OpenAI 形式の関数を渡せます。`MODEL_ID` は `/v1/models` の ID に置き換えます。
 
 ```json
 {"model":"MODEL_ID","messages":[{"role":"user","content":"Get the weather in Tokyo."}],"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}],"tool_choice":"auto","parallel_tool_calls":false}
@@ -374,6 +403,19 @@ Qwen4-35B-A3B、Qwen3.8-27B、Qwen3.6-35B-A3B、Qwen3.5-9B の単体サーバー
 - SSE は `delta.tool_calls` の index ごとに引数を連結します。本文と思考は別々に流れ、呼び出しは生成完了後に届きます。終了理由と `[DONE]` を確認してください。途中打ち切り、記法不正、未定義関数、並列禁止時の複数呼び出しでは `length` となり、呼び出しを返しません。必要に応じて生成上限を増やしてください。
 
 ソース版では、他の利用者がいないローカル環境で `node tools/check_tool_selection.cjs http://127.0.0.1:19488 MODEL_ID`（Node 20 以上）を実行できます。指定した Qwen にモデルが切り替わる場合があります。6 問を思考オン・オフ、JSON・SSE で計 24 回送り、関数と都市の選択、関数不要の算数、場所を省いた質問を確認します。聞き返しの内容は目視でも確認してください。関数は実行しません。末尾に `--city-guidance` を付けると、場所を推測しないよう関数の説明に追記し、日本語の気温 2 問を計 8 回試します。本文で聞き返していても呼び出しが含まれる場合があります。実行前に引数を利用者の指定と照合してください。終了コードは一致で 0、差異または要確認で 1、通信・形式エラーで 2 です。
+
+<!-- github-banner -->
+<details>
+<summary>以前の公開版の更新内容</summary>
+
+![OmegaHIP v0.1.2 の7つの更新内容。自動セットアップからモデル切り替えの高速化まで](docs/images/OmegaHIP-v0.1.2-seven-social.png)
+
+[**7つの更新内容を詳しく見る** · PNG 1800 × 3160](docs/images/OmegaHIP-v0.1.2-seven-ja.png)
+
+Qwen4 のデコード速度は、8 課題で各応答の先頭トークンを除いた計 444 トークンと合計デコード時間から算出しました。
+
+</details>
+<!-- /github-banner -->
 
 <!-- source-only -->
 ## 開発

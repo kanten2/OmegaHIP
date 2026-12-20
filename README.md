@@ -1,12 +1,9 @@
-# OmegaHIP v0.1.2 · Local chat on AMD Radeon
+# OmegaHIP v0.1.3 · Local chat on AMD Radeon
 
-<!-- github-banner -->
-![Seven updates in OmegaHIP v0.1.2 for Radeon, from automatic setup to faster model switching](docs/images/OmegaHIP-v0.1.2-seven-social-en.png)
+**Using Qwen4?** On the RX 7900 XTX, standard-precision prefill and Adaptive MTP are enabled out of the box.
 
-[**View all seven updates** · PNG 1800 × 3160](docs/images/OmegaHIP-v0.1.2-seven-en.png)
-
-Qwen4 decode rates cover 444 tokens across eight tasks, excluding the first token of each response.
-<!-- /github-banner -->
+- Choose `UD-IQ3_XXS` or [UD-IQ4_XS](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-IQ4_XS). Keep both shards of the same quantization together. Direct `serve` supports `--ctx` up to 131,072 positions if memory permits.
+- Faster prefill is optional. Set `$env:QWEN4_PREFILL_FAST_WMMA="1"` in PowerShell before starting. Long prompts may produce different answers. Set `$env:QWEN4_PREFILL_FAST_WMMA="0"` and restart to return to standard precision.
 
 A Windows x64 Rust/HIP engine with a built-in chat page and an OpenAI-compatible chat API. You can start with one model. No Rust toolchain, Python or environment variables are needed for the packaged app.
 
@@ -24,6 +21,8 @@ A Windows x64 Rust/HIP engine with a built-in chat page and an OpenAI-compatible
 </details>
 
 ## Response and model switching times on the RX 7900 XTX
+
+The tables and charts below show earlier development measurements. See the [release notes](release/v1/RELEASE_NOTES.md) for v0.1.3 results.
 
 The built-in chat keeps your conversation when you switch models. On Windows x64 with 24 GiB of VRAM, we measured **generation speed**, **time to first visible text (TTFT)** and **time to the complete answer (E2E)**. Both times start when the request is sent.
 
@@ -79,15 +78,15 @@ On another GPU or with less than 24 GiB of VRAM, check available memory and DLL 
 
 ## Quick Start (Built-in Web UI)
 
-Download the Windows ZIP and its .zip.sha256 from the [official release](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.2). Before extraction, run this line in PowerShell in the download folder. Continue only if it prints **True** and you trust the source. A checksum alone cannot identify the publisher.
+Download the Windows ZIP and its .zip.sha256 from the [official release](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.3). Before extraction, run this line in PowerShell in the download folder. Continue only if it prints **True** and you trust the source. A checksum alone cannot identify the publisher.
 
 ~~~powershell
-$z='omega-hip-v0.1.2-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
+$z='omega-hip-v0.1.3-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
 ~~~
 
 The executable is unsigned. If SmartScreen warns about an unrecognized app, check the filename and source before choosing **More info → Run anyway**. Stop on errors, a policy block or a malware alert. Keep protection enabled.
 
-1. **Extract the release.** From the repository’s Releases page, get `omega-hip-v0.1.2-windows-x64.zip` and its `.sha256` sidecar. Compare the ZIP’s SHA-256 before extracting the entire archive into a new writable folder. GitHub’s source archive has no ready-to-run executable. Install a compatible AMD driver and the Microsoft Visual C++ x64 runtime.
+1. **Extract the release.** From the repository’s Releases page, get `omega-hip-v0.1.3-windows-x64.zip` and its `.sha256` sidecar. Compare the ZIP’s SHA-256 before extracting the entire archive into a new writable folder. GitHub’s source archive has no ready-to-run executable. Install a compatible AMD driver and the Microsoft Visual C++ x64 runtime.
 2. **Prepare the DLLs.** Use `omega-hip.exe setup --dry-run` and `omega-hip.exe setup --apply` as described below or follow the manual DLL table.
 3. **Add the base GGUF** to `models/`. For Qwen4, put both shards together. Drafts are optional and go beside the base file. Run `omega-hip.exe doctor` afterwards.
 4. **Double-click `start-webui.bat`.** Select a model at [the local chat page](http://127.0.0.1:19488/), wait for **GPU load complete**, and send a message. If the browser does not open, use the printed Web UI URL. Stop generation in the page. To stop the server, press Ctrl+C in its console and answer Y if prompted.
@@ -109,6 +108,12 @@ Check available space and get approval before downloading. Copy the command from
     hf download unsloth/Qwen3.5-9B-GGUF Qwen3.5-9B-Q4_K_M.gguf --revision 3885219b6810b007914f3a7950a8d1b469d598a5 --local-dir models
 
 SHA-256 `03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8`
+
+**Optional 16 GiB test model.** Place [Qwen3.5-27B-Q3_K_M.gguf](https://huggingface.co/unsloth/Qwen3.5-27B-GGUF/tree/3221f178a6b842d04f1fb42f1c413534adcc0a6a) (13.51 GB) in `models/`, rescan and check `doctor --json`. Use no DFlash 2. Context defaults to 2,048. Set `QWEN35_Q3K_CONTEXT=4096` before startup to test 4,096. The RX 7900 XTX passed both simulated 16 GiB budgets (13.67 / 13.79 GiB peak). Physical 16 GiB GPUs remain unverified. Keep 9B as the first choice.
+
+RX 7900 XTX auto-configuration enables WMMA for 64-token Q3_K FFN tiles. Accumulation order can change logits. Set `QWEN35_Q3K_PREFILL_FAST=0` before startup to restore the previous path. This optimization excludes single-token decode and RDNA4.
+
+For a kernel rebuild, run `python -B tools/build_hip_targets.py --rocm <ROCm> --ggml <ggml-src> --nvfp4 <nvfp4-src> --only qwen35-embed-q3k qwen35-q3k-prefill`, replace `--only qwen35-embed-q3k qwen35-q3k-prefill` with `--verify` for the full check, then run `cargo build --release --locked`.
 
 
 
@@ -139,6 +144,10 @@ Choose one launch method at a time. The router waits for active generation, rele
 Run `omega-hip.exe doctor` before startup. The default model directory is models beside the executable. For a custom layout add `--models-dir <folder> --runtime-bin <folder>`. DLL resolution follows the server order below. OK checks prerequisites including filenames and HIP. Load a model to verify actual weights and fit. WARN flags experimental devices, memory pressure, missing shards or occupied ports. Check missing files and driver compatibility for FAIL.
 
 Use `omega-hip.exe doctor --report` for Markdown or `--json` for automation. Open **Generation settings → Diagnostics & benchmark** to view or copy reports. Reports use standard family labels and omit custom filenames and paths. Review the hardware details before sharing.
+
+Only the RX 7900 XTX (24 GiB) has had full hardware testing. Reports from RX 7600, 7800 XT, 9070 XT and other cards are welcome in [GitHub Issues](https://github.com/kanten2/OmegaHIP/issues). Review and paste the output of `omega-hip.exe doctor --report` with the model, symptoms and steps to reproduce. Local paths, user and host names are omitted automatically.
+
+On mixed Ryzen systems OmegaHIP skips unsupported iGPUs and prefers a supported discrete GPU with the most VRAM. In PowerShell, `$env:HIP_VISIBLE_DEVICES="1"` exposes GPU 1 alone. Then `$env:ROCM_DEVICE="0"` selects the first **visible** GPU. Set these before launch. An unsupported explicit selection fails without switching cards.
 
 Start a server, select an ID from its list and click **Run benchmark**. Alternatively run `omega-hip.exe bench --url http://127.0.0.1:19488 --model "<id>" --tokens 64 --markdown`. Use port 19486 for the default CLI router. JSON and cancellation are supported.
 
@@ -212,9 +221,11 @@ Use the tested [Unsloth](https://huggingface.co/unsloth) quantizations below. Ma
 |Base GGUF|HIP|llama.dll and dependencies|nvfp4_hip.dll|
 |---|:---:|:---:|:---:|
 |Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf + shard 2|Yes|No|No|
+|Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf + shard 2|Yes|No|No|
 |Qwen3.8-27B-UD-Q4_K_M.gguf|Yes|Yes|No|
 |Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf|Yes|Yes|No|
 |Qwen3.5-9B-Q4_K_M.gguf|Yes|Yes|No|
+|Qwen3.5-27B-Q3_K_M.gguf|Yes|Yes|No|
 |Inkling-2-Mini-UD-Q4_K_M.gguf|Yes|Yes|Yes|
 
 The external DLLs described here, including `llama.dll` and `nvfp4_hip.dll`, were tested on `gfx1100` only. For another GPU, verify the required DLLs and their dependencies against your GPU, driver and HIP runtime before using them.
@@ -235,7 +246,7 @@ Use PowerShell in the extracted directory. Run only the commands for the files y
 .\omega-hip.exe inspect-dflash .\models\Inkling-2-Mini-UD-Q4_K_M.gguf .\models\Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf
 ~~~
 
-Help prints `OmegaHIP v0.1.2`. Each matching base/draft pair should exit with code 0 and print `layers=`, `width=`, `block=`, `window=`, `mask=`, `tensors=` and `taps=`. Skip draft inspection for Qwen4 and Qwen3.6.
+Help prints `OmegaHIP v0.1.3`. Each matching base/draft pair should exit with code 0 and print `layers=`, `width=`, `block=`, `window=`, `mask=`, `tensors=` and `taps=`. Skip draft inspection for Qwen4 and Qwen3.6.
 
 **Start one server** if the BAT is not running. The first command mirrors folder mode without opening a browser. The second is a direct example for the Qwen3.8 pair. Stop the first before running the second.
 
@@ -306,14 +317,37 @@ For troubleshooting, set `$env:OMEGA_REUSE_WORKER="0"` before launching the rout
 
 The automatic server profile on the verified 24 GiB card uses two independent switches. Set them in PowerShell before launching the router or server.
 
+- Qwen4 on the RX 7900 XTX uses up to 512 prompt rows and wave32 GQA scores (64+ rows, 256+ cumulative positions). Allow 864 MiB of extra workspace in the budget. Set both `QWEN4_GEMM_PREFILL=0` and `QWEN4_PREFILL_V2=0` to restore the 128-row fast path. Setting either variable overrides the automatic pair. For manual selection use `wide` and `1`, respectively. `QWEN4_GEMM_MAX=256` limits manual widening.
+- On the RX 7900 XTX automatic wide Prefill path, Qwen4 uses 16-row tiles for HC, PLE, Indexer, router and Q8_0/Q6_K projections from 64 rows. Set `QWEN4_PREFILL_B3=0` to restore B-2, `1` for eight-row HC/PLE/router or `16` for the full set. Rebuild with `--only qwen4-batch`, verify all targets with `--verify`, then run `cargo build --release --locked`.
+- B-3b used integer WMMA for HC Up from 64 rows and DeltaNet QZ from 256 rows. With GQA V3 and shared fast off, use `hc`, `qz`, or `1` for those individual or combined trials.
+- For Qwen4 experiments, `QWEN4_INT8_WMMA=exact` selects the earlier B-3b dense path on the RX 7900 XTX. `full` keeps integer dot products exact but changes FP32 summation order. It can change expert routing and output. Use `full-qz`, `full-delta`, `full-hc`, `full-gqa`, or the pair variants `full-dh`, `full-dg`, `full-hg` for diagnosis only.
+- Qwen4 experimental wide Prefill on the RX 7900 XTX (B-3c alternatives). `QWEN4_GQA_V3=score` shares keys across four heads from 64 rows and 256 total positions. `value` shares values across two heads from 64 rows. `1` enables both. With eight-row expert grouping, `QWEN4_MOE_TILE16=iq3s` uses full 16-row tiles for IQ3_S from 256 rows, while `1` tests all routed types from 64 rows. Use `value` and `iq3s` together for the B-3c trial or set both to `0` to revert. Rebuild with `--only qwen4-batch`, check all targets with `--verify`, then run `cargo build --release --locked`.
+- Qwen4 B-4a on RX 7900 XTX (earlier options, Prefill ≥64 rows). `QWEN4_GQA_V3=sparse` skips unselected complete pools from 2,052 positions. `value-sparse` adds two-head V sharing. Set `QWEN4_SHARED_FAST=1` independently for the shared Q8_0 expert. Set both switches to `0` to restore B-3b. Rebuild `qwen4-batch`, verify all five targets, then run `cargo build --release --locked`.
+- Qwen4 B-4c on RX 7900 XTX. Enabled automatically. `QWEN4_INT8_WMMA=exact-v3` uses ordered QZ from 192 rows and long K dot4 from 64 rows (HC from 256). Use `exact-v3-qz` or `exact-v3-q8` for one group. `QWEN4_MOE_DOWN_FAST=1` pairs two full tiles for IQ3_S Down only. Restore B-4b with `QWEN4_INT8_WMMA=exact-v2` and `QWEN4_MOE_DOWN_FAST=0`. Rebuild with `--only qwen4-int8 qwen4-batch`, run `--verify`, then `cargo build --release --locked`.
+- RX 7900 XTX Qwen4 Prefill, B-4b. `QWEN4_GQA_V3=sparse-v` combines sparse scores with branchless two-head V sharing. `QWEN4_SHARED_FAST=1` uses pair8 Gate/Up and ordered integer WMMA Down. `QWEN4_INT8_WMMA=exact-v2` accelerates QZ and attention Q from 64 rows and HC Up from 128. Use `exact-v2-qz` or `exact-v2-q8` for separate trials. For B-3b set the three switches, in order, to `0`, `0`, `exact`. For B-3a use `0` for all three. Rebuild with `--only qwen4-int8`, run `--verify`, then `cargo build --release --locked`.
+- Qwen4 on the RX 7900 XTX shares integer expert weights across up to eight rows for prompts processed in batches of 64 or more. Set `QWEN4_MOE_GROUPED=0` for the previous pairs, `1` for eight rows or `4` for diagnostics. Rebuild with `--only qwen4-batch qwen4-mtp` before rebuilding Rust.
+- FP16 dense GEMM remains experimental on gfx1100. `QWEN4_GEMM_PREFILL=1` can change answers and repeat tool results. Diagnostic subsets are `hc`, `delta`, `attn` and two-way combinations in that order joined by `+`. To rebuild the helper, use the HIP command below with `--only qwen4-gemm`, verify all targets and run `cargo build --release --locked`.
+- 27B Dense long prefill uses native HIP WMMA with FP16 weight stripes by default on the RX 7900 XTX. Set `QWEN35_GEMM_PREFILL=0` before starting the server to restore the original path, or `=1` to request GEMM on gfx1100. Requires standard prepacked inputs and batched GQA. Only chunks of 192–512 tokens use GEMM. Small chunks, decode and draft verification keep their original paths. Allow about 0.33 GiB extra scratch plus draft features. FP16 rounding can change generated tokens. To rebuild, use the HIP command below with `--only rdna3-fp16-gemm`, verify all targets, then run `cargo build --release --locked`.
+- OmegaHIP enables `QWEN35_ATTN_PREFILL_V2=1` by default on the RX 7900 XTX for 27B Dense GEMM prefill (192–512 rows). It uses wave32 scores and grouped GQA tails. Use `tail` for grouped tails alone or `0` to restore the previous path. Short follow-ups can be slower after long prompts. Rebuild with `python -B tools/build_hip_targets.py --rocm <ROCm> --ggml <ggml-src> --nvfp4 <nvfp4-src> --only qwen38` → `cargo build --release --locked`
+- On the RX 7900 XTX, OmegaHIP enables `QWEN35_DECODE_FAST=1` for 27B Dense single-token decoding. Set `0` before starting the server to restore the original path. Use `controls` or `wg` to isolate DeltaNet control fusion or GEMV workgroup sizing. Rebuild the same `qwen38` module and release binary as above.
+- On RX 7900 XTX, set `QWEN35_DECODE_ATTN_V2=1` before startup to test wave32 attention scores for 27B Dense single-token decoding. Unset or `0` keeps the default path. Rebuild as above.
+- On RX 7900 XTX, the following Qwen4 options default to 1: `QWEN4_DECODE_FAST` (single-token fusion and GPU argmax), `QWEN4_MTP_VERIFY_FAST` (verification fusion), and `QWEN4_MTP_CALIBRATED` (fallback timing). Optional `QWEN4_MTP_ADAPTIVE=1` overrides the fixed width with widths 2–4 when the prefill buffer is available (batch ≥192). Set all four to `0` before launch to restore the previous paths. Rebuild using the HIP and Cargo commands above.
+- On RX 7900 XTX, `QWEN4_DECODE_FUSED` combines residual and router operations. `QWEN4_DECODE_GRAPH` and `QWEN4_MTP_VERIFY_GRAPH` replay greedy single-token and two-token verification steps for requests of at least 16 tokens. Each defaults to `0`. Set all three to `0` for the previous path or to `1` to enable them. Rebuild with `python -B tools/build_hip_targets.py --rocm <ROCm> --ggml <ggml-src> --nvfp4 <nvfp4-src> --only qwen4-mtp` then `cargo build --release --locked`.
+- RX 7900 XTX Qwen4 Prefill uses `QWEN4_MOE_WMMA_EXPS` (default `1`). Set `1` or `all` for all five (`gu_iq3xxs,gu_iq3s,gu_iq4xs,down_iq4xs,down_q4k`, with `gu_iq3xxs`/`gu_iq3s` gated to chunks `m >= 256`), `0` to disable these extensions, or supply a comma-separated list. IQ3_S Down remains controlled by `QWEN4_MOE_DOWN_FAST`. Rebuild with `python -B tools/build_hip_targets.py --rocm <ROCm> --ggml <ggml-src> --nvfp4 <nvfp4-src> --only qwen4-batch` → `cargo build --release --locked`
+- RX 7900 XTX Qwen4 Decode (width 1 and width 2 MTP verification) enables `QWEN4_DECODE_BW=1` (`moe,dense,small`) by default with exact FP32 reduction order and 0 B extra global workspace. Set `QWEN4_DECODE_BW=0` to restore the Phase 5-B baseline decode path, or pass a comma-separated subset of `moe,hc,dense,small` / `all` for diagnostics. Rebuild with `python -B tools/build_hip_targets.py --rocm <ROCm> --ggml <ggml-src> --nvfp4 <nvfp4-src> --only qwen4-forward qwen4-batch qwen4-mtp` → `--verify` → `cargo build --release --locked`
+- 27B Dense prefill (full 64-token chunks only): `QWEN35_PREFILL_V2=1` (off by default) reuses Q4_K/Q5_K/IQ4_XS weights across four tiles on gfx1100. `QWEN35_Q3K_MIXER=1` uses the Q3_K FFN kernel for DeltaNet Gate and full Q with Q3_K_M. This mixer is automatic on the RX 7900 XTX only. Set `QWEN35_Q3K_MIXER=0` to disable it. Both require prepacking and WMMA. Set both to `0` to restore the baseline. Rebuild `qwen38` for all five targets with the HIP build command below before rebuilding Rust.
 - `$env:QWEN38_PREFILL_FAST="0"` disables activation prepacking. Qwen3.8 retains the existing FP16 WMMA shapes and FP32 accumulation. Wide projections share converted Q8 inputs across output rows. Gate and Up reuse the same conversion.
-- `$env:QWEN4_PREFILL_FAST="0"` restores width 64 and the original value reads. The fast path uses width 128, bounds the expert pair grid and reads time-adjacent V pairs. `QWEN4_PREFILL_BATCH` overrides the automatic width. The authoritative KV layout and the MTP verifier stay independent of this optimization.
+- `QWEN4_EXPERT_TRACE=1` adds diagnostic readbacks. Disable it when timing. Rebuild and verify `python -B tools/build_hip_targets.py --only qwen4-score` → `python -B tools/build_hip_targets.py --verify` → `cargo build --release --locked`
+- `$env:QWEN4_PREFILL_FAST="0"` restores width 64 and the original value reads. The fast path bounds the expert pair grid and reads time-adjacent V pairs. Explicit `QWEN4_PREFILL_BATCH=32` or `64` disables widening. The authoritative KV layout and the MTP verifier stay independent of this optimization.
+- Qwen4 supports `--ctx 2..131072` (default `4096`). Contexts above 4,096 automatically switch to compact sparse QSA (`qsa_score_stride`, 1,024-word `qsa_select_compact`, and 4-head KV-sharing `qsa_gqa_*_compact` with a fixed 64 MiB score buffer; opt-in at 4,096 via `QWEN4_SPARSE_COMPACT=1`) and compact 2 MiB inline MTP staging (`hc_stage`), peaking at `18.40 GiB` (32K) / `19.22 GiB` (64K) / `20.88 GiB` (128K) VRAM with MTP enabled.
+- `QWEN4_DECODE_BW=1` (default on RX 7900 XTX) includes bit-exact width-2/3/4 weight-sharing kernels (`q4_bw_q6_m2/m3/m4`, `q4_bw_q8_m2/m3/m4`, `q4_bw_hc_down_m2/m3/m4`) for MTP verification, `Draft::step` high-bandwidth projections, and speculative sampling for `temperature > 0` and `0 < top_p < 1` (`QWEN4_MTP_SAMPLE=0` disables non-greedy MTP; `QWEN4_DECODE_BW=0` restores the previous decode path).
+- `QWEN4_PREFILL_FAST_WMMA=1` enables optional WMMA projections and attention on gfx1100. Keep the default off for reference comparisons.
 
 Use `"1"` to explicitly enable either path. Existing WMMA eligibility checks still apply. RDNA4 uses the non-WMMA path. To rebuild the changed modules run `python tools/build_hip_targets.py --rocm <ROCm> --ggml <ggml-src> --nvfp4 <nvfp4-src> --only qwen38 qwen4-forward qwen4-batch qwen4-mtp`, repeat with `--verify` and without `--only` or module names, then run `cargo build --release --locked`.
 
 ### Qwen4 built-in MTP
 
-The router and `serve` enable width 2 for Qwen4 greedy generation on the Radeon RX 7900 XTX (gfx1100, 24 GiB) when the draft weights and free memory are available. Sampling uses ordinary decoding. A short output budget can bypass history construction. Low acceptance or slow verification can switch generation back to the 40-layer path. Draft memory remains allocated until unload.
+On RX 7900 XTX, eligible greedy requests start at width 2 and can move to 3 or 4. Set `QWEN4_MTP_ADAPTIVE=0` for fixed width. Non-greedy requests use width 2 when eligible (`0 < top_p < 1`). With `top_p=1`, sampling runs without speculation. If the GPU candidate set cannot certify the nucleus, sampling reads the full vocabulary. Set `QWEN4_MTP_SAMPLE=0` to disable speculation for sampling. A shared seed does not guarantee identical text across decoding methods. A short output budget can bypass history construction. Low acceptance or slow verification can switch generation back to the 40-layer path. Draft memory remains allocated until unload.
 
 Set `$env:QWEN4_MTP="0"` in PowerShell before starting OmegaHIP to avoid the extra load and memory, or use `"1"` for explicit opt-in. Other GPUs are unverified. For testing, `QWEN4_MTP_WIDTH` accepts 2, 3 or 4 and `QWEN4_MTP_FALLBACK=0` disables both automatic guards. `QWEN4_MTP_SCALAR_HISTORY=1` selects the sequential reference in the diagnostic CLI only.
 
@@ -331,7 +365,7 @@ On the RX 7900 XTX, 16/16 two-turn checks reused the prefix across four Qwen mod
 
 Qwen4 uses the GGUF control IDs for the example and for previous function calls, including when thinking is disabled. Keep the assistant's structured calls in history. Do not insert XML into user messages. With parallel calls disabled, OmegaHIP rejects multiple calls in the response without adding an extra instruction to the Qwen4 template. In auto mode the model can still choose text.
 
-Qwen4-35B-A3B, Qwen3.8-27B, Qwen3.6-35B-A3B and Qwen3.5-9B accept OpenAI function tools at `POST /v1/chat/completions` through the router or a direct server. Use the model ID from `/v1/models`.
+Qwen4-35B-A3B, Qwen3.8-27B, Qwen3.6-35B-A3B and Qwen3.5-9B (plus Qwen3.5-27B Q3_K_M) accept OpenAI function tools at `POST /v1/chat/completions` through the router or a direct server. Use the model ID from `/v1/models`.
 
 ```json
 {"model":"MODEL_ID","messages":[{"role":"user","content":"Get the weather in Tokyo."}],"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}],"tool_choice":"auto","parallel_tool_calls":false}
@@ -343,6 +377,19 @@ Qwen4-35B-A3B, Qwen3.8-27B, Qwen3.6-35B-A3B and Qwen3.5-9B accept OpenAI functio
 - For SSE, concatenate `delta.tool_calls` arguments by index. Text and reasoning stream separately. Calls arrive after generation completes. Wait for the final reason and `[DONE]`. Truncated, malformed, undeclared or excess calls with parallelism disabled yield `length` without executable calls. Retry with a sufficient token limit.
 
 From a source checkout, run `node tools/check_tool_selection.cjs http://127.0.0.1:19488 MODEL_ID` (Node 20+) against an idle local Qwen server. The probe can switch the active model. It sends 24 requests covering six prompts, thinking on/off and JSON/SSE. It checks the selected function and city, arithmetic without calls, and a missing location. Inspect clarification text manually. The probe never runs tools. Add `--city-guidance` to repeat the two Japanese temperature prompts (8 requests) with instructions against guessing the city in both function descriptions. An assistant can ask for clarification and still emit a call. Check arguments against the user’s request before execution. Exit codes are 0 for a match, 1 for a difference or review, and 2 for a request or protocol error.
+
+<!-- github-banner -->
+<details>
+<summary>Previous release highlights</summary>
+
+![Seven updates in OmegaHIP v0.1.2 for Radeon, from automatic setup to faster model switching](docs/images/OmegaHIP-v0.1.2-seven-social-en.png)
+
+[**View all seven updates** · PNG 1800 × 3160](docs/images/OmegaHIP-v0.1.2-seven-en.png)
+
+Qwen4 decode rates cover 444 tokens across eight tasks, excluding the first token of each response.
+
+</details>
+<!-- /github-banner -->
 
 <!-- source-only -->
 ## Development

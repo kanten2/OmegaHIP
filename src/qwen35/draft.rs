@@ -95,7 +95,7 @@ impl Draft {
         let st=e.active.as_ref().ok_or("missing active state")?;
         let undo=[h.alloc(st.recurrent_bytes[0])?,h.alloc(st.recurrent_bytes[1])?];
         Ok(Self{undo,_modules:[df,q],_weights:resident,weights,ops,taps:spec.taps,journal,record_bytes,
-            features:h.alloc(MAX_BATCH*cols*4)?,ring:h.alloc(layers*2*window*kv*head*2)?,
+            features:h.alloc(e.prefill_width.max(MAX_BATCH)*cols*4)?,ring:h.alloc(layers*2*window*kv*head*2)?,
             tmp:h.alloc(12*stride*4)?,packed:h.alloc(MAX_BATCH*cols/32*Q8_BLOCK_BYTES)?,
             scores:h.alloc(block*vocab*4)?,tiles:h.alloc(block*vocab.div_ceil(256)*top*4)?,
             mask:spec.mask,layers,block,window,width,vocab,head,heads,kv,ff,rank,top,group,
@@ -162,9 +162,16 @@ impl Draft {
             x,heads as i32,self.head as i32,pos as i32,self.base)
     }
     pub(super) fn inject(&self,h:&QwenHip,pos:usize,m:usize)->Result<()>{
+        // Preserve the original draft projection width and scratch allocation.
+        for start in (0..m).step_by(MAX_BATCH) {
+            self.inject_slice(h,pos+start,(m-start).min(MAX_BATCH),start)?;
+        }
+        Ok(())
+    }
+    fn inject_slice(&self,h:&QwenHip,pos:usize,m:usize,start:usize)->Result<()>{
         let (w,kd)=(self.width,self.kv*self.head);
         let (x,k,v)=(self.at(0),self.at(1),self.at(2));
-        self.mm(h,self.weights["fc.weight"],self.features.ptr(),x,w*self.taps.len(),w,m,0)?;
+        self.mm(h,self.weights["fc.weight"],self.features.offset(start*w*self.taps.len()*4),x,w*self.taps.len(),w,m,0)?;
         self.norm(h,x,x,"enc.output_norm.weight",w,m)?;
         for l in 0..self.layers {
             for (name,y) in [("k",k),("v",v)]{
@@ -285,7 +292,8 @@ impl Qwen35Engine {
         let start=Instant::now();
         let mut pos=0;
         let mut anchor=0;
-        for chunk in prompt.chunks(MAX_BATCH){
+        while pos < prompt.len() {
+            let chunk=&prompt[pos..pos+chunk_len(prompt.len()-pos,self.prefill_width)];
             anchor=self.verify_rows(st,&df,chunk,pos,false)?[0];
             df.inject(h,pos,chunk.len())?;
             pos+=chunk.len();

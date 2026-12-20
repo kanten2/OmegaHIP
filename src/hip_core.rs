@@ -146,7 +146,7 @@ pub(crate) fn load_optional_nvfp4_library(runtime_bin: &Path) -> Result<Option<L
     }
 }
 
-fn query_device_info(hip: &Library, index: i32) -> Result<DeviceInfo> {
+fn query_device_info(hip: &Library, index: i32) -> Result<Candidate> {
     unsafe {
         let props=hip.get::<unsafe extern "C" fn(*mut PropertiesR0600,i32)->i32>(b"hipGetDevicePropertiesR0600")?;
         let mut properties:PropertiesR0600=std::mem::zeroed();
@@ -172,10 +172,14 @@ fn query_device_info(hip: &Library, index: i32) -> Result<DeviceInfo> {
             b"hipGraphDestroy",
         ];
         let supports_graph = graph_symbols.iter().all(|s| hip.get::<*const c_void>(s).is_ok());
-        let (mut vram_free_bytes, mut vram_total_bytes) = (0usize, 0usize);
-        let info=hip.get::<MemInfo>(b"hipMemGetInfo")?;
-        hip_status("hipMemGetInfo",info(&mut vram_free_bytes, &mut vram_total_bytes))?;
-        Ok(DeviceInfo {
+        // Query by visible ordinal without creating a context on a skipped adapter.
+        // hipDeviceAttributeIntegrated = 16 in hip_runtime_api.h.
+        let mut flag = 0;
+        let integrated = (attribute(&mut flag, 16, index) == 0).then_some(flag != 0);
+        let total = hip.get::<unsafe extern "C" fn(*mut usize,i32)->i32>(b"hipDeviceTotalMem")?;
+        let mut vram_total_bytes = 0;
+        hip_status("hipDeviceTotalMem",total(&mut vram_total_bytes,index))?;
+        Ok(Candidate { integrated, info: DeviceInfo {
             device_index: index,
             name,
             major,
@@ -185,59 +189,145 @@ fn query_device_info(hip: &Library, index: i32) -> Result<DeviceInfo> {
             has_wmma: wave_size == 32 && Target::parse(&gcn_arch_name).is_ok_and(Target::wmma),
             gcn_arch_name,
             supports_graph,
-            vram_free_bytes,
+            vram_free_bytes: 0,
             vram_total_bytes,
-        })
+        }})
     }
 }
 
-/// Select the target RDNA3/4 GPU device, set it active via `hipSetDevice`, and return its capabilities.
-/// Respects `ROCM_DEVICE` (numeric index) when specified; otherwise prefers the first RDNA3/4 GPU
-/// (breaking ties toward the highest-VRAM / RX 7900 XTX device).
-pub(crate) fn select_rdna_device(hip: &Library) -> Result<DeviceInfo> {
+/// HIP already applies HIP_VISIBLE_DEVICES. Never map these indices back to physical ordinals.
+pub(crate) struct Candidate {
+    pub info: DeviceInfo,
+    pub integrated: Option<bool>,
+}
+
+pub(crate) struct Scan {
+    pub devices: Vec<Candidate>,
+    pub unreadable: Vec<i32>,
+    pub selected: std::result::Result<usize, String>,
+}
+
+pub(crate) const DEVICE_HINT: &str =
+    "Check HIP_VISIBLE_DEVICES (visible GPUs) and ROCM_DEVICE (zero-based visible index).";
+
+fn choose(devices: &[Candidate], requested: Option<&str>) -> std::result::Result<usize, String> {
+    if let Some(raw) = requested.filter(|s| !s.is_empty()) {
+        let index = raw.parse::<i32>().ok().filter(|n| *n >= 0)
+            .ok_or("ROCM_DEVICE must be a non-negative integer")?;
+        let pos = devices.iter().position(|d| d.info.device_index == index)
+            .ok_or_else(|| format!("ROCM_DEVICE={index} unavailable"))?;
+        return devices[pos].info.target().map(|_| pos)
+            .map_err(|_| format!("ROCM_DEVICE={index} unsupported ISA or wave size"));
+    }
+    devices.iter().enumerate().filter(|(_, d)| d.info.target().is_ok())
+        .max_by_key(|(_, d)| (d.integrated != Some(true), d.info.vram_total_bytes,
+                               std::cmp::Reverse(d.info.device_index)))
+        .map(|(i, _)| i).ok_or_else(|| "No supported Wave32 GPU".to_owned())
+}
+
+impl Scan {
+    pub fn status(&self, pos: usize) -> &'static str {
+        if self.selected.as_ref().ok() == Some(&pos) { "selected" }
+        else if self.devices[pos].info.target().is_err() { "unsupported" }
+        else { "skipped" }
+    }
+
+    fn summary(&self) -> String {
+        let mut lines = vec![];
+        for (pos, d) in self.devices.iter().enumerate() {
+            let i = &d.info;
+            lines.push(format!("#{} {} {} {} MiB {}{}", i.device_index, i.name, i.gcn_arch_name,
+                i.vram_total_bytes >> 20, self.status(pos), if d.integrated == Some(true) {" iGPU"} else {""}));
+        }
+        for i in &self.unreadable { lines.push(format!("#{i} query failed")); }
+        if lines.is_empty() { lines.push("none".into()); }
+        lines.join(", ")
+    }
+
+    fn position(&self) -> Result<usize> {
+        Ok(*self.selected.as_ref().map_err(|e| format!(
+            "{e}. Detected: {}. Supported: {}. {DEVICE_HINT}", self.summary(), TARGETS.join(", ")))?)
+    }
+
+    pub fn activate(&self, hip: &Library) -> Result<DeviceInfo> {
+        let pos = self.position()?;
+        let mut info = self.devices[pos].info.clone();
+        unsafe {
+            let set = hip.get::<unsafe extern "C" fn(i32)->i32>(b"hipSetDevice")?;
+            hip_status("hipSetDevice", set(info.device_index))?;
+            let mem = hip.get::<MemInfo>(b"hipMemGetInfo")?;
+            hip_status("hipMemGetInfo", mem(&mut info.vram_free_bytes, &mut info.vram_total_bytes))?;
+        }
+        Ok(info)
+    }
+}
+
+pub(crate) fn scan_devices(hip: &Library) -> Result<Scan> {
+    let mut count = 0;
     unsafe {
-        let count_fn = hip.get::<unsafe extern "C" fn(*mut i32) -> i32>(b"hipGetDeviceCount")?;
-        let set_device = hip.get::<unsafe extern "C" fn(i32) -> i32>(b"hipSetDevice")?;
-        let mut count = 0;
-        hip_status("hipGetDeviceCount", count_fn(&mut count))?;
-        if count <= 0 {
-            return Err("no HIP GPU devices found".into());
+        let get = hip.get::<unsafe extern "C" fn(*mut i32)->i32>(b"hipGetDeviceCount")?;
+        let status = get(&mut count);
+        // hipErrorNoDevice is also returned for an empty visibility mask.
+        if status == 100 { count = 0; } else { hip_status("hipGetDeviceCount", status)?; }
+    }
+    let mut devices = Vec::new();
+    let mut unreadable = Vec::new();
+    for index in 0..count {
+        match query_device_info(hip, index) {
+            Ok(d) => devices.push(d),
+            Err(_) => unreadable.push(index),
         }
-        if let Some(raw) = std::env::var("ROCM_DEVICE").ok().filter(|s| !s.is_empty()) {
-            let index: i32 = raw.parse().map_err(|_| "ROCM_DEVICE must be a non-negative integer")?;
-            if !(0..count).contains(&index) {
-                return Err(format!("ROCM_DEVICE={index} out of range (0..{count})").into());
+    }
+    let requested = std::env::var_os("ROCM_DEVICE").map(|s| s.to_string_lossy().into_owned());
+    let selected = choose(&devices, requested.as_deref());
+    Ok(Scan { devices, unreadable, selected })
+}
+
+pub(crate) fn select_rdna_device(hip: &Library) -> Result<DeviceInfo> {
+    let scan = scan_devices(hip)?;
+    let info = scan.activate(hip)?;
+    eprintln!("HIP devices: {}", scan.summary());
+    Ok(info)
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+    fn card(index:i32, arch:&str, mib:usize, integrated:bool) -> Candidate {
+        Candidate { integrated:Some(integrated), info: DeviceInfo {
+            name: if integrated {"AMD Radeon Graphics"} else {"RX 7800 XT"}.into(),
+            device_index:index, gcn_arch_name:arch.into(), major:11, minor:0, wave_size:32,
+            has_dp4a:true, has_wmma:true, supports_graph:true, vram_free_bytes:0,
+            vram_total_bytes:mib<<20,
+        }}
+    }
+    #[test]
+    fn mixed_visible_indices_and_preference() {
+        let d=[card(0,"gfx1036",512,true),card(1,"gfx1101",16384,false)];
+        assert_eq!(choose(&d,None),Ok(1));
+        assert!(choose(&d,Some("0")).unwrap_err().contains("ROCM_DEVICE=0"));
+        assert!(choose(&d,Some("2")).is_err());
+        assert!(choose(&d,Some("private-host")).unwrap_err().find("private-host").is_none());
+        assert!(choose(&[],None).is_err());
+    }
+    #[test]
+    fn unsupported_inventory_and_explicit_error() {
+        let devices=vec![card(0,"gfx1036",512,true)];
+        for request in [None,Some("0")] {
+            let scan=Scan{selected:choose(&devices,request),devices:vec![card(0,"gfx1036",512,true)],unreadable:vec![]};
+            let message=scan.position().unwrap_err().to_string();
+            for label in ["#0","AMD Radeon Graphics","gfx1036","512 MiB","HIP_VISIBLE_DEVICES","ROCM_DEVICE"].into_iter().chain(TARGETS) {
+                assert!(message.contains(label));
             }
-            hip_status("hipSetDevice", set_device(index))?;
-            let info=query_device_info(hip,index)?;
-            info.target()?;
-            return Ok(info);
         }
-        let mut unsupported=Vec::new();
-        let mut best: Option<DeviceInfo> = None;
-        for index in 0..count {
-            hip_status("hipSetDevice", set_device(index))?;
-            let info = query_device_info(hip, index)?;
-            if let Err(e)=info.target() {
-                unsupported.push(e.to_string());
-                continue;
-            }
-            let replace = match &best {
-                None => true,
-                Some(cur) => {
-                    info.vram_total_bytes > cur.vram_total_bytes
-                        || (info.vram_total_bytes == cur.vram_total_bytes
-                            && info.name.contains("RX 7900 XTX")
-                            && !cur.name.contains("RX 7900 XTX"))
-                }
-            };
-            if replace {
-                best = Some(info);
-            }
-        }
-        let chosen = best.ok_or_else(||unsupported.join("; "))?;
-        hip_status("hipSetDevice", set_device(chosen.device_index))?;
-        Ok(chosen)
+    }
+    #[test]
+    fn discrete_then_memory_then_lowest_visible_index() {
+        let d=[card(0,"gfx1101",32768,true),card(1,"gfx1102",8192,false),
+               card(2,"gfx1201",16384,false),card(3,"gfx1100",16384,false)];
+        assert_eq!(choose(&d,None),Ok(2));
+        assert_eq!(choose(&d,Some("1")),Ok(1));
+        assert_eq!(choose(&d,Some("0")),Ok(0));
     }
 }
 

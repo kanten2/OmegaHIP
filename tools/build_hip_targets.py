@@ -51,7 +51,7 @@ def build(name):
     if args.verify:
         return {a:inspect(dest/f"{name}-{a}.co",a) for a in TARGETS}
     flags = ["-D"+d for d in defines]
-    if not src.startswith("qwen") and src not in ("dflash","expert_gate_tile4","expand_expert_rows"):
+    if (not src.startswith("qwen") or src == "qwen35_embed_q3k") and src not in ("dflash","expert_gate_tile4","expand_expert_rows"):
         flags += ["-ffp-contract=off","-fno-unsafe-math-optimizations"]
     with tempfile.TemporaryDirectory(dir="target") as tmp:
         bundle = Path(tmp)/"hip.bundle"

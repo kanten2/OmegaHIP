@@ -1,40 +1,38 @@
+# OmegaHIP v0.1.3 for Windows x64
+
+Qwen4-35B-A3B の `UD-IQ4_XS` と `UD-IQ3_XXS` を分割 GGUF のまま使えます。同じ量子化の 2 ファイルを揃えてください。推論は外部 BLAS ライブラリを使わず、HIP で実行します。
+
 ## 主な変更
 
-- VRAM 自動判定、モデル未登録時の導入ガイド、再スキャン、英日 UI のタブ間同期を追加しました。
-- Qwen 4 機種で OpenAI 互換の関数呼び出しに対応しました。JSON と SSE で思考とツール履歴を扱えます。関数の検証と実行はクライアント側で行います。必須指定・関数名指定・Inkling のツール利用は HTTP 400 です。
-- 起動区間ログに加え、doctor と bench または内蔵 UI から診断と簡易ベンチマークを利用できます。
+- RX 7900 XTX の Qwen4 では、温度 0 のとき Adaptive MTP が検証幅を 2・3・4 から選び、採算が合わない場合は通常生成に戻ります。MTP を止めるには起動前に `QWEN4_MTP=0` を設定します。
+- Prefill は標準精度が既定です。長文を速く処理したい場合は PowerShell で `$env:QWEN4_PREFILL_FAST_WMMA="1"` を設定し、再起動してください。丸めの違いで回答が変わる場合があります。`"0"` で標準に戻ります。
+- 温度が正で `0 < top_p < 1` のときは幅 2 の投機生成が可能です。全語彙の確率を集計し、候補を確定できない場合は全 logits を読み戻します。`top_p=1` は通常生成です。`QWEN4_MTP_SAMPLE=0` でサンプリング時の投機を停止できます。方式が異なると同一シードでも回答が変わります。
+- Qwen3.8-27B と Qwen3.5-27B Q3_K_M の長文入力を高速化しました。後者は 16 GiB 制限シミュレーションで確認した追加候補です。軽量モデルから始める場合は Qwen3.5-9B Q4_K_M を推奨します。
+- 非対応 GPU を自動でスキップします。選択した GPU とドライバは `omega-hip.exe doctor --report` で確認できます。実機での総合検証は RX 7900 XTX（24 GiB）のみです。RDNA4 を含む他機種は実験的対応です。
 
-## RX 7900 XTX の測定結果
+## RX 7900 XTX での Qwen4-35B-A3B UD-IQ4_XS
 
-OS キャッシュ維持時の全 12 方向の切替中央値は 3.689〜4.556 秒でした。Qwen4 の greedy 生成では内蔵 MTP により 452 トークンの Decode 合計が 4.185 秒から 3.401 秒に短縮しました。Qwen4 と Qwen3.8 の長文処理も改善しました。
+|入力 → 生成|指標（token/s）|OmegaHIP 標準|高速設定|Strata 0.1.76¹|llama.cpp b13435¹|
+|---|---|---:|---:|---:|---:|
+|36 → 64|Decode (MTP off)|102.9|—|93.1|104.9|
+|36 → 64|Decode|233.0|—|151.7|105.1|
+|53 → 512|Decode|154.1|—|155.9|106.6|
+|3,612 → 64|Prefill / Decode|1,167.2 / 146.1|2,240.6 / 127.1|2,036.2 / 160.5|1,659.5 / 102.9|
+|14,784 → 64|Prefill / Decode|1,116.6 / 108.3|2,243.1 / 118.7|2,434.7 / 154.2|2,674.5 / 97.5|
+|29,974 → 64|Prefill / Decode|—|2,203.6 / 127.6|2,507.2 / 149.4|2,681.3 / 92.1|
 
-## 初回起動
+Windows x64、FP16 KV、空キャッシュ、温度 0、思考オフ。コンテキストは 4K・16K・32K。OmegaHIP は MTP オフの行を除き Adaptive MTP を使用しました。4K は各設定 2 走平均、MTP オフと 16K・32K は単発です。掲載した長文の埋め込み番号はすべて正答しました。32K の標準設定は GPU 競合で全 6 走を除外しました。高速設定は回答が変わり得るため別列にしています。
 
-[公式リリース](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.2) から Windows ZIP と同名の .zip.sha256 を保存します。展開前に両方を置いたフォルダーで PowerShell を開き、次の 1 行を実行してください。ハッシュだけでは発行元を証明できません。入手元を信頼でき、**True** と表示された場合だけ進みます。
+¹ 同じ量子化・入力長の過去記録です。オフの行を除き Strata は MTP 幅 4、llama.cpp は MTP オンです。今回の配布版との交互計測は行っていません。両参照の Decode は先頭トークンを含み、OmegaHIP は除きます。順位付けには使えません。
+
+ツールを使う場合は必要な呼び出しが揃っているか確認してください。IQ4_XS の試験では 2 都市の天気を尋ねるだけだと東京のみ、2 件の並列呼び出しを明示すると JSON・SSE ともに東京とパリの 2 件が返りました。
+
+## 導入と更新
+
+[配布ページ](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.3) から `omega-hip-v0.1.3-windows-x64.zip` と `.sha256` を取得し、同じフォルダーで次の PowerShell コマンドを実行します。`True` 以外の場合は中止してください。
 
 ~~~powershell
-$z='omega-hip-v0.1.2-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
+$z='omega-hip-v0.1.3-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
 ~~~
 
-実行ファイルは未署名です。SmartScreen が未認識のアプリと表示した場合はファイル名と入手元を再確認してから **詳細情報 → 実行** を選びます。エラー、管理ポリシーによる禁止、脅威の検出時は中止してください。保護機能は無効にしません。
-
-新しいフォルダーへ展開します。Radeon ドライバーと Visual C++ x64 ランタイムを用意し、`.\omega-hip.exe setup --dry-run` で確認後、`.\omega-hip.exe setup --apply` で導入します。ローカル HIP を優先し、不足時は AMD 公式 wheel から検証済み 3 DLL を抽出し、管理下の 6 DLL も取得できます。`models/` に GGUF を置き、`.\omega-hip.exe doctor` で確認後、`start-webui.bat` を開きます。
-
-実機確認は RX 7900 XTX 24 GiB のみです。Qwen3.5-9B Q4_K_M の 8／12／16 GiB は容量制限による試験で、各容量の物理 GPU と RDNA4 は未検証です。モデルとランタイム DLL は別途必要です。
-
-## 過去の開発資料
-
-<details>
-<summary>旧版の参考画像</summary>
-
-![chat](../../docs/images/chat-ja.png)
-
-![overview](../../docs/images/overview-ja.png)
-
-![switch](../../docs/images/switch-ja.png)
-
-![prefill](../../docs/images/prefill-ja.png)
-
-![decode](../../docs/images/decode-ja.png)
-
-</details>
+新しいフォルダーへ展開します。実行ファイルは未署名です。SmartScreen が表示された場合は、配布元とハッシュを確認したうえで「詳細情報」→「実行」を選びます。`.\omega-hip.exe setup --dry-run` で内容を確認し、`.\omega-hip.exe setup --apply` で導入、`.\omega-hip.exe doctor` で診断します。GGUF を `models/` に置き、`start-webui.bat` を起動します。動作確認までは旧環境を残してください。ZIP にモデルとランタイム DLL は含まれません。

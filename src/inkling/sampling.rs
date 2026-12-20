@@ -116,6 +116,18 @@ impl Sampler {
             return best;
         }
         let max = f64::from(logits[best]);
+        let (candidates, mass) = self.nucleus(logits, max);
+        let mut draw = u * mass;
+        for (id, weight) in candidates {
+            if draw < weight {
+                return id;
+            }
+            draw -= weight;
+        }
+        best
+    }
+
+    fn nucleus(&self, logits: &[f32], max: f64) -> (Vec<(usize, f64)>, f64) {
         let mut candidates: Vec<_> = logits.iter().enumerate().map(|(id, &score)| {
             (id, ((f64::from(score) - max) / self.temperature).exp())
         }).collect();
@@ -132,13 +144,168 @@ impl Sampler {
                 }
             }
         }
-        let mut draw = u * mass;
-        for (id, weight) in candidates {
-            if draw < weight {
+        (candidates, mass)
+    }
+
+    pub(crate) fn use_nucleus(&self) -> bool { self.top_p > 0. && self.top_p < 1. && self.qwen_gpu }
+    pub(crate) fn temperature(&self) -> f64 { self.temperature }
+
+    /// d2_gpu_sample_pass1 returns 128 FP64 masses covering the entire
+    /// vocabulary and the best eight (score, id) pairs from each block.
+    /// A missing ninth token can never outrank that block's eighth. If the
+    /// cutoff touches that bound or a rounding boundary, use full logits.
+    pub(crate) fn certified_nucleus(&self, data: &[u8], vocab: usize)
+        -> super::Result<Option<Vec<(usize, f64)>>> {
+        if self.top_p >= 1.0 || data.len() != 1024 + 8192 + 4 { return Ok(None); }
+        let total = data[..1024].chunks_exact(8)
+            .map(|b| f64::from_le_bytes(b.try_into().unwrap())).sum::<f64>();
+        let max = f32::from_le_bytes(data[9216..].try_into()?);
+        if !total.is_finite() || total < 1.0 || !max.is_finite() { return Ok(None); }
+        let mut floor = f32::NEG_INFINITY;
+        let mut pairs = Vec::with_capacity(1024);
+        for (i, entry) in data[1024..9216].chunks_exact(8).enumerate() {
+            let value = f32::from_le_bytes(entry[..4].try_into()?);
+            let id = u32::from_le_bytes(entry[4..].try_into()?) as usize;
+            if !value.is_finite() || id >= vocab { return Ok(None); }
+            if i % 8 == 7 { floor = floor.max(value); }
+            pairs.push((id, value));
+        }
+        pairs.retain(|&(_, v)| v > floor);
+        pairs.sort_unstable_by(|a,b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let guard = (vocab as f64 + 1.0) * 8.0 * f64::EPSILON * total;
+        let cutoff = total * self.top_p;
+        let mut prefix = 0.0;
+        let mut result = Vec::new();
+        for (id, value) in pairs {
+            let weight = ((f64::from(value) - f64::from(max)) / self.temperature).exp();
+            prefix += weight;
+            result.push((id, weight));
+            if prefix >= cutoff - guard {
+                if prefix <= cutoff + guard { return Ok(None); }
+                for (_, w) in &mut result { *w /= prefix; }
+                return Ok(Some(result));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn speculative_verify_dists(
+        &mut self,
+        draft_dist: &[(usize, f64)],
+        draft_id: usize,
+        target0: &[(usize, f64)],
+        target1: &[(usize, f64)],
+    ) -> (u32, Option<u32>) {
+        let q_x = draft_dist.iter().find(|&&(id, _)| id == draft_id).map_or(0.0, |&(_, p)| p);
+        let p_x = target0.iter().find(|&&(id, _)| id == draft_id).map_or(0.0, |&(_, p)| p);
+        let u = self.uniform();
+        if q_x > 0.0 && u * q_x < p_x {
+            let bonus = self.sample_sparse(target1);
+            return (draft_id as u32, Some(bonus as u32));
+        }
+        // The full-distribution fallback can contain the entire vocabulary.
+        // Avoid a quadratic scan when the proposal is rejected.
+        let mut weights = vec![0.; draft_dist.iter().map(|x| x.0 + 1).max().unwrap_or(0)];
+        for &(id, q) in draft_dist { weights[id] = q; }
+        let mut residual: Vec<(usize, f64)> = Vec::with_capacity(target0.len());
+        let mut r_mass = 0.0;
+        for &(id, p) in target0 {
+            let q = weights.get(id).copied().unwrap_or(0.0);
+            let diff = p - q;
+            if diff > 0.0 {
+                r_mass += diff;
+                residual.push((id, diff));
+            }
+        }
+        let picked = if r_mass > 0.0 {
+            let inv = 1.0 / r_mass;
+            for (_, w) in &mut residual { *w *= inv; }
+            self.sample_sparse(&residual)
+        } else {
+            self.sample_sparse(target0)
+        };
+        (picked as u32, None)
+    }
+
+    /// Use exactly the same vocabulary, normalization and tie order as ordinary sampling.
+    pub(crate) fn full_distribution(&self, bytes: &[u8]) -> super::Result<Vec<(usize, f64)>> {
+        let mut scores = Vec::with_capacity(bytes.len()/4);
+        for b in bytes.chunks_exact(4) {
+            let score = f32::from_le_bytes(b.try_into()?);
+            if !score.is_finite() { return Err("nonfinite logit".into()); }
+            scores.push(score);
+        }
+        if scores.is_empty() || bytes.len()%4 != 0 { return Err("invalid logits".into()); }
+        let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let (mut pairs, mass) = self.nucleus(&scores, f64::from(max));
+        for (_, w) in &mut pairs { *w /= mass; }
+        Ok(pairs)
+    }
+
+    pub(crate) fn sample_sparse(&mut self, dist: &[(usize, f64)]) -> usize {
+        let mut draw = self.uniform();
+        for &(id, p) in dist {
+            if draw < p {
                 return id;
             }
-            draw -= weight;
+            draw -= p;
         }
-        best
+        dist.last().map_or(0, |&(id, _)| id)
     }
+
+
+}
+
+#[cfg(test)]
+#[test]
+fn speculative_sampling_preserves_exact_target_distribution() {
+    let mut s = Sampler::new(0.8, 0.95, Some(12345));
+    let draft_logits: [f32; 4] = [2.0, 1.0, 0.5, -1.0];
+    let target_logits: [f32; 4] = [1.5, 2.2, 0.2, 0.8];
+    let to_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    let db = to_bytes(&draft_logits);
+    let tb = to_bytes(&target_logits);
+    let q = s.full_distribution(&db).unwrap();
+    let p = s.full_distribution(&tb).unwrap();
+    let mut counts = [0usize; 4];
+    let trials = 40_000;
+    for _ in 0..trials {
+        let did = s.sample_sparse(&q);
+        let (tok0, _) = s.speculative_verify_dists(&q, did, &p, &p);
+        counts[tok0 as usize] += 1;
+    }
+    for &(id, expected) in &p {
+        let observed = counts[id] as f64 / trials as f64;
+        assert!((observed - expected).abs() < 0.015, "id={id} obs={observed} exp={expected}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn speculative_nucleus_requires_a_proven_cutoff() {
+    let vocab = 248_320;
+    let sampler = Sampler::new(0.7, 0.95, Some(1));
+    let mut data = vec![0u8; 9220];
+    let mut raw = (-7.7f32).to_le_bytes().repeat(vocab);
+    raw[..4].copy_from_slice(&0f32.to_le_bytes());
+    for i in 0..1024u32 {
+        let offset = 1024 + i as usize * 8;
+        data[offset..offset+4].copy_from_slice(if i == 0 { &raw[..4] } else { &raw[4..8] });
+        data[offset+4..offset+8].copy_from_slice(&i.to_le_bytes());
+    }
+    // The tail beyond 10 temperatures can contain most of the mass.
+    let mass = 1.0 + (vocab-1) as f64 * (f64::from(-7.7f32)/0.7).exp();
+    data[..8].copy_from_slice(&mass.to_le_bytes());
+    assert!(sampler.certified_nucleus(&data, vocab).unwrap().is_none());
+    let p = sampler.full_distribution(&raw).unwrap();
+    assert_eq!(p.len(), 232_911);
+    assert!((p[0].1 - 0.20449922).abs() < 1e-7);
+    let flat = Sampler::new(1., 1., Some(1));
+    assert!(flat.certified_nucleus(&data, vocab).unwrap().is_none());
+    assert!(flat.full_distribution(&[0., -40.].map(f32::to_le_bytes).concat()).unwrap()[1].1 > 0.);
+    data[1032..1036].copy_from_slice(&0f32.to_le_bytes());
+    data[..8].copy_from_slice(&2f64.to_le_bytes());
+    assert!(Sampler::new(1.,0.5,None).certified_nucleus(&data,vocab).unwrap().is_none());
+    let fast = sampler.certified_nucleus(&data,vocab).unwrap().unwrap();
+    assert_eq!(fast, sampler.full_distribution(&[0f32,0.,-40.].map(f32::to_le_bytes).concat()).unwrap());
 }

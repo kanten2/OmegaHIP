@@ -1,14 +1,24 @@
+// Compile the same QSA logic twice. Statically bound calls keep the original ABI.
+#ifdef Q4_GRAPH_QSA
+#define Q4_QSA(name) graph_##name
+#define Q4_START const int* position
+#define Q4_POS (*position)
+#else
+#define Q4_QSA(name) name
+#define Q4_START int start
+#define Q4_POS start
+#endif
 // Qwen4 QSA, single sequence. Each completed group of four owns a
 // separate pooled key. Keep raw F16 keys so a prefix can end mid-group.
-extern "C" __global__ void qsa_store(const float *k, __half *raw, int start) {
+extern "C" __global__ void Q4_QSA(qsa_store)(const float *k, __half *raw, Q4_START) {
     int i=128*blockIdx.x+threadIdx.x;
-    raw[start*128+i]=__float2half(k[i]);
+    raw[Q4_POS*128+i]=__float2half(k[i]);
 }
 
-extern "C" __global__ void qsa_norm(float *q, const __half *raw, __half *pool,
-        const float *qw, const float *kw, int start, float eps, float base) {
+extern "C" __global__ void Q4_QSA(qsa_norm)(float *q, const __half *raw, __half *pool,
+        const float *qw, const float *kw, Q4_START, float eps, float base) {
     __shared__ float v[128];
-    int p=start+blockIdx.y, h=blockIdx.x, d=threadIdx.x;
+    int p=Q4_POS+blockIdx.y, h=blockIdx.x, d=threadIdx.x;
     bool key=gridDim.x==1 || h==4;
     if(key && (p&3)!=3) return;
     float *query=q+(blockIdx.y*4+h)*128;
@@ -43,9 +53,9 @@ extern "C" __global__ void qsa_norm(float *q, const __half *raw, __half *pool,
     else query[d]=out;
 }
 
-extern "C" __global__ void qsa_score(const float *q,const __half *pool,float *score,int start){
+extern "C" __global__ void Q4_QSA(qsa_score)(const float *q,const __half *pool,float *score,Q4_START){
     int t=blockIdx.y,b=blockIdx.x*4+threadIdx.x/32,l=threadIdx.x&31;
-    if(b>=(start+t+1)/4) return;
+    if(b>=(Q4_POS+t+1)/4) return;
     float total=0;
     for(int h=0;h<4;h++){
         float dot=0;
@@ -59,10 +69,10 @@ extern "C" __global__ void qsa_score(const float *q,const __half *pool,float *sc
 // HIP ggml top-k uses a bitonic network through 1024 padded columns.
 // Equal scores do not swap. At 1024 real pools the extra sentinel
 // forces the radix path, whose ties prefer the lower column.
-extern "C" __global__ void qsa_select(const float *scores,int *keep,int start){
+extern "C" __global__ void Q4_QSA(qsa_select)(const float *scores,int *keep,Q4_START){
     __shared__ float s[1024];
     __shared__ int order[1024];
-    int t=blockIdx.x,i=threadIdx.x,n=(start+t+1)/4;
+    int t=blockIdx.x,i=threadIdx.x,n=(Q4_POS+t+1)/4;
     if(n<=512) return;
     int cols=((n+64)/64)*64;
     s[i]=i<n?scores[t*1024+i]:-INFINITY;
@@ -87,8 +97,563 @@ extern "C" __global__ void qsa_select(const float *scores,int *keep,int start){
     if(i<512) keep[order[i]]=1;
 }
 
-extern "C" __global__ void qsa_mask(float *buf,const int *keep,int start,int capacity){
-    int t=blockIdx.z,n=(start+t+1)/4,i=blockIdx.x*blockDim.x+threadIdx.x;
+extern "C" __global__ void Q4_QSA(qsa_mask)(float *buf,const int *keep,Q4_START,int capacity){
+    int t=blockIdx.z,n=(Q4_POS+t+1)/4,i=blockIdx.x*blockDim.x+threadIdx.x;
     if(n>512 && i<4*n && !keep[t*1024+i/4])
         buf[(t*gridDim.y+blockIdx.y)*capacity+i]=-INFINITY;
 }
+
+#undef Q4_QSA
+#undef Q4_START
+#undef Q4_POS
+
+#ifndef Q4_GRAPH_QSA
+// Parameterized-stride QSA scoring and O(n) Radix Top-512 selection for 4K..32K contexts.
+// Outputs compact_idx[t * 512 + 0..511] in strictly ascending pool order with lower-index tie-breaking.
+__device__ static __forceinline__ uint32_t qsa_float_to_ordered(float f) {
+    uint32_t u = __float_as_uint(f);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+extern "C" __global__ __launch_bounds__(128) void qsa_score_stride(
+        const float* __restrict__ q, const __half* __restrict__ pool,
+        float* __restrict__ score, int start, int max_pools) {
+    const int t = blockIdx.y;
+    const int b = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int l = threadIdx.x & 31;
+    if (b >= (start + t + 1) / 4) return;
+    float total = 0.f;
+    for (int h = 0; h < 4; ++h) {
+        float dot = 0.f;
+        for (int j = 4 * l; j < 4 * l + 4; ++j)
+            dot = fmaf(q[(4 * t + h) * 128 + j], __half2float(pool[b * 128 + j]), dot);
+        total = fmaf(fmaxf(wave_reduce_sum(dot), 0.f), 1.f / sqrtf(128.f), total);
+    }
+    if (!l) score[size_t(t) * max_pools + b] = total;
+}
+
+extern "C" __global__ __launch_bounds__(256) void qsa_select_compact(
+        const float* __restrict__ scores, int* __restrict__ compact_idx,
+        int start, int max_pools) {
+    __shared__ uint32_t hist[8][256];
+    __shared__ uint32_t bits[1024];
+    __shared__ uint32_t tie_bits[1024];
+    __shared__ uint32_t word_off[1024];
+    __shared__ uint32_t s_prefix;
+    __shared__ uint32_t s_mask;
+    __shared__ int s_rem;
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int n = (start + t + 1) / 4;
+    if (n <= 512) return;
+    const int words = (n + 31) >> 5;
+    const float* row = scores + size_t(t) * max_pools;
+    if (!tid) { s_prefix = 0u; s_mask = 0u; s_rem = 512; }
+    for (int w = tid; w < words; w += 256) {
+        bits[w] = 0u;
+        tie_bits[w] = 0u;
+    }
+    __syncthreads();
+
+    // 4-pass 8-bit MSB radix select (exact 32-bit IEEE-754 order) with per-wave histograms.
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) hist[w][tid] = 0u;
+        __syncthreads();
+        const uint32_t prefix = s_prefix;
+        const uint32_t mask = s_mask;
+        for (int b = tid; b < n; b += 256) {
+            const uint32_t key = qsa_float_to_ordered(row[b]);
+            if ((key & mask) == prefix) {
+                atomicAdd(&hist[wave][(key >> shift) & 255u], 1u);
+            }
+        }
+        __syncthreads();
+        uint32_t bin_sum = 0u;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) bin_sum += hist[w][tid];
+        hist[0][tid] = bin_sum;
+        __syncthreads();
+        if (!tid) {
+            int rem = s_rem;
+            int bin = 255;
+            for (; bin > 0; --bin) {
+                const int c = int(hist[0][bin]);
+                if (c >= rem) break;
+                rem -= c;
+            }
+            s_rem = rem;
+            s_prefix = prefix | (uint32_t(bin) << shift);
+            s_mask = mask | (255u << shift);
+        }
+        __syncthreads();
+    }
+
+    const uint32_t thresh = s_prefix;
+    const int tie_need = s_rem;
+    for (int b = tid; b < n; b += 256) {
+        const uint32_t key = qsa_float_to_ordered(row[b]);
+        if (key > thresh) {
+            atomicOr(&bits[b >> 5], 1u << (b & 31));
+        } else if (tie_need > 0 && key == thresh) {
+            atomicOr(&tie_bits[b >> 5], 1u << (b & 31));
+        }
+    }
+    __syncthreads();
+    if (!tid && tie_need > 0) {
+        int rem = tie_need;
+        for (int w = 0; w < words && rem > 0; ++w) {
+            uint32_t m = tie_bits[w];
+            if (!m) continue;
+            const int c = __popc(m);
+            if (c <= rem) {
+                bits[w] |= m;
+                rem -= c;
+            } else {
+                while (rem > 0 && m) {
+                    const uint32_t lsb = m & (~m + 1u);
+                    bits[w] |= lsb;
+                    m ^= lsb;
+                    --rem;
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    // Prefix sum over up to 1024 bitset words (covers up to 32768 pools = 131072 tokens).
+    for (int w = tid; w < words; w += 256) word_off[w] = __popc(bits[w]);
+    __syncthreads();
+    if (!tid) {
+        uint32_t acc = 0u;
+        for (int w = 0; w < words; ++w) {
+            const uint32_t c = word_off[w];
+            word_off[w] = acc;
+            acc += c;
+        }
+    }
+    __syncthreads();
+    int* out = compact_idx + size_t(t) * 512;
+    for (int w = tid; w < words; w += 256) {
+        uint32_t m = bits[w];
+        uint32_t dst = word_off[w];
+        while (m) {
+            const int bit = __ffs(m) - 1;
+            out[dst++] = (w << 5) + bit;
+            m &= (m - 1u);
+        }
+    }
+}
+
+__device__ static __forceinline__ int qsa_compact_key(
+        int idx, int n, const int* __restrict__ compact_row) {
+    if (n <= 2051) return idx;
+    return idx < 2048 ? (compact_row[idx >> 2] * 4 + (idx & 3)) : ((n & ~3) + (idx - 2048));
+}
+
+// Compact Sparse GQA: 4 query heads share each K/V load; score buffer stride is fixed at 2056 floats.
+// Launch with gridDim.y = heads / 4 (4 for Qwen4 heads=16, kv_heads=2).
+extern "C" __global__ __launch_bounds__(128) void qsa_gqa_scores_compact(
+        const float* __restrict__ q, const __half* __restrict__ k,
+        const int* __restrict__ pos, float* __restrict__ scores,
+        const int* __restrict__ compact_idx, int kv_heads, int dim, float scale) {
+    const int tok = blockIdx.z;
+    const int h0 = blockIdx.y * 4;
+    const int heads = gridDim.y * 4;
+    const int n = pos[tok] + 1;
+    const int active = n <= 2051 ? n : (2048 + (n & 3));
+    const int first = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (first >= active) return;
+    const int lane = threadIdx.x & 31;
+    const int kv = h0 / (heads / kv_heads);
+    const int gh0 = tok * heads + h0;
+    const int* crow = compact_idx + size_t(tok) * 512;
+    const float2* q2 = reinterpret_cast<const float2*>(q);
+    float2 query[4][4];
+    #pragma unroll
+    for (int hh = 0; hh < 4; ++hh) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i)
+            query[hh][i] = q2[size_t(gh0 + hh) * 128 + i * 32 + lane];
+    }
+    for (int idx = first; idx < active; idx += gridDim.x * 4) {
+        const int kp = qsa_compact_key(idx, n, crow);
+        const __half2* kp_ptr = reinterpret_cast<const __half2*>(k) + (size_t(kp) * kv_heads + kv) * 128;
+        float2 kv2[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) kv2[i] = __half22float2(kp_ptr[i * 32 + lane]);
+        #pragma unroll
+        for (int hh = 0; hh < 4; ++hh) {
+            float v[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i)
+                v[i] = fmaf(query[hh][i].y, kv2[i].y, query[hh][i].x * kv2[i].x);
+            #pragma unroll
+            for (int delta = 16; delta; delta >>= 1) {
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) v[i] += __shfl_xor(v[i], delta, 32);
+            }
+            if (!lane) scores[size_t(gh0 + hh) * 2056 + idx] = ((v[0] + v[2]) + (v[1] + v[3])) * scale;
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256) void qsa_gqa_probs_compact(
+        float* __restrict__ buf, const int* __restrict__ pos) {
+    __shared__ float shared[32];
+    const int tok = blockIdx.z;
+    const int h = blockIdx.x;
+    const int heads = gridDim.x;
+    const int d = threadIdx.x;
+    const int lane = d & 31;
+    const int n = pos[tok] + 1;
+    const int active = n <= 2051 ? n : (2048 + (n & 3));
+    float* scores = buf + size_t(tok * heads + h) * 2056;
+    float peak = -INFINITY;
+    for (int i = d; i < active; i += 256) peak = fmaxf(peak, scores[i]);
+    for (int mask = 16; mask; mask >>= 1) peak = fmaxf(peak, __shfl_xor(peak, mask, 32));
+    if (!lane) shared[d >> 5] = peak;
+    __syncthreads();
+    peak = lane < 8 ? shared[lane] : -INFINITY;
+    for (int mask = 16; mask; mask >>= 1) peak = fmaxf(peak, __shfl_xor(peak, mask, 32));
+    __syncthreads();
+
+    float sum = 0.f;
+    for (int i = d; i < active; i += 256) {
+        const float e = expf(scores[i] - peak);
+        scores[i] = e;
+        sum += e;
+    }
+    sum = wave_reduce_sum(sum);
+    if (!lane) shared[d >> 5] = sum;
+    __syncthreads();
+    const float inv = 1.f / wave_reduce_sum(lane < 8 ? shared[lane] : 0.f);
+    for (int i = d; i < active; i += 256) scores[i] *= inv;
+}
+
+extern "C" __global__ __launch_bounds__(256) void qsa_gqa_values_compact(
+        const float* __restrict__ probs, const float* __restrict__ gate,
+        const __half* __restrict__ v, const int* __restrict__ pos,
+        const int* __restrict__ compact_idx, Q8ActBlock* __restrict__ output,
+        int kv_heads, int dim) {
+    __shared__ float row[32];
+    const int tok = blockIdx.z;
+    const int h0 = blockIdx.y * 4;
+    const int heads = gridDim.y * 4;
+    const int d = threadIdx.x;
+    const int lane = d & 31;
+    const int j = 4 * (d >> 5);
+    const int first = blockIdx.x * 32 + j;
+    const int kv = h0 / (heads / kv_heads);
+    const int gh0 = tok * heads + h0;
+    const int n = pos[tok] + 1;
+    const int active = n <= 2051 ? n : (2048 + (n & 3));
+    const float* p0 = probs + size_t(gh0) * 2056;
+    const int* crow = compact_idx + size_t(tok) * 512;
+    float acc[4][4];
+    #pragma unroll
+    for (int hh = 0; hh < 4; ++hh)
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) acc[hh][r] = 0.f;
+    for (int idx = lane; idx < active; idx += 32) {
+        const int kp = qsa_compact_key(idx, n, crow);
+        const __half2* vp2 = reinterpret_cast<const __half2*>(v + (size_t(kp) * kv_heads + kv) * dim + first);
+        const float2 v01 = __half22float2(vp2[0]);
+        const float2 v23 = __half22float2(vp2[1]);
+        #pragma unroll
+        for (int hh = 0; hh < 4; ++hh) {
+            const float prob = p0[size_t(hh) * 2056 + idx];
+            acc[hh][0] = fmaf(prob, v01.x, acc[hh][0]);
+            acc[hh][1] = fmaf(prob, v01.y, acc[hh][1]);
+            acc[hh][2] = fmaf(prob, v23.x, acc[hh][2]);
+            acc[hh][3] = fmaf(prob, v23.y, acc[hh][3]);
+        }
+    }
+    #pragma unroll
+    for (int hh = 0; hh < 4; ++hh) {
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const float s = wave_reduce_sum(acc[hh][r]);
+            if (!lane) row[j + r] = s * sigmoid_f32(gate[size_t(gh0 + hh) * dim + first + r]);
+        }
+        __syncthreads();
+        pack_gqa_head(row, output, size_t(gh0 + hh) * gridDim.x + blockIdx.x, d, 32);
+        __syncthreads();
+    }
+}
+
+#if defined(__gfx1100__)
+using QsaFrag = _Float16 __attribute__((ext_vector_type(16)));
+using QsaAcc = float __attribute__((ext_vector_type(8)));
+
+// Phase C: RDNA3 FP16 WMMA 8-head KV-sharing compact GQA scores.
+// Grid: (ceil(min(pos+m,2051)/64), kv_heads=2, z=m), Block: 128 (4 waves x 16 keys).
+extern "C" __global__ __launch_bounds__(128) void qsa_gqa_scores_wmma(
+        const float* __restrict__ q, const __half* __restrict__ k,
+        const int* __restrict__ pos, float* __restrict__ scores,
+        const int* __restrict__ compact_idx, int kv_heads, int dim, float scale) {
+    const int tok = blockIdx.z;
+    const int kv = blockIdx.y;
+    const int h0 = kv * 8;
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r = lane & 15;
+    const int n = pos[tok] + 1;
+    const int active = n <= 2051 ? n : (2048 + (n & 3));
+    const int base = (blockIdx.x * 4 + wave) * 16;
+    if (base >= active) return;
+    const int* crow = compact_idx + size_t(tok) * 512;
+    const int kp = (base + r < active) ? qsa_compact_key(base + r, n, crow) : -1;
+    const float* qrow = (r < 8) ? (q + size_t(tok * 16 + h0 + r) * 256) : nullptr;
+    const __half* krow = (kp >= 0) ? (k + (size_t(kp) * kv_heads + kv) * 256) : nullptr;
+    QsaAcc acc = {};
+    for (int d0 = 0; d0 < 256; d0 += 16) {
+        QsaFrag af = {};
+        if (qrow) {
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) af[j] = _Float16(qrow[d0 + j]);
+        }
+        QsaFrag bf = {};
+        if (krow) {
+            const uint4* kp4 = reinterpret_cast<const uint4*>(krow + d0);
+            uint4* bp4 = reinterpret_cast<uint4*>(&bf);
+            bp4[0] = kp4[0];
+            bp4[1] = kp4[1];
+        }
+        acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, bf, acc);
+    }
+    if (base + r < active) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int hh = 2 * i + (lane >> 4);
+            scores[size_t(tok * 16 + h0 + hh) * 2056 + base + r] = acc[i] * scale;
+        }
+    }
+}
+
+// Phase C: RDNA3 FP16 WMMA 8-head KV-sharing compact GQA values.
+// Grid: (8, kv_heads=2, z=m), Block: 128 (4 waves split K, register-shfl kp, zero inner-loop barriers).
+extern "C" __global__ __launch_bounds__(128) void qsa_gqa_values_wmma(
+        const float* __restrict__ probs, const float* __restrict__ gate,
+        const __half* __restrict__ v, const int* __restrict__ pos,
+        const int* __restrict__ compact_idx, Q8ActBlock* __restrict__ output,
+        int kv_heads, int dim) {
+    __shared__ float s_out[4][8][32];
+    __shared__ float row[32];
+    const int tok = blockIdx.z;
+    const int kv = blockIdx.y;
+    const int h0 = kv * 8;
+    const int first = blockIdx.x * 32;
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int r = lane & 15;
+    const int n = pos[tok] + 1;
+    const int active = n <= 2051 ? n : (2048 + (n & 3));
+    const float* prow = (r < 8) ? (probs + size_t(tok * 16 + h0 + r) * 2056) : nullptr;
+    const int* crow = compact_idx + size_t(tok) * 512;
+    QsaAcc acc0 = {}, acc1 = {};
+    for (int base = wave * 16; base < active; base += 64) {
+        const int kp_lane = (base + r < active) ? qsa_compact_key(base + r, n, crow) : -1;
+        QsaFrag af = {};
+        if (prow) {
+            #pragma unroll
+            for (int kk = 0; kk < 16; ++kk) {
+                af[kk] = (base + kk < active) ? _Float16(prow[base + kk]) : _Float16(0.f);
+            }
+        }
+        QsaFrag bf0 = {}, bf1 = {};
+        #pragma unroll
+        for (int kk = 0; kk < 16; ++kk) {
+            const int kp = __shfl(kp_lane, kk, 32);
+            if (kp >= 0) {
+                const _Float16* vp = reinterpret_cast<const _Float16*>(v + (size_t(kp) * kv_heads + kv) * dim + first);
+                bf0[kk] = vp[r];
+                bf1[kk] = vp[16 + r];
+            }
+        }
+        acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, bf0, acc0);
+        acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, bf1, acc1);
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int hh = 2 * i + (lane >> 4);
+        s_out[wave][hh][r] = acc0[i];
+        s_out[wave][hh][16 + r] = acc1[i];
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int hh = 0; hh < 8; ++hh) {
+        if (tid < 32) {
+            const float s = (s_out[0][hh][tid] + s_out[1][hh][tid]) + (s_out[2][hh][tid] + s_out[3][hh][tid]);
+            row[tid] = s * sigmoid_f32(gate[size_t(tok * 16 + h0 + hh) * dim + first + tid]);
+        }
+        __syncthreads();
+        pack_gqa_head(row, output, size_t(tok * 16 + h0 + hh) * gridDim.x + blockIdx.x, tid, 32);
+        __syncthreads();
+    }
+}
+
+// Phase 3-B: 1-pass Fused RDNA3 FP16 WMMA FlashAttention-2 (8 heads sharing KV, zero score VRAM traffic).
+// Grid: (1, kv_heads=2, z=m), Block: 256 (8 waves x 32 dims = full 256 head_dim).
+extern "C" __global__ __launch_bounds__(256) void qsa_gqa_flash_wmma(
+        const float* __restrict__ q, const float* __restrict__ gate,
+        const __half* __restrict__ k, const __half* __restrict__ v,
+        const int* __restrict__ pos, const int* __restrict__ compact_idx,
+        Q8ActBlock* __restrict__ output, int kv_heads, int dim, float scale) {
+    __shared__ _Float16 s_q[8][256];
+    __shared__ _Float16 s_k[16][256];
+    __shared__ float s_qk[8][8][16];
+    __shared__ float s_m[8];
+    __shared__ float s_l[8];
+    __shared__ float s_alpha[8];
+    __shared__ _Float16 s_p[8][16];
+    __shared__ int s_kp[16];
+    __shared__ float s_row[8][32];
+
+    const int tok = blockIdx.z;
+    const int kv = blockIdx.y;
+    const int h0 = kv * 8;
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int r = lane & 15;
+    const int hi = lane >> 4;
+    const int n = pos[tok] + 1;
+    const int active = n <= 2051 ? n : (2048 + (n & 3));
+    const int* crow = compact_idx + size_t(tok) * 512;
+
+    // Load Q[8, 256] into LDS once.
+    for (int idx = tid; idx < 8 * 256; idx += 256) {
+        const int hh = idx >> 8;
+        const int dd = idx & 255;
+        s_q[hh][dd] = _Float16(q[size_t(tok * 16 + h0 + hh) * 256 + dd]);
+    }
+    if (tid < 8) { s_m[tid] = -INFINITY; s_l[tid] = 0.f; }
+    __syncthreads();
+
+    QsaAcc acc0 = {}, acc1 = {};
+    const int first = wave * 32;
+    const int k_row = tid >> 4;
+    const int k_d0 = (tid & 15) * 16;
+
+    for (int base = 0; base < active; base += 16) {
+        if (tid < 16) {
+            s_kp[tid] = (base + tid < active) ? qsa_compact_key(base + tid, n, crow) : -1;
+        }
+        __syncthreads();
+        {
+            const int kp = s_kp[k_row];
+            uint4* dst4 = reinterpret_cast<uint4*>(&s_k[k_row][k_d0]);
+            if (kp >= 0) {
+                const uint4* src4 = reinterpret_cast<const uint4*>(k + (size_t(kp) * kv_heads + kv) * 256 + k_d0);
+                dst4[0] = src4[0];
+                dst4[1] = src4[1];
+            } else {
+                dst4[0] = uint4{0, 0, 0, 0};
+                dst4[1] = uint4{0, 0, 0, 0};
+            }
+        }
+        __syncthreads();
+
+        // Each wave computes 32 dims of QK^T (2 WMMA ops).
+        QsaAcc qk = {};
+        #pragma unroll
+        for (int sub = 0; sub < 2; ++sub) {
+            const int d0 = first + sub * 16;
+            QsaFrag af = {}, bf = {};
+            if (r < 8) {
+                const uint4* qp4 = reinterpret_cast<const uint4*>(&s_q[r][d0]);
+                uint4* ap4 = reinterpret_cast<uint4*>(&af);
+                ap4[0] = qp4[0]; ap4[1] = qp4[1];
+            }
+            {
+                const uint4* kp4 = reinterpret_cast<const uint4*>(&s_k[r][d0]);
+                uint4* bp4 = reinterpret_cast<uint4*>(&bf);
+                bp4[0] = kp4[0]; bp4[1] = kp4[1];
+            }
+            qk = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, bf, qk);
+        }
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            s_qk[wave][2 * i + hi][r] = qk[i];
+        }
+        __syncthreads();
+
+        // Online softmax across 8 heads (threads 0..7).
+        if (tid < 8) {
+            float sc[16];
+            float m_blk = -INFINITY;
+            #pragma unroll
+            for (int kk = 0; kk < 16; ++kk) {
+                if (base + kk < active) {
+                    float s = ((s_qk[0][tid][kk] + s_qk[1][tid][kk]) + (s_qk[2][tid][kk] + s_qk[3][tid][kk]))
+                            + ((s_qk[4][tid][kk] + s_qk[5][tid][kk]) + (s_qk[6][tid][kk] + s_qk[7][tid][kk]));
+                    s *= scale;
+                    sc[kk] = s;
+                    m_blk = fmaxf(m_blk, s);
+                } else {
+                    sc[kk] = -INFINITY;
+                }
+            }
+            const float m_old = s_m[tid];
+            const float m_new = fmaxf(m_old, m_blk);
+            const float alpha = (m_old == -INFINITY) ? 0.f : expf(m_old - m_new);
+            float l_new = s_l[tid] * alpha;
+            #pragma unroll
+            for (int kk = 0; kk < 16; ++kk) {
+                const float e = (base + kk < active) ? expf(sc[kk] - m_new) : 0.f;
+                s_p[tid][kk] = _Float16(e);
+                l_new += e;
+            }
+            s_m[tid] = m_new;
+            s_l[tid] = l_new;
+            s_alpha[tid] = alpha;
+        }
+        __syncthreads();
+
+        // Rescale accumulators and run PV (2 WMMA ops per wave = 32 dims).
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float a = s_alpha[2 * i + hi];
+            acc0[i] *= a;
+            acc1[i] *= a;
+        }
+        QsaFrag pf = {};
+        if (r < 8) {
+            const uint4* pp4 = reinterpret_cast<const uint4*>(&s_p[r][0]);
+            uint4* ap4 = reinterpret_cast<uint4*>(&pf);
+            ap4[0] = pp4[0]; ap4[1] = pp4[1];
+        }
+        QsaFrag vf0 = {}, vf1 = {};
+        #pragma unroll
+        for (int kk = 0; kk < 16; ++kk) {
+            const int kp = s_kp[kk];
+            if (kp >= 0) {
+                const _Float16* vp = reinterpret_cast<const _Float16*>(v + (size_t(kp) * kv_heads + kv) * dim + first);
+                vf0[kk] = vp[r];
+                vf1[kk] = vp[16 + r];
+            }
+        }
+        acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pf, vf0, acc0);
+        acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pf, vf1, acc1);
+        __syncthreads();
+    }
+
+    // Finalize: normalize by 1/l, apply sigmoid(gate), and pack 32 dims per wave.
+    #pragma unroll
+    for (int hh = 0; hh < 8; ++hh) {
+        const float inv_l = 1.f / s_l[hh];
+        const int i = hh >> 1;
+        if ((hh & 1) == hi) {
+            s_row[wave][r] = acc0[i] * inv_l * sigmoid_f32(gate[size_t(tok * 16 + h0 + hh) * dim + first + r]);
+            s_row[wave][16 + r] = acc1[i] * inv_l * sigmoid_f32(gate[size_t(tok * 16 + h0 + hh) * dim + first + 16 + r]);
+        }
+        __syncthreads();
+        pack_gqa_head(s_row[wave], output, size_t(tok * 16 + h0 + hh) * 8 + wave, lane, 32);
+        __syncthreads();
+    }
+}
+#endif
+#endif

@@ -1,9 +1,11 @@
 //! Diagnostics only emit fixed labels, family names and hardware values.
 //! Never put discovered file names, command lines or loader errors into a report.
 use super::*;
+#[cfg(windows)]
+mod driver;
 use std::{path::{Path,PathBuf},process::Command};
 
-const FAMILIES:[&str;5]=["Inkling 2 Mini","Qwen3.6","Qwen3.8","Qwen4","Qwen3.5-9B"];
+const FAMILIES:[&str;6]=["Inkling 2 Mini","Qwen3.6","Qwen3.8","Qwen4","Qwen3.5-9B","Qwen3.5-27B"];
 const DLLS:[&str;10]=["amdhip64_7.dll","amdhip64_6.dll","amdhip64.dll","amd_comgr.dll",
     "rocm_kpack.dll","llama.dll","ggml.dll","ggml-base.dll","libomp.dll","nvfp4_hip.dll"];
 
@@ -11,13 +13,32 @@ fn family(name:&str)->&'static str{
     let lower=name.to_ascii_lowercase().replace(['-','_',' '],"");
     FAMILIES.into_iter().find(|s|lower.starts_with(&s.to_lowercase().replace([' ','-'],""))).unwrap_or("Other GGUF")
 }
+#[test]
+fn q3km_label() {
+    let name="Qwen3.5-27B-Q3_K_M.gguf";
+    assert_eq!(family(name),"Qwen3.5-27B");
+    assert_eq!(quant(name),"Q3_K_M");
+}
+
 pub fn quant(name:&str)->&'static str{
     let upper=name.to_ascii_uppercase();
-    ["IQ3_XXS","IQ4_XS","IQ4_NL","Q4_K_XL","Q4_K_M","Q4_K_S","Q5_K_M","Q5_K_S","Q6_K","Q8_0","Q4_0","BF16","F16"]
+    ["IQ3_XXS","IQ4_XS","IQ4_NL","Q4_K_XL","Q3_K_M","Q4_K_M","Q4_K_S","Q5_K_M","Q5_K_S","Q6_K","Q8_0","Q4_0","BF16","F16"]
         .into_iter().find(|q|upper.contains(q)).unwrap_or("unknown")
 }
+#[cfg(windows)]
+fn architecture(raw: &str) -> &str {
+    let arch = raw.split(':').next().unwrap_or_default();
+    match arch.strip_prefix("gfx") {
+        Some(s) if (3..=5).contains(&s.len()) && s.bytes().all(|c| c.is_ascii_hexdigit()) => arch,
+        _ => "unknown",
+    }
+}
+
 fn hardware_label(raw:&str)->String{
-    if raw.len()>120 || raw.contains("..") || !raw.chars().all(|c|c.is_ascii_alphanumeric() || " .-+()@_".contains(c)){
+    let private = ["USERNAME","COMPUTERNAME"].iter().filter_map(|k| std::env::var(k).ok())
+        .any(|id| !id.is_empty() && (raw.eq_ignore_ascii_case(&id) ||
+            (id.len() >= 3 && raw.to_ascii_lowercase().contains(&id.to_ascii_lowercase()))));
+    if private || raw.is_empty() || raw.len()>120 || raw.contains("..") || !raw.chars().all(|c|c.is_ascii_alphanumeric() || " .-+()_".contains(c)){
         return "unknown".into()
     }
     raw.trim().to_owned()
@@ -65,20 +86,50 @@ pub fn device(runtime:Option<&Path>)->Value{
 #[cfg(windows)]
 pub fn gpu(info:&crate::hip_core::DeviceInfo)->Value{
     let name=hardware_label(&info.name);
-    let gfx=hardware_label(info.gcn_arch_name.split(':').next().unwrap_or(""));
+    let gfx=architecture(&info.gcn_arch_name);
     let verified=name.contains("RX 7900 XTX") && gfx=="gfx1100" && nominal_gib(info.vram_total_bytes as u64)==24;
     let total=limit_bytes("OMEGA_VRAM_LIMIT_GIB",info.vram_total_bytes as u64);
     let tier=match nominal_gib(total){24.. =>"24+",16.. =>"16",12.. =>"12",8.. =>"8",_=>"<8"};
     json!({"name":name,"gfx":gfx,"vram_bytes":total,"tier":tier,"physical_vram_bytes":info.vram_total_bytes,"verified_xtx":verified,
         "wmma_supported":info.has_wmma,"support":if verified && nominal_gib(total)==24{"verified"}else{"experimental"}})
 }
+#[cfg(windows)]
+fn add_inventory(v: &mut Value, scan: &crate::hip_core::Scan) {
+    let cards: Vec<_> = scan.devices.iter().enumerate().map(|(pos, d)| {
+        let i = &d.info;
+        json!({"index":i.device_index, "name":hardware_label(&i.name),
+            "gfx":architecture(&i.gcn_arch_name), "vram_bytes":i.vram_total_bytes,
+            "integrated":d.integrated, "status":scan.status(pos)})
+    }).collect();
+    v["devices"] = json!(cards);
+    v["unreadable"] = json!(scan.unreadable);
+    v["selected_index"] = json!(scan.selected.as_ref().ok().map(|&pos| scan.devices[pos].info.device_index));
+}
+
 fn probe(bin:&Path)->Value {
     #[cfg(windows)]
     {
         use crate::hip_core::*;
         let Ok(_library)=load_hip_library(bin) else{return json!({"error":"HIP DLL load failed. Install matching x64 dependencies."})};
-        let Ok(info)=select_rdna_device(&_library) else{return json!({"error":"No supported HIP device. Check Radeon driver, ROCM_DEVICE and Wave32 target."})};
-        let mut v=gpu(&info);
+        let Ok(scan) = scan_devices(&_library) else {
+            return json!({"error":"HIP enumeration failed. Check AMD driver and runtime."});
+        };
+        let mut v = match scan.activate(&_library) {
+            Ok(info) => gpu(&info),
+            Err(_) => json!({"error":scan.selected.as_ref().err().map(String::as_str)
+                .unwrap_or("HIP device initialization failed")}),
+        };
+        add_inventory(&mut v, &scan);
+        // hipRuntimeGetVersion returns an encoded number, not the SDK package version.
+        let mut runtime = 0;
+        unsafe {
+            if let Ok(get) = _library.get::<unsafe extern "C" fn(*mut i32)->i32>(b"hipRuntimeGetVersion") {
+                if get(&mut runtime) == 0 && runtime > 0 {
+                    v["hip_runtime"] = json!(runtime.to_string());
+                }
+            }
+        }
+        if v["error"].is_string() { return v; }
         if matches!(v["tier"].as_str(),Some("8"|"12"|"16")){
         v["suggestion"]=json!({
             "name":"Qwen3.5-9B","quant":"Q4_K_M","bytes":5680522464u64,
@@ -106,10 +157,13 @@ fn isolated_probe(bin:&Path)->Value{
     cmd.creation_flags(0x08000000);
     let Ok(mut child)=cmd.args(["doctor","--probe"]).arg(bin)
         .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn() else{return failed()};
+    // Drain concurrently so a long device list cannot fill the child's pipe.
+    let Some(stdout) = child.stdout.take() else {let _=child.kill();let _=child.wait();return failed()};
+    let reader = std::thread::spawn(move || serde_json::from_reader::<_,Value>(stdout));
     let start=Instant::now();
     while start.elapsed()<Duration::from_secs(30){
         if let Ok(Some(_))=child.try_wait(){
-            return child.wait_with_output().ok().and_then(|out|serde_json::from_slice(&out.stdout).ok()).unwrap_or_else(failed)
+            return reader.join().ok().and_then(Result::ok).unwrap_or_else(failed)
         }
         std::thread::sleep(Duration::from_millis(25));
     }
@@ -137,7 +191,7 @@ fn inventory(dir:PathBuf,gpu:&Value)->(Vec<Value>,usize){
 }
 // HIP reports usable memory after driver reservations (23.98 GiB on a 24 GiB XTX).
 fn nominal_gib(bytes:u64)->u64{bytes.saturating_add(1<<29)>>30}
-fn report(dlls:Value,device:Value,models:Vec<Value>,missing:usize,ports:Value)->Value{
+fn report(dlls:Value,mut device:Value,models:Vec<Value>,missing:usize,ports:Value)->Value{
     use std::fmt::Write;
     let sys=system();
     let version=env!("CARGO_PKG_VERSION");
@@ -147,6 +201,28 @@ fn report(dlls:Value,device:Value,models:Vec<Value>,missing:usize,ports:Value)->
     let _=writeln!(md,"- OS: {} {} / CPU: {}\n- RAM: {} total, {} available",
         sys["os"].as_str().unwrap(),sys["arch"].as_str().unwrap(),txt(&sys["cpu"]),gib(&sys["ram_bytes"]),gib(&sys["available_ram_bytes"]));
     let hip_ok=device["gfx"].is_string();
+    #[cfg(windows)]
+    {
+        use crate::hip_core::{TARGETS,DEVICE_HINT};
+        let version = driver::display(device["name"].as_str());
+        let legacy = driver::legacy(&version);
+        device["display_driver"] = json!(version);
+        device["driver_update_suggested"] = json!(legacy);
+        if device["hip_runtime"].is_null() { device["hip_runtime"] = json!("unknown"); }
+        for d in device["devices"].as_array().into_iter().flatten() {
+            let _ = writeln!(md, "- HIP #{} {} / {} / {}{} ({})", d["index"], txt(&d["name"]),
+                txt(&d["gfx"]), gib(&d["vram_bytes"]), if d["integrated"]==true {" iGPU"} else {""}, txt(&d["status"]));
+        }
+        for i in device["unreadable"].as_array().into_iter().flatten() {
+            let _ = writeln!(md, "- WARN: HIP #{i} query failed");
+        }
+        let _ = writeln!(md, "- AMD display driver: {version} / HIP runtime (encoded): {}", txt(&device["hip_runtime"]));
+        md.push_str("- Setup uses matching amdhip64_7.dll, amd_comgr.dll and rocm_kpack.dll from ROCm SDK Core 10.0.0. Driver compatibility is not guaranteed.\n");
+        if legacy { md.push_str("- WARN: Older driver generation. Check AMD or OEM updates.\n"); }
+        if !hip_ok {
+            let _ = writeln!(md, "- Supported Wave32 targets: {}. {DEVICE_HINT} If HIP fails, check matching DLLs and AMD driver updates.", TARGETS.join(", "));
+        }
+    }
     if !hip_ok{
         let _=writeln!(md,"- FAIL: {}",txt(&device["error"]));
     }else{
@@ -166,7 +242,7 @@ fn report(dlls:Value,device:Value,models:Vec<Value>,missing:usize,ports:Value)->
     md.push_str("\n| Model | Prerequisites | GGUF / DFlash 2 |\n|---|---|---|\n");
     let mut matrix=json!({});
     for name in FAMILIES{
-        if name=="Qwen3.5-9B" && !models.iter().any(|m|m["family"]==name){continue}
+        if name.starts_with("Qwen3.5-") && !models.iter().any(|m|m["family"]==name){continue}
         let found:Vec<_>=models.iter().filter(|v|v["family"]==name).map(|v|format!("{} / {}",txt(&v["quant"]),if v["draft"]==true{"paired"}else{"off"})).collect();
         let runtime_ok=common && (name!=FAMILIES[0] || abi) && device["nvfp4_abi"]!="invalid";
         let ok=runtime_ok && models.iter().any(|m|m["family"]==name && matches!(m["fitness"]["status"].as_str(),Some("recommended"|"fits_reduced")));

@@ -57,14 +57,94 @@ pub(crate) fn verified_xtx(dev: &DeviceInfo) -> bool {
 // Include a WDDM reserve even when hipMemGetInfo reports the whole board free.
 // Qwen4 has a minimum 2048-row allocation; PLE is host mapped. Dense reserves
 // space for the live and checkpoint DeltaNet states plus the DFlash journal.
+fn gemm_enabled(verified: bool, setting: Option<&std::ffi::OsStr>) -> bool {
+    setting.map_or(verified, |v| v == "1")
+}
+
+pub(crate) fn gemm_requested(verified: bool) -> bool {
+    gemm_enabled(verified, std::env::var_os("QWEN35_GEMM_PREFILL").as_deref())
+}
+
+/// Qwen4 only. One extra row uses 23 scratch planes of 72 KiB,
+/// paired/gathered expert rows, GQA scores (up to 256 KiB), and PLE input.
+// No additional allocation: reuse the pair scratch and inverse permutation.
+pub(crate) fn q4_moe_width(wide_auto: bool, mode: Option<&str>) -> usize {
+    match mode {
+        Some("1" | "8") => 8,
+        Some("4") => 4,
+        None if wide_auto => 8,
+        _ => 0,
+    }
+}
+
+#[test]
+fn q4_moe_default_and_explicit_rollback() {
+    assert_eq!(q4_moe_width(true, None), 8);
+    assert_eq!(q4_moe_width(false, None), 0);
+    assert_eq!(q4_moe_width(true, Some("0")), 0);
+    assert_eq!(q4_moe_width(true, Some("4")), 4);
+    assert_eq!(q4_moe_width(false, Some("1")), 8);
+}
+
+// B-3a was qualified only on the verified XTX wide Prefill path.
+pub(crate) fn q4_b3_mode(wide_auto: bool, explicit: Option<&str>) -> Option<&str> {
+    explicit.or(wide_auto.then_some("16"))
+}
+
+#[test]
+fn q4_b3_default_and_rollback() {
+    assert_eq!(q4_b3_mode(true, None), Some("16"));
+    assert_eq!(q4_b3_mode(false, None), None);
+    assert_eq!(q4_b3_mode(true, Some("0")), Some("0"));
+    assert_eq!(q4_b3_mode(true, Some("hc8")), Some("hc8"));
+}
+
+pub(crate) fn q4_wide_auto(verified: bool) -> bool {
+    q4_auto_policy(verified,autoconfig_enabled(),std::env::var_os("QWEN4_GEMM_PREFILL").is_some(),
+        std::env::var_os("QWEN4_PREFILL_V2").is_some())
+}
+
+fn q4_auto_policy(verified:bool, enabled:bool, explicit_width:bool, explicit_score:bool)->bool {
+    verified && enabled && !explicit_width && !explicit_score
+}
+
+#[test]
+fn q4_wide_auto_and_rollback() {
+    assert!(q4_auto_policy(true,true,false,false));
+    for flags in [(false,true,false,false),(true,false,false,false),(true,true,true,false),
+                  (true,true,false,true),(true,true,true,true)] {
+        assert!(!q4_auto_policy(flags.0,flags.1,flags.2,flags.3));
+    }
+    assert_eq!((512-128)*2304*1024,864*MIB);
+}
+
+pub(crate) fn q4_gemm_rows(auto:bool) -> usize {
+    if auto {return 512;}
+    match std::env::var("QWEN4_GEMM_PREFILL").as_deref() {
+        Ok("1" | "hc" | "delta" | "attn" | "hc+delta" | "hc+attn" | "delta+attn" | "wide") => match std::env::var("QWEN4_GEMM_MAX").as_deref() {
+            Ok("256") => 256,
+            Ok("128") => 128,
+            _ => 512,
+        },
+        _ => 128,
+    }
+}
+
+pub(crate) fn q4_gemm_extra(auto:bool) -> usize {
+    (q4_gemm_rows(auto)-128)*2304*1024
+}
+
 fn required_bytes(arch:&str, weight:usize, ctx:usize, draft:bool) -> usize {
     let (workspace,kv,draft_bytes)=match arch {
+        // Extra headroom over the old workspace for 512 rows and draft features.
+        // 1024 MiB + KV covers observed 27B peaks before adding the WDDM reserve.
+        "qwen35-gemm" => (1024*MIB,ctx.saturating_mul(128*1024),1536*MIB),
         // 9B has 8 GQA layers, 4 KV heads of 256 elements, shared FP16 K and V.
         // 576 MiB covers recurrent snapshots, scratch and runtime overhead.
         "qwen35-9b" => (576*MIB,ctx.saturating_mul(8*4*256*4),0),
         "inkling2_loop" => (INKLING_WORKSPACE_OVERHEAD_BYTES,
             ctx.div_ceil(1024).saturating_mul(INKLING_KV_BYTES_PER_1K),INKLING_DRAFT_OVERHEAD_BYTES),
-        "qwen4exp" => (512*MIB,ctx.max(2048).saturating_mul(96*1024),0),
+        "qwen4exp" => (512*MIB,if ctx<=4096{ctx.max(2048).saturating_mul(96*1024)}else{4096*96*1024+(ctx-4096).saturating_mul(27*1024)},0),
         _ => (768*MIB,ctx.saturating_mul(128*1024),1536*MIB),
     };
     weight.saturating_add(workspace).saturating_add(kv)
@@ -75,7 +155,7 @@ fn required_bytes(arch:&str, weight:usize, ctx:usize, draft:bool) -> usize {
 pub(crate) fn budget(arch:&str, free:usize, weight:usize, cap:usize, fixed:bool, draft:bool)
     -> Result<(usize,bool)> {
     let min=if arch=="qwen4exp" {2048} else {512};
-    for ctx in [cap,8192,4096,2048,512] {
+    for ctx in [cap,131072,65536,32768,16384,8192,4096,2048,512] {
         if ctx>cap || (ctx!=cap && (fixed || ctx<min)) {continue;}
         if required_bytes(arch,weight,ctx,false)<=free {
             return Ok((ctx,draft && required_bytes(arch,weight,ctx,true)<=free));
@@ -263,7 +343,7 @@ impl RuntimeProfile {
             }
             context_length=ctx;
             if draft && !keep {
-                eprintln!("AUTOCONFIG insufficient VRAM for {architecture} draft at ctx={ctx}, using normal generation");
+                eprintln!("AUTOCONFIG incompatible embedding or insufficient VRAM for {architecture} draft at ctx={ctx}, using normal generation");
                 draft_path=None;
             }
             eprintln!("HIP gcnArchName={} free_mib={} weights_mib={} ctx={} wmma_supported={}",
@@ -426,8 +506,66 @@ impl RuntimeProfile {
     }
 }
 
+/// Selected at load, before capture. Bit 0 fuses DeltaNet controls, bit 1
+/// changes only the number of independent ordered GEMV waves per block.
+pub(crate) fn dense_decode_mask(xtx: bool, setting: Option<&str>) -> std::result::Result<u8, &'static str> {
+    if !xtx {
+        return Ok(0);
+    }
+    match setting {
+        Some("0") => Ok(0),
+        Some("controls") => Ok(1),
+        Some("wg") => Ok(2),
+        None | Some("1") => Ok(3),
+        _ => Err("QWEN35_DECODE_FAST expects 0, controls, wg or 1"),
+    }
+}
+
+#[test]
+fn dense_decode_default_and_rollback() {
+    assert_eq!(dense_decode_mask(true, None), Ok(3));
+    for (mode, mask) in [("0", 0), ("controls", 1), ("wg", 2), ("1", 3)] {
+        assert_eq!(dense_decode_mask(true, Some(mode)), Ok(mask));
+        assert_eq!(dense_decode_mask(false, Some(mode)), Ok(0));
+    }
+    assert_eq!(dense_decode_mask(false, None), Ok(0));
+    assert!(dense_decode_mask(true, Some("")).is_err());
+}
+
+/// Resolved once at 27B Dense GEMM load time, including diagnostic CLI runs.
+/// An explicit setting (including "0" or an invalid value) always wins.
+pub(crate) fn dense_attention_setting(xtx: bool, setting: Option<&str>) -> Option<&str> {
+    setting.or_else(|| xtx.then_some("1"))
+}
+
+#[test]
+fn dense_attention_default_and_rollback() {
+    assert_eq!(dense_attention_setting(true, None), Some("1"));
+    assert_eq!(dense_attention_setting(false, None), None);
+    for setting in ["0", "1", "tail", ""] {
+        assert_eq!(dense_attention_setting(true, Some(setting)), Some(setting));
+    }
+}
+
+// Only the 27B Q3_K embedding path loads the required FFN kernel.
+fn default_q3k_mixer(device: &DeviceInfo, setting: Option<&std::ffi::OsStr>) -> bool {
+    setting.is_none() && verified_xtx(device)
+}
+
 /// Startup only. Qwen35Engine validates the Dense dimensions and tensor types.
 pub(crate) fn apply_qwen_dense_defaults(device: &DeviceInfo) {
+    // The loader also checks for 64 dense layers, gfx1100, half input and batched GQA.
+    if verified_xtx(device) && std::env::var_os("QWEN35_GEMM_PREFILL").is_none() {
+        unsafe { std::env::set_var("QWEN35_GEMM_PREFILL", "1"); }
+    }
+    if default_q3k_mixer(device, std::env::var_os("QWEN35_Q3K_MIXER").as_deref()) {
+        // SAFETY: single startup thread, before loading the model.
+        unsafe { std::env::set_var("QWEN35_Q3K_MIXER", "1"); }
+    }
+    if verified_xtx(device) && std::env::var_os("QWEN35_Q3K_PREFILL_FAST").is_none() {
+        // SAFETY: single startup thread, like the prepack setting below.
+        unsafe { std::env::set_var("QWEN35_Q3K_PREFILL_FAST", "1"); }
+    }
     if verified_xtx(device) && std::env::var_os("QWEN38_PREFILL_FAST").is_none() {
         // SAFETY: applied by the same Windows startup thread as the dense defaults.
         unsafe { std::env::set_var("QWEN38_PREFILL_FAST", "1"); }
@@ -504,6 +642,25 @@ mod tests {
         assert_eq!(choose_inkling2_context(23_000 * MIB, weight, true), 4096);
         assert_eq!(choose_inkling2_context(20_500 * MIB, weight, true), 2048);
         assert_eq!(choose_inkling2_context(18_500 * MIB, weight, true), 512);
+    }
+
+    #[test]
+    fn mixer_default_respects_device_and_explicit_setting() {
+        let mut dev = DeviceInfo {
+            gcn_arch_name: "gfx1100".into(), device_index: 0,
+            name: "AMD Radeon RX 7900 XTX".into(), major: 11, minor: 0,
+            wave_size: 32, has_dp4a: true, has_wmma: true, supports_graph: true,
+            vram_free_bytes: 23_000 * MIB, vram_total_bytes: 24_560 * MIB,
+        };
+        assert!(default_q3k_mixer(&dev, None));
+        for explicit in ["0", "1", ""] {
+            assert!(!default_q3k_mixer(&dev, Some(explicit.as_ref())));
+        }
+        dev.gcn_arch_name = "gfx1201".into();
+        assert!(!default_q3k_mixer(&dev, None));
+        dev.gcn_arch_name = "gfx1100".into();
+        dev.name = "AMD Radeon RX 7900 XT".into();
+        assert!(!default_q3k_mixer(&dev, None));
     }
 
     #[test]
@@ -626,6 +783,19 @@ fn weights(gguf:&GgufModel)->Result<usize>{
 use serde_json::{Value,json};
 pub fn estimate(m:&GgufModel,draft:Option<&Path>,gpu:&Value,sys:&Value,requested:Option<usize>,free:Option<usize>)->Result<Value>{
     let arch=m.architecture();
+    let q3k = arch == "qwen35" && m.info("token_embd.weight")?.format == 11;
+    let mut requested = requested;
+    if q3k {
+        crate::qwen35::validate_q3k(m)?;
+        if requested.is_none() {
+            if let Ok(value) = std::env::var("QWEN35_Q3K_CONTEXT") {
+                requested = Some(match value.as_str() {
+                    "2048" => 2048, "4096" => 4096,
+                    _ => return Err("QWEN35_Q3K_CONTEXT requires 2048 or 4096".into()),
+                });
+            }
+        }
+    }
     let small=arch=="qwen35" && m.meta_u64("embedding_length")==Some(4096);
     if small {
         crate::qwen35::validate_small(m)?;
@@ -646,7 +816,7 @@ pub fn estimate(m:&GgufModel,draft:Option<&Path>,gpu:&Value,sys:&Value,requested
         if std::env::var("QWEN4_MTP").map_or(auto,|s|s=="1"){
             optional=crate::qwen4::forward::mtp_bytes(m).unwrap_or(0);
         }
-    }else if let Some(file)=draft {
+    }else if let Some(file)=draft.filter(|_| !q3k) {
         let size=usize::try_from(file.metadata()?.len())?;
         optional=match arch{
             "inkling2_loop" if std::env::var("INKLING_SPEC_DFLASH2").as_deref()!=Ok("0")=>INKLING_DRAFT_OVERHEAD_BYTES.max(size.saturating_add(192*MIB)),
@@ -654,10 +824,15 @@ pub fn estimate(m:&GgufModel,draft:Option<&Path>,gpu:&Value,sys:&Value,requested
             _=>0,
         };
     }
-    let mut plan=select(if small{"qwen35-9b"}else{arch},weight,optional,cap,requested.unwrap_or(default),requested.is_some());
+    let budget_arch=if small {"qwen35-9b"} else if arch=="qwen35" && gemm_requested(gpu["verified_xtx"]==true) {
+        "qwen35-gemm"
+    } else {arch};
+    let mut plan=select_with_policy(budget_arch,weight,optional,cap,requested.unwrap_or(default),requested.is_some(),
+        arch=="qwen4exp" && q4_wide_auto(gpu["verified_xtx"]==true));
     plan["ram_warning"]=json!(ram_warning(sys));
     plan["vram_bytes"]=json!(total);
     plan["architecture"]=json!(arch);
+    if q3k {plan["variant"]=json!("Qwen3.5-27B Q3_K embedding");}
     if small {plan["variant"]=json!("Qwen3.5-9B");}
     plan["weights_bytes"]=json!(weight);
     Ok(plan)
@@ -668,20 +843,26 @@ pub fn ram_warning(sys:&Value)->bool{
     sys["available_ram_bytes"].as_u64().is_some_and(|n|n<8<<30)
 }
 
-fn select(arch:&str, weight:usize, extra:usize, cap:usize, mut ctx:usize, fixed:bool)->Value{
+#[cfg(test)]
+fn select(arch:&str, weight:usize, extra:usize, cap:usize, ctx:usize, fixed:bool)->Value{
+    select_with_policy(arch,weight,extra,cap,ctx,fixed,false)
+}
+
+fn select_with_policy(arch:&str, weight:usize, extra:usize, cap:usize, mut ctx:usize, fixed:bool,auto:bool)->Value{
     let mut draft=extra>0;
     let mut compact=false;
     let mut adjustments=vec![];
-    let mut next=[8192,4096,2048,1024,512].into_iter();
+    let mut next=[65536,32768,16384,8192,4096,2048,1024,512].into_iter();
     loop{
         // Keep the loader's minimum workspace and WDDM reserve even in compact mode.
         let scratch=match arch{
-            "qwen4exp" if !compact=>160*MIB,
+            "qwen4exp" if !compact=>160*MIB+q4_gemm_extra(auto),
             "inkling2_loop"=>ctx.min(4096).saturating_mul(360*1024),
-            "qwen35"|"qwen35-9b" if !compact=>64*MIB,
+            "qwen35"|"qwen35-9b"|"qwen35-gemm" if !compact=>64*MIB,
             _=>0,
         };
-        let required=required_bytes(arch,weight,ctx,false).saturating_add(scratch)
+        let active=if compact && arch=="qwen35-gemm" {"qwen35"} else {arch};
+        let required=required_bytes(active,weight,ctx,false).saturating_add(scratch)
             .saturating_add(if draft{extra}else{0});
         let fits=required<=cap;
         if !fits {
@@ -699,6 +880,37 @@ fn select(arch:&str, weight:usize, extra:usize, cap:usize, mut ctx:usize, fixed:
     }
 }
 
+#[test]
+fn dense_gemm_auto_and_rollback() {
+    assert!(gemm_enabled(true, None));
+    assert!(!gemm_enabled(false, None));
+    assert!(!gemm_enabled(true, Some("0".as_ref())));
+    assert!(gemm_enabled(true, Some("1".as_ref())));
+    assert!(!gemm_enabled(true, Some("".as_ref())));
+}
+
+#[test]
+fn dense_gemm_budget_includes_wddm() {
+    for (ctx,peak_mib) in [(2048,13997),(4096,14125)] {
+        let p=select("qwen35-gemm",13_494_122_496,0,16<<30,ctx,true);
+        assert_eq!(p["status"],"recommended");
+        assert!(p["required_bytes"].as_u64().unwrap() >= (peak_mib+1024)*1048576u64);
+    }
+    for (draft,peak_mib) in [(false,16584),(true,17956)] {
+        assert!(required_bytes("qwen35-gemm",15450*MIB,2048,draft)>=(peak_mib+1024)*MIB);
+    }
+}
+
+#[test]
+fn q3km_budget() {
+    for ctx in [2048,4096] {
+        let p=select("qwen35",13_494_122_496,0,16<<30,ctx,true);
+        assert_eq!(p["status"],"recommended");
+        assert_eq!(p["draft"],false);
+        assert_eq!(p["required_bytes"],13_494_122_496usize+(768+64+1024+ctx/8)*MIB);
+        assert_eq!(select("qwen35",13_494_122_496,0,12<<30,ctx,true)["status"],"insufficient_vram");
+    }
+}
 #[test]
 fn small_dense_budget(){
     for cap in [8usize,12,16,24]{
@@ -725,4 +937,21 @@ fn capacity_matrix(){
         }
     }
     assert!(ram_warning(&json!({"available_ram_bytes":1})));
+}
+
+pub(crate) fn dense_decode_attention(eligible: bool, setting: Option<&str>) -> std::result::Result<bool, &'static str> {
+    match setting {
+        None | Some("0") => Ok(false),
+        Some("1") => Ok(eligible),
+        _ => Err("QWEN35_DECODE_ATTN_V2 must be 0 or 1"),
+    }
+}
+
+#[test]
+fn dense_decode_attention_override() {
+    assert_eq!(dense_decode_attention(true, None), Ok(false));
+    assert_eq!(dense_decode_attention(true, Some("0")), Ok(false));
+    assert_eq!(dense_decode_attention(true, Some("1")), Ok(true));
+    assert_eq!(dense_decode_attention(false, Some("1")), Ok(false));
+    assert!(dense_decode_attention(true, Some("2")).is_err());
 }

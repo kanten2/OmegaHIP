@@ -32,18 +32,7 @@ To test the embedded chat in multiple browser locales, install Chrome and make P
 
 ### Prepare the GitHub Releases body
 
-The Markdown files in `release/v1/` use relative image links for the repository and extracted ZIP. For the GitHub Releases editor, run the following in the public checkout with PowerShell 7. Enter the public repository as `owner/repository`. The release tag must include `docs/images/`. Paste the generated English or Japanese Markdown from `dist/` into the release editor.
-
-```powershell
-$repo = Read-Host 'Public GitHub owner/repository'
-if ($repo -notmatch '^[\w.-]+/[\w.-]+$') { throw 'Expected owner/repository' }
-$base = "https://raw.githubusercontent.com/$repo/v0.1.2/docs/images/"
-New-Item -ItemType Directory -Force dist | Out-Null
-foreach ($name in 'RELEASE_NOTES.md', 'RELEASE_NOTES.ja.md') {
-    $note = Get-Content "release/v1/$name" -Raw -Encoding utf8
-    $note.Replace('../../docs/images/', $base) | Set-Content "dist/$name" -Encoding utf8NoBOM
-}
-```
+Keep standalone notes in both languages in `release/v1/`. Copy them to `dist/` and append the verified ZIP SHA-256 after packaging. Run `python -B -X utf8 tools/prepare_release_body.py dist`. Use `dist/GITHUB_RELEASE.md` as the body. Enter the product name, version and platform only in the title. Check that there is one Japanese section and two assets (ZIP and checksum).
 
 ## Shared GPU and performance changes
 

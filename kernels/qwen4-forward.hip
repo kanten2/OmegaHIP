@@ -67,6 +67,17 @@ extern "C" __global__ void hc_embed(const uint8_t* w,float* state,int token,int 
     const int q=(b[2+(j%16)]>>(4*((j%32)/16)))&15;
     state[blockIdx.y*dim+j]=load_f16_align2(b)*kvalues_iq4nl[q];
 }
+extern "C" __global__ void hc_embed_q5k(const uint8_t* w,float* state,int token,int dim){
+    const int j=blockIdx.x*blockDim.x+threadIdx.x;
+    if(j>=dim) return;
+    const uint8_t* b=w+176*(size_t(token)*(dim/256)+j/256);
+    const int g=(j&255)>>5, l=j&31;
+    const uint8_t* sc=b+4;
+    const int s=g<4 ? sc[g]&63 : (sc[g+4]&15)|((sc[g-4]>>6)<<4);
+    const int m=g<4 ? sc[g+4]&63 : (sc[g+4]>>4)|((sc[g]>>6)<<4);
+    const int q=((b[48+32*(g>>1)+l]>>(4*(g&1)))&15)|(((b[16+l]>>g)&1)<<4);
+    state[blockIdx.y*dim+j]=(load_f16_align2(b)*float(s))*float(q)-load_f16_align2(b+2)*float(m);
+}
 extern "C" __global__ void ple_bf16(const uint16_t* w,const float* x,float* out,int cols,int rows){
 #ifdef Q4_MULTI
     x+=blockIdx.z*cols; out+=blockIdx.z*rows;
@@ -135,6 +146,7 @@ extern "C" __global__ void routed_projection(const uint8_t* w,int fmt,const Q8Ac
     if(down) x+=slot*(cols/32);
     y+=slot*rows;
     if(fmt==12) dense_batch<1,12>(w,x,y,cols,rows,nullptr,0,1);
+    else if(fmt==13) dense_batch<1,13>(w,x,y,cols,rows,nullptr,0,1);
     else dense_ordered<1>(w,fmt,x,y,cols,rows,nullptr,0);
 }
 extern "C" __global__ void moe_product(float* gate,const float* up,int n){
@@ -393,3 +405,56 @@ extern "C" __global__ void q4_merge_add(float* out,const float* down,const float
     }
 }
 #include "qwen4-qsa.h"
+
+#if !defined(Q4_MULTI) || defined(Q4_JOURNAL)
+// The second reduction uses the ordinary vocabulary argmax. A non-finite
+// score wins with the invalid ID vocab, which the host rejects.
+extern "C" __global__ void mtp_groups(const float* logits,Choice* out,int vocab){
+    __shared__ Choice partial[8];
+    int tid=threadIdx.x,lane=tid&31;
+    Choice best{-INFINITY,vocab};
+    for(int i=blockIdx.x*256+tid;i<vocab;i+=gridDim.x*256){
+        float v=logits[i];
+        if(!isfinite(v)){best={INFINITY,vocab};break;}
+        if(v>best.value || (v==best.value && i<best.id))best={v,i};
+    }
+    for(int stage=0;stage<2;stage++){
+        if(stage){
+            if(tid>=32)return;
+            best=lane<8?partial[lane]:Choice{-INFINITY,vocab};
+        }
+        #pragma unroll
+        for(int d=16;d;d/=2){
+            float v=__shfl_xor(best.value,d,32);
+            int id=__shfl_xor(best.id,d,32);
+            if(v>best.value || (v==best.value && id<best.id))best={v,id};
+        }
+        if(stage==0){
+            if(!lane)partial[tid/32]=best;
+            __syncthreads();
+        }
+    }
+    if(!tid)out[blockIdx.x]=best;
+}
+#endif
+
+#ifndef Q4_MULTI
+// Same eight-lane dot and store rounding as dense_proj. A second grid
+// dimension selects a second independent matrix using the same input.
+extern "C" __global__ void q4_decode_pair(const uint8_t* left,const uint8_t* right,
+        const Q8ActBlock* x,float* y0,float* y1,int cols,int rows) {
+    const int i=blockIdx.x*16+threadIdx.x/8, lane=threadIdx.x&7;
+    if(i>=rows)return;
+    const float v=dot_row_any(8,blockIdx.y?right:left,i,x,cols,lane);
+    if(!lane)(blockIdx.y?y1:y0)[i]=v;
+}
+
+extern "C" __global__ void q4_decode_ba(const uint8_t* w,const Q8ActBlock* x,
+        float* ba,const float* a,const float* bias,int cols,int heads) {
+    const int i=blockIdx.x*16+threadIdx.x/8, lane=threadIdx.x&7;
+    if(i>=2*heads)return;
+    const float v=dot_row_any(8,w,i,x,cols,lane);
+    if(!lane)ba[i]=i<heads?sigmoid_f32(v):a[i-heads]*softplus_f32(v+bias[i-heads]);
+}
+#endif
+#include "qwen4-bw.h"

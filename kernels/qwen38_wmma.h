@@ -58,20 +58,20 @@ extern "C" __global__ void dense_pack_half(const Q8ActBlock* src, Expanded* dst,
     dst[(i%blocks)*m+i/blocks]={__builtin_convertvector(a,Half),__builtin_convertvector(b,Half)};
 }
 
-template<int F,bool packed=false>
+template<int F,bool packed=false,int tiles=2>
 __device__ __forceinline__ void project(const uint8_t* w,const Q8ActBlock* x,float* out,
     int cols,int rows,const float* residual,int op,int m,const Expanded* half_x=nullptr) {
     constexpr int stride=F==23?136:F==12?144:176;
     const int lane=threadIdx.x%32, wave=threadIdx.x/32;
-    const int row=blockIdx.x*16+lane%16, start=blockIdx.y*32;
-    Vec sum[2]={};
+    const int row=blockIdx.x*16+lane%16, start=blockIdx.y*(16*tiles);
+    Vec sum[tiles]={};
     for(int block=wave;block<cols/256;block+=4) {
         const auto* p=w+(row*(cols/256)+block)*stride;
         #pragma unroll 2
         for(int g=0;g<8;g++) {
             const Group v=expand<F>(p,g);
             #pragma unroll
-            for(int t=0;t<2;t++) {
+            for(int t=0;t<tiles;t++) {
                 const auto& src=x[min(start+t*16+lane%16,m-1)*(cols/32)+block*8+g];
                 Expanded h;
                 if constexpr(packed) {
@@ -94,11 +94,11 @@ __device__ __forceinline__ void project(const uint8_t* w,const Q8ActBlock* x,flo
             }
         }
     }
-    __shared__ Vec partial[4][2][32];
+    __shared__ Vec partial[4][tiles][32];
     #pragma unroll
-    for(int t=0;t<2;t++) partial[wave][t][lane]=sum[t];
+    for(int t=0;t<tiles;t++) partial[wave][t][lane]=sum[t];
     __syncthreads();
-    if(wave<2) {
+    if(wave<tiles) {
         Vec v=partial[0][wave][lane]+partial[1][wave][lane]+partial[2][wave][lane]+partial[3][wave][lane];
         for(int i=0;i<8;i++) {
             int token=start+16*wave+2*i+lane/16;
@@ -126,3 +126,18 @@ Q38_WMMA(12)
 Q38_WMMA(13)
 Q38_WMMA(23)
 #undef Q38_WMMA
+
+
+#if defined(__gfx1100__)
+// Full 64-token chunks only. Reuse each expanded group across four
+// tiles without changing the four-way K partition or reduction order.
+#define DENSE_WIDE(F) \
+extern "C" __global__ __launch_bounds__(128) void dense_wide_##F(const uint8_t* w,const Q8ActBlock* x,float* out, \
+        int cols,int rows,const float* residual,int op,int m,const q38::Expanded* expanded) { \
+    q38::project<F,true,4>(w,x,out,cols,rows,residual,op,m,expanded); \
+}
+DENSE_WIDE(12)
+DENSE_WIDE(13)
+DENSE_WIDE(23)
+#undef DENSE_WIDE
+#endif

@@ -7,10 +7,9 @@ import re
 import subprocess
 import tempfile
 import zipfile
-from package_release import NOTES, check_paths, zip_readme
+from package_release import ZIP, VERSION, NOTES, check_paths, zip_readme
 
 ROOT = Path(__file__).resolve().parents[1]
-ZIP = ROOT / "dist/omega-hip-v0.1.2-windows-x64.zip"
 
 
 def verify_path_filter():
@@ -39,6 +38,8 @@ def verify():
             assert archive.read(name) == (ROOT / name).read_bytes()
         assert sorted(n for n in names if n.endswith((".exe", ".dll", ".gguf"))) == ["omega-hip.exe"]
         assert "AGENTS.md" not in names
+        assert f"<small>v{VERSION}</small>" in (ROOT / "web/index.html").read_text(encoding="utf8")
+        assert f"OmegaHIP v{VERSION}" in archive.read("NOTICE.ja.txt").decode()
         snippets = []
         for name in ("README.md", "README.ja.md", "docs/AGENT_SETUP.md"):
             raw = archive.read(name)
@@ -73,9 +74,9 @@ def verify():
                                   creationflags=subprocess.CREATE_NO_WINDOW)
 
         version = run("--version")
-        assert version.returncode == 0 and version.stdout.strip() == b"0.1.2"
+        assert version.returncode == 0 and version.stdout.strip() == VERSION.encode()
         help_result = run("--help")
-        assert help_result.returncode == 0 and b"OmegaHIP v0.1.2" in help_result.stdout
+        assert help_result.returncode == 0 and f"OmegaHIP v{VERSION}".encode() in help_result.stdout
         for command in ("setup", "doctor", "bench"):
             assert f"omega-hip.exe {command}".encode() in help_result.stdout
         preview = run("setup", "--dry-run", "--managed-only", "--skip-inkling")

@@ -185,6 +185,10 @@ mod tests {
         }
     }
     #[test]
+    fn q3km_has_no_automatic_draft() {
+        assert_eq!(family("qwen3.5-27b-q3_k_m.gguf"), None);
+    }
+    #[test]
     fn filters_shards_and_pairs_matching_draft(){
         let f=Fixture::new();
         assert!(f.config().unwrap().0.models.is_empty());
