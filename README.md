@@ -2,6 +2,11 @@
 
 A Windows x64 Rust/HIP engine with a built-in chat page and an OpenAI-compatible chat API. You can start with one model. No Rust toolchain, Python or environment variables are needed for the packaged app.
 
+**Switch between 35B-class models in around 4 seconds.**<br>
+All 210 switches passed across 7 configurations and 42 directions.
+
+Tested on Windows x64 with an RX 7900 XTX (24 GiB). We retained OS caches and excluded initial loads and warm-up. For switches between 35B-class models, median times from model selection to the ready indicator ranged from 4.106 to 4.791 seconds across directions (5 runs each).
+
 [Verify the ZIP and start chatting](#quick-start-built-in-web-ui)
 
 [日本語](README.ja.md) · [Agent setup checklist](docs/AGENT_SETUP.md) · [Open WebUI](#using-with-open-webui) · [Verify your setup](#verification-commands)
@@ -32,7 +37,7 @@ On the RX 7900 XTX, Qwen4-35B-A3B `UD-IQ4_XS` decoded at **233.0 token/s** for a
 
 ## Response and model switching times on the RX 7900 XTX
 
-The tables and charts below show earlier development measurements. See the [release notes](release/v1/RELEASE_NOTES.md) for v0.1.3 results.
+The response times below are historical. We retested model switching with the v0.1.3 release candidate and the published v0.1.2 build. [v0.1.3 release notes](release/v1/RELEASE_NOTES.md)
 
 The built-in chat keeps your conversation when you switch models. On Windows x64 with 24 GiB of VRAM, we measured **generation speed**, **time to first visible text (TTFT)** and **time to the complete answer (E2E)**. Both times start when the request is sent.
 
@@ -43,27 +48,49 @@ The built-in chat keeps your conversation when you switch models. On Windows x64
 
 ### Model switching in the built-in Web UI
 
-We measured model selection to the ready indicator in Chrome, including release of the previous model. OS caches were retained. Initial load and warm-up are excluded.
+**Median switch times ranged from 1.474 to 4.791 seconds in v0.1.3.** We tested all 42 directions across seven configurations, five times each (210 switches).
 
-**Median seconds over five runs per direction.** Read from the row to the column.
+We timed each switch in Chrome from model selection until the ready indicator appeared. This includes releasing the previous model and excludes answer generation. We retained OS caches on Windows x64 with an RX 7900 XTX (24 GiB) and excluded initial loads and warm-up.
 
-|From ↓ / To →|Qwen4|Qwen3.8|Qwen3.6|Inkling|
-|---|---:|---:|---:|---:|
-|Qwen4|—|3.689|4.494|3.878|
-|Qwen3.8|3.922|—|4.555|3.919|
-|Qwen3.6|3.999|3.846|—|3.948|
-|Inkling|3.896|3.756|4.556|—|
+**v0.1.3 medians in seconds.** Read from the source row to the destination column.
 
-Qwen4 and Qwen3.6 are the 35B-A3B models. Qwen3.8 is the 27B model and Inkling denotes Inkling-2-Mini. Both Qwen3.8 and Inkling used their respective DFlash 2 drafts.
+|From ↓ / To →|Q4 IQ3|Q4 IQ4|Q3.8|Q3.6|Inkling|9B|27B Q3|
+|---|---:|---:|---:|---:|---:|---:|---:|
+|Q4 IQ3|—|4.591|3.626|4.321|3.938|1.474|2.984|
+|Q4 IQ4|4.220|—|3.673|4.351|3.971|1.548|3.005|
+|Q3.8|4.041|4.679|—|4.271|3.908|1.511|2.999|
+|Q3.6|4.106|4.791|3.788|—|4.009|1.598|2.982|
+|Inkling|3.998|4.719|3.597|4.477|—|1.547|2.986|
+|9B|3.820|4.477|3.390|4.156|3.817|—|2.842|
+|27B Q3|3.998|4.668|3.504|4.373|3.930|1.475|—|
 
-The 60 switches used the reusable worker. The chart below predates this improvement.
+Q4 IQ3 and IQ4 are Qwen4-35B-A3B (UD-IQ3_XXS and UD-IQ4_XS, both with MTP). Q3.8 is Qwen3.8-27B, Q3.6 is Qwen3.6-35B-A3B, and Inkling is 2 Mini. Q3.8 and Inkling use DFlash 2. The 9B and 27B Q3 entries are Qwen3.5 in Q4_K_M and Q3_K_M, respectively.
+
+**Comparison with v0.1.2.** We repeated all 12 directions shared by the four original configurations five times each on the published build. Totals and differences use unrounded medians.
+
+The sum of the 12 directional medians changed from **48.364 s to 48.080 s** (-0.6%). The v0.1.3 test cycled through seven configurations and the v0.1.2 test through four. File caching and switch order can affect the differences.
 
 <details>
-<summary>Switching times · medians, ranges and all 60 measurements</summary>
+<summary>Medians and changes for the 12 shared directions (seconds)</summary>
 
-![Switching times · medians, ranges and all 60 measurements](docs/images/switch-en.png)
+|From|To|v0.1.2|v0.1.3|Change (− is faster)|
+|---|---|---:|---:|---:|
+|Q4 IQ3|Q3.8|3.502|3.626|+0.124|
+|Q4 IQ3|Q3.6|4.470|4.321|-0.149|
+|Q4 IQ3|Inkling|4.016|3.938|-0.078|
+|Q3.8|Q4 IQ3|3.981|4.041|+0.060|
+|Q3.8|Q3.6|4.421|4.271|-0.150|
+|Q3.8|Inkling|3.992|3.908|-0.084|
+|Q3.6|Q4 IQ3|4.070|4.106|+0.036|
+|Q3.6|Q3.8|3.668|3.788|+0.120|
+|Q3.6|Inkling|4.157|4.009|-0.148|
+|Inkling|Q4 IQ3|4.025|3.998|-0.026|
+|Inkling|Q3.8|3.635|3.597|-0.038|
+|Inkling|Q3.6|4.428|4.477|+0.049|
 
 </details>
+
+![Median and range for 42 directions with changes for the 12 shared directions](docs/images/switch-en.png)
 
 ### Historical · Request-triggered E2E (one observation per direction, for reference only)
 

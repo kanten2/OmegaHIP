@@ -2,6 +2,11 @@
 
 Qwen4-35B-A3B processes long documents and generates answers faster. On the RX 7900 XTX, Adaptive MTP runs automatically with standard prefill precision.
 
+**Switch between 35B-class models in around 4 seconds.**<br>
+All 210 switches passed across 7 configurations and 42 directions.
+
+Tested on Windows x64 with an RX 7900 XTX (24 GiB). We retained OS caches and excluded initial loads and warm-up. For switches between 35B-class models, median times from model selection to the ready indicator ranged from 4.106 to 4.791 seconds across directions (5 runs each).
+
 ## What’s new since v0.1.2
 
 1. **Faster Qwen4 generation with Adaptive MTP.** On the RX 7900 XTX at temperature 0, OmegaHIP adjusts the verification width from 2 to 4 and returns to ordinary decoding when speculation stops helping.
