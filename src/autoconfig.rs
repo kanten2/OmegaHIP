@@ -145,6 +145,7 @@ fn required_bytes(arch:&str, weight:usize, ctx:usize, draft:bool) -> usize {
         "inkling2_loop" => (INKLING_WORKSPACE_OVERHEAD_BYTES,
             ctx.div_ceil(1024).saturating_mul(INKLING_KV_BYTES_PER_1K),INKLING_DRAFT_OVERHEAD_BYTES),
         "qwen4exp" => (512*MIB,if ctx<=4096{ctx.max(2048).saturating_mul(96*1024)}else{4096*96*1024+(ctx-4096).saturating_mul(27*1024)},0),
+        "muse-glimmer" => (256*MIB,80*MIB+ctx.saturating_mul(13*2*128*4),2048*MIB),
         _ => (768*MIB,ctx.saturating_mul(128*1024),1536*MIB),
     };
     weight.saturating_add(workspace).saturating_add(kv)
@@ -269,6 +270,20 @@ fn find_sibling_dflash_draft(model_path: &Path) -> Option<PathBuf> {
     None
 }
 
+fn find_sibling_muse_dflash(model_path: &Path) -> Option<PathBuf> {
+    let dir = model_path.parent()?;
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() || path == model_path { continue; }
+        let name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
+        if name.ends_with(".gguf") && name.contains("dflash") && name.contains("muse") {
+            return Some(path);
+        }
+    }
+    None
+}
+
 impl RuntimeProfile {
     pub(crate) fn detect(
         device: Option<&DeviceInfo>,
@@ -293,7 +308,7 @@ impl RuntimeProfile {
             .or_else(|| (architecture=="inkling2_loop").then(||std::env::var_os("INKLING_SPEC_DRAFT_GGUF")).flatten().map(PathBuf::from))
             .or_else(|| {
                 if architecture == "inkling2_loop" && std::env::var("INKLING_SPEC_DFLASH2").as_deref() != Ok("0") {
-                    find_sibling_dflash_draft(&opts.model_path)
+                    find_sibling_dflash_draft(&opts.model_path) } else if architecture == "muse-glimmer" && std::env::var("MUSE_DFLASH").as_deref() != Ok("0") { find_sibling_muse_dflash(&opts.model_path)
                 } else {
                     None
                 }
@@ -321,7 +336,7 @@ impl RuntimeProfile {
 
         if let Some(dev)=device {
             let draft=draft_path.is_some() && (architecture=="qwen35" ||
-                (architecture=="inkling2_loop" && std::env::var("INKLING_SPEC_DFLASH2").as_deref()!=Ok("0")));
+                (architecture=="inkling2_loop" && std::env::var("INKLING_SPEC_DFLASH2").as_deref()!=Ok("0")) || (architecture=="muse-glimmer" && std::env::var("MUSE_DFLASH").as_deref()!=Ok("0")));
             let gpu=crate::doctor::gpu(dev);
             let plan=estimate(gguf, draft_path.as_deref().filter(|_|draft), &gpu,
                 &crate::doctor::system(), requested,Some(vram_free))?;
@@ -805,7 +820,7 @@ pub fn estimate(m:&GgufModel,draft:Option<&Path>,gpu:&Value,sys:&Value,requested
     let total=gpu["vram_bytes"].as_u64().ok_or("No GPU")? as usize;
     let cap=free.unwrap_or(total).min(total);
     let default=match arch{
-        "qwen4exp"|"inkling2_loop"=>4096,
+        "qwen4exp"|"inkling2_loop"|"muse-glimmer"=>4096,
         "qwen35"=>2048,
         "qwen35moe"=>choose_generic_context(24<<30,weight,m),
         _=>return Err("Unsupported architecture".into()),
@@ -821,6 +836,7 @@ pub fn estimate(m:&GgufModel,draft:Option<&Path>,gpu:&Value,sys:&Value,requested
         optional=match arch{
             "inkling2_loop" if std::env::var("INKLING_SPEC_DFLASH2").as_deref()!=Ok("0")=>INKLING_DRAFT_OVERHEAD_BYTES.max(size.saturating_add(192*MIB)),
             "qwen35"=> (1536*MIB).max(size.saturating_add(384*MIB)),
+            "muse-glimmer"=> (2048*MIB).max(size.saturating_add(256*MIB)),
             _=>0,
         };
     }
@@ -920,6 +936,16 @@ fn small_dense_budget(){
         assert_eq!(plan["draft"],false);
     }
     assert_eq!(select("qwen35-9b",5_669_554_176,0,6<<30,2048,false)["status"],"insufficient_vram");
+    let w = 15_686_273_440usize;
+    let d = 2048 * MIB;
+    let p24 = select("muse-glimmer", w, d, 24 << 30, 32768, false);
+    assert_eq!(p24["status"], "recommended");
+    assert_eq!(p24["draft"], true);
+    let p16 = select("muse-glimmer", w, d, 16 << 30, 4096, false);
+    assert_eq!(p16["draft"], false);
+    assert_eq!(p16["status"], "fits_reduced");
+    let p12 = select("muse-glimmer", w, d, 12 << 30, 4096, false);
+    assert_eq!(p12["status"], "insufficient_vram");
 }
 #[test]
 fn capacity_matrix(){

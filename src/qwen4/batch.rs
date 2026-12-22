@@ -336,6 +336,7 @@ impl<'a> Batch<'a>{
         let fast_wmma=std::env::var("QWEN4_PREFILL_FAST_WMMA").as_deref()==Ok("1");
         let mode=std::env::var("QWEN4_INT8_WMMA").ok().or_else(||fast_wmma.then(||"full".to_string()));
         if fast_wmma {
+            crate::startup::set("prefill_mode", "fast");
             for name in ["qsa_score_stride","qsa_select_compact","qsa_gqa_scores_compact","qsa_gqa_probs_compact","qsa_gqa_values_compact","qsa_gqa_scores_wmma","qsa_gqa_values_wmma","qsa_gqa_flash_wmma","gu_iq3xxs_fast","gu_iq3s_fast","gu_iq4xs_fast","down_iq4xs_fast","down_q4k_fast","down_iq3s_fast"] {
                 if !batch.ops.funcs.contains_key(name) {
                     batch.ops.funcs.insert(name,batch.ops._module.func(&CString::new(name)?)?);

@@ -635,31 +635,3 @@ extern "C" __global__ __launch_bounds__(128) void q4_bw_q6_m2(
         out1[row] = v1;
     }
 }
-
-// Phase 2: GPU sparse candidate extractor for lossless speculative sampling (temp > 0).
-// Scans 248K logits on GPU in ~0.02 ms and extracts only entries >= max - delta (up to 1024).
-extern "C" __global__ __launch_bounds__(256) void q4_spec_extract(
-        const float* __restrict__ logits, int vocab, const float* __restrict__ groups_choice,
-        float delta, uint32_t* __restrict__ out_count, int* __restrict__ out_ids, float* __restrict__ out_vals) {
-    __shared__ float s_max;
-    const int tid = threadIdx.x;
-    if (tid < 32) {
-        // Choice layout is { float value; int id; } (8 bytes = 2 floats).
-        float m = -INFINITY;
-        for (int i = tid; i < 256; i += 32) m = fmaxf(m, groups_choice[2 * i]);
-        for (int mask = 16; mask; mask >>= 1) m = fmaxf(m, __shfl_xor(m, mask, 32));
-        if (!tid) s_max = m;
-    }
-    __syncthreads();
-    const float cutoff = s_max - delta;
-    for (int i = blockIdx.x * 256 + tid; i < vocab; i += gridDim.x * 256) {
-        const float v = logits[i];
-        if (v >= cutoff) {
-            const uint32_t slot = atomicAdd(out_count, 1u);
-            if (slot < 1024u) {
-                out_ids[slot] = i;
-                out_vals[slot] = v;
-            }
-        }
-    }
-}

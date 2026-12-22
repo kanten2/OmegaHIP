@@ -1,105 +1,31 @@
-# OmegaHIP v0.1.3 · Local chat on AMD Radeon
+# OmegaHIP v0.1.4 · Local chat on AMD Radeon
 
 A Windows x64 Rust/HIP engine with a built-in chat page and an OpenAI-compatible chat API. You can start with one model. No Rust toolchain, Python or environment variables are needed for the packaged app.
 
-**Switch between 35B-class models in around 4 seconds.**<br>
-All 210 switches passed across 7 configurations and 42 directions.
-
-Tested on Windows x64 with an RX 7900 XTX (24 GiB). We retained OS caches and excluded initial loads and warm-up. For switches between 35B-class models, median times from model selection to the ready indicator ranged from 4.106 to 4.791 seconds across directions (5 runs each).
-
-[Verify the ZIP and start chatting](#quick-start-built-in-web-ui)
+[Verify the ZIP and start chatting](#quick-start-built-in-web-ui) · [Release notes and prefill tables](release/v1/RELEASE_NOTES.md)
 
 [日本語](README.ja.md) · [Agent setup checklist](docs/AGENT_SETUP.md) · [Open WebUI](#using-with-open-webui) · [Verify your setup](#verification-commands)
 
-## What’s new since v0.1.2
+## Choosing a model
 
-1. **Faster Qwen4 generation with Adaptive MTP.** On the RX 7900 XTX at temperature 0, OmegaHIP adjusts the verification width from 2 to 4 and returns to ordinary decoding when speculation stops helping.
-2. **A second Qwen4 quantization.** Choose [`UD-IQ4_XS`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-IQ4_XS) or the existing `UD-IQ3_XXS`. Keep both GGUF shards of the same quantization together. No conversion is needed.
-3. **Qwen4 context expands from 4K to 128K.** For long documents and conversations, direct `serve` accepts `--ctx` up to 131,072. The usable length depends on quantization and available VRAM.
-4. **Faster long prompts.** Standard Qwen4 prefill reuses weights across input tokens and speeds up attention. An optional `FAST_WMMA` mode offers higher throughput.
-5. **A 27B option for 16 GiB cards.** Qwen3.5-27B Q3_K_M used about 13.67 GiB of dedicated VRAM at a context of 2,048 on an RX 7900 XTX with a simulated 16 GiB limit. Physical 16 GiB cards remain untested.
-6. **Faster prefill and decoding for 27B models.** Optimized matrix operations accelerate Qwen3.8-27B and Qwen3.5-27B Q3_K_M without external BLAS libraries.
-7. **Better GPU selection at startup.** OmegaHIP skips unsupported integrated GPUs and prefers the supported discrete card with the most VRAM. Check the selected GPU and driver version with `omega-hip.exe doctor --report`.
-8. **Improved Qwen4 sampling.** Speculative decoding now supports positive temperatures with `0 < top_p < 1`. It accounts for the entire vocabulary and checks all scores when the candidate list is insufficient.
+| What you want | Start with | Setup |
+|---|---|---|
+| New in v0.1.4 · chat and code | **Muse Glimmer 1.5 30B** INT4-Q4_K | One GGUF, optional DFlash 2 |
+| Long documents | Qwen4-35B-A3B UD-IQ3_XXS or UD-IQ4_XS | Both shards of one quantization |
+| A smaller memory footprint | Qwen3.5-9B Q4_K_M | 2,048 context, no draft |
 
-**Start with standard prefill.** To try faster long prompts, set `$env:QWEN4_PREFILL_FAST_WMMA="1"` in PowerShell before launch. Rounding can change the answer. Set it to `"0"` and restart to restore standard prefill.
+### Muse Glimmer 1.5 · Generation speed
 
-On the RX 7900 XTX, Qwen4-35B-A3B `UD-IQ4_XS` decoded at **233.0 token/s** for a short prompt (36 in, 64 out) and **154.1 token/s** for a 512-token response. Both used standard settings at temperature 0. [Test conditions and long prompts](release/v1/RELEASE_NOTES.md)
-
-![OmegaHIP built-in chat with the model picker at the top left and language switch at the top right.](docs/images/chat-en.png)
-
-<details>
-<summary>Historical setup illustration. Follow the current instructions below.</summary>
-
-![Historical setup illustration. Follow the current instructions below.](docs/images/overview-en.png)
-
-</details>
-
-## Response and model switching times on the RX 7900 XTX
-
-The response times below are historical. We retested model switching with the v0.1.3 release candidate and the published v0.1.2 build. [v0.1.3 release notes](release/v1/RELEASE_NOTES.md)
-
-The built-in chat keeps your conversation when you switch models. On Windows x64 with 24 GiB of VRAM, we measured **generation speed**, **time to first visible text (TTFT)** and **time to the complete answer (E2E)**. Both times start when the request is sent.
-
-|Already loaded · 128 output tokens|Speed|TTFT|E2E|
+| Task | Generated tokens | Decode (token/s) | Time to finish |
 |---|---:|---:|---:|
-|Qwen4-35B-A3B · greedy sampling without speculative decoding, 2,048 context, 39 of 40 input positions reused|**110.46 tok/s**|**38.5 ms**|**1.188 s**|
-|Qwen3.8-27B + DFlash 2 · number sequence, no reuse|**72.72 tok/s**|192.4 ms|1.970 s|
+| Code | 255 | **119.56** | 2.35 s |
+| English | 255 | 61.75 | 4.24 s |
+| Japanese | 255 | 48.82 | 5.34 s |
+| Number sequence | 247 | 319.80 | 0.85 s |
 
-### Model switching in the built-in Web UI
+Windows x64 · RX 7900 XTX (24 GiB) · Muse Glimmer 1.5 30B INT4-Q4_K · DFlash 2 · default settings. Two HTTP runs averaged per task. Predictable sequences benefit most from speculative decoding. Use the language rows to gauge chat speed.
 
-**Median switch times ranged from 1.474 to 4.791 seconds in v0.1.3.** We tested all 42 directions across seven configurations, five times each (210 switches).
-
-We timed each switch in Chrome from model selection until the ready indicator appeared. This includes releasing the previous model and excludes answer generation. We retained OS caches on Windows x64 with an RX 7900 XTX (24 GiB) and excluded initial loads and warm-up.
-
-**v0.1.3 medians in seconds.** Read from the source row to the destination column.
-
-|From ↓ / To →|Q4 IQ3|Q4 IQ4|Q3.8|Q3.6|Inkling|9B|27B Q3|
-|---|---:|---:|---:|---:|---:|---:|---:|
-|Q4 IQ3|—|4.591|3.626|4.321|3.938|1.474|2.984|
-|Q4 IQ4|4.220|—|3.673|4.351|3.971|1.548|3.005|
-|Q3.8|4.041|4.679|—|4.271|3.908|1.511|2.999|
-|Q3.6|4.106|4.791|3.788|—|4.009|1.598|2.982|
-|Inkling|3.998|4.719|3.597|4.477|—|1.547|2.986|
-|9B|3.820|4.477|3.390|4.156|3.817|—|2.842|
-|27B Q3|3.998|4.668|3.504|4.373|3.930|1.475|—|
-
-Q4 IQ3 and IQ4 are Qwen4-35B-A3B (UD-IQ3_XXS and UD-IQ4_XS, both with MTP). Q3.8 is Qwen3.8-27B, Q3.6 is Qwen3.6-35B-A3B, and Inkling is 2 Mini. Q3.8 and Inkling use DFlash 2. The 9B and 27B Q3 entries are Qwen3.5 in Q4_K_M and Q3_K_M, respectively.
-
-**Comparison with v0.1.2.** We repeated all 12 directions shared by the four original configurations five times each on the published build. Totals and differences use unrounded medians.
-
-The sum of the 12 directional medians changed from **48.364 s to 48.080 s** (-0.6%). The v0.1.3 test cycled through seven configurations and the v0.1.2 test through four. File caching and switch order can affect the differences.
-
-<details>
-<summary>Medians and changes for the 12 shared directions (seconds)</summary>
-
-|From|To|v0.1.2|v0.1.3|Change (− is faster)|
-|---|---|---:|---:|---:|
-|Q4 IQ3|Q3.8|3.502|3.626|+0.124|
-|Q4 IQ3|Q3.6|4.470|4.321|-0.149|
-|Q4 IQ3|Inkling|4.016|3.938|-0.078|
-|Q3.8|Q4 IQ3|3.981|4.041|+0.060|
-|Q3.8|Q3.6|4.421|4.271|-0.150|
-|Q3.8|Inkling|3.992|3.908|-0.084|
-|Q3.6|Q4 IQ3|4.070|4.106|+0.036|
-|Q3.6|Q3.8|3.668|3.788|+0.120|
-|Q3.6|Inkling|4.157|4.009|-0.148|
-|Inkling|Q4 IQ3|4.025|3.998|-0.026|
-|Inkling|Q3.8|3.635|3.597|-0.038|
-|Inkling|Q3.6|4.428|4.477|+0.049|
-
-</details>
-
-![Median and range for 42 directions with changes for the 12 shared directions](docs/images/switch-en.png)
-
-### Historical · Request-triggered E2E (one observation per direction, for reference only)
-
-In a separate test, we asked the auto router for Mount Fuji’s height in one Japanese sentence. **Time from sending the prompt to receiving the complete answer** includes both switching and generation. The UI and E2E tests used different runs, so subtracting their times cannot isolate generation time.
-
-|Switch triggered by the request|Output tokens|TTFT|E2E including switch|
-|---|---:|---:|---:|
-|Qwen4 → Qwen3.8-27B + DFlash 2|12|5.645 s|**5.915 s**|
-|Qwen3.8-27B + DFlash 2 → Qwen4|13|9.878 s|**9.987 s**|
+**Working with long prompts?** On the 7,733-token test, Muse took **13.25 s** to finish by default and **10.45 s** with Fast prefill (FP16). Changing the mode can change the answer.
 
 ## GPU and memory requirements
 
@@ -109,30 +35,43 @@ In a separate test, we asked the auto router for Mount Fuji’s height in one Ja
 |`gfx1101`, `gfx1102`|Experimental. Prebuilt kernels passed static checks only. No hardware tests.|
 |RDNA4 (`gfx1200`, `gfx1201`)|Experimental. Prebuilt kernels passed static checks only. No hardware tests. WMMA is disabled for safety. Numerical behavior and speed still need testing on these GPUs.|
 
-The four standard models and benchmarks assume **24 GiB of VRAM**. On cards with **16 GiB or less**, the base model, optional draft and working buffers may exceed available VRAM. For Qwen4, we recommend **64 GiB of system RAM**. Testing used 128 GiB. Treat 32 GiB as a possible minimum only. We have not tested memory pressure at 32 or 64 GiB.
+The larger models and benchmarks assume **24 GiB of VRAM**. On cards with **16 GiB or less**, the base model, optional draft and working buffers may exceed available VRAM. For Qwen4, we recommend **64 GiB of system RAM**. Testing used 128 GiB. Treat 32 GiB as a possible minimum only. We have not tested memory pressure at 32 or 64 GiB.
 
 On another GPU or with less than 24 GiB of VRAM, check available memory and DLL compatibility first. Start with the base alone, a short prompt and a small output limit (e.g. 32 tokens). Check the answer and memory use before increasing the limit or adding a draft.
 
 ## Quick Start (Built-in Web UI)
 
-Download the Windows ZIP and its .zip.sha256 from the [official release](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.3). Before extraction, run this line in PowerShell in the download folder. Continue only if it prints **True** and you trust the source. A checksum alone cannot identify the publisher.
+Download the Windows ZIP and its .zip.sha256 from the [official release](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.4). Before extraction, run this line in PowerShell in the download folder. Continue only if it prints **True** and you trust the source. A checksum alone cannot identify the publisher.
 
 ~~~powershell
-$z='omega-hip-v0.1.3-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
+$z='omega-hip-v0.1.4-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
 ~~~
 
 The executable is unsigned. If SmartScreen warns about an unrecognized app, check the filename and source before choosing **More info → Run anyway**. Stop on errors, a policy block or a malware alert. Keep protection enabled.
 
-1. **Extract the release.** From the repository’s Releases page, get `omega-hip-v0.1.3-windows-x64.zip` and its `.sha256` sidecar. Compare the ZIP’s SHA-256 before extracting the entire archive into a new writable folder. GitHub’s source archive has no ready-to-run executable. Install a compatible AMD driver and the Microsoft Visual C++ x64 runtime.
+1. **Extract the release.** From the repository’s Releases page, get `omega-hip-v0.1.4-windows-x64.zip` and its `.sha256` sidecar. Compare the ZIP’s SHA-256 before extracting the entire archive into a new writable folder. GitHub’s source archive has no ready-to-run executable. Install a compatible AMD driver and the Microsoft Visual C++ x64 runtime.
 2. **Prepare the DLLs.** Use `omega-hip.exe setup --dry-run` and `omega-hip.exe setup --apply` as described below or follow the manual DLL table.
 3. **Add the base GGUF** to `models/`. For Qwen4, put both shards together. Drafts are optional and go beside the base file. Run `omega-hip.exe doctor` afterwards.
 4. **Double-click `start-webui.bat`.** Select a model at [the local chat page](http://127.0.0.1:19488/), wait for **GPU load complete**, and send a message. If the browser does not open, use the printed Web UI URL. Stop generation in the page. To stop the server, press Ctrl+C in its console and answer Y if prompted.
+
+### Choose a model and switch prompt processing modes
+
+In the folder router’s built-in chat, select **Muse Glimmer 1.5 30B** or **Qwen4-35B-A3B (UD-IQ3_XXS or UD-IQ4_XS)**. On supported hardware, the button **to the right of Thinking** shows the current prompt processing mode.
+
+| Button | When to use it |
+|---|---|
+| **Standard** (default, gray) | Everyday chat and comparisons with default settings |
+| **Fast** (mint green) | Reduce the wait before the first reply to a long prompt. Rounding differences can change the answer. |
+
+Click the button to switch modes and reload the model. Your draft and Thinking selection stay in place. The browser remembers the choice by model ID, so each Qwen4 quantization can use a different mode. The **Fast prefill** badge appears when Fast is active. The built-in benchmark records the mode used for the run (`prefill_mode`).
+
+The picker omits the Recommended label and keeps notices such as Reduced, Insufficient VRAM and RAM warning. **DFlash 2 paired** means a draft was found. **Built-in MTP supported** describes Qwen4’s capability. Check the status bar after loading to see which features are active.
 
 ### Check memory before loading
 
 Start the folder router even with an empty `models/`. The guide links to the model repositories. Review and copy an `hf` command, then run it yourself in the application directory. OmegaHIP does not download weights. Place all shards together and keep DFlash 2 beside its base. Unload any active model, choose **Rescan models** and check the badges in all tabs. The local router also accepts a same-origin JSON POST with `{}` at `/api/models/rescan`.
 
-The RX 7900 XTX (24 GiB) is the tested configuration. Other cards are experimental. Check `doctor --json` for the per-model `fitness`. Estimates include the uploaded GGUF regions, workspace, context, optional draft and a 1 GiB WDDM reserve. The worker checks current free memory again. `recommended` uses normal settings. `fits_reduced` drops the draft or MTP first, then reduces cache and supported prefill widths, then limits automatic context. Explicit context stays fixed. `insufficient_vram` blocks the load. The four standard files exceed the 16, 12 and 8 GiB budgets even at minimum settings. Use the exact smaller quantization below. Unknown means the file or device could not be assessed.
+The RX 7900 XTX (24 GiB) is the tested configuration. Other cards are experimental. Check `doctor --json` for the per-model `fitness`. Estimates include the uploaded GGUF regions, workspace, context, optional draft and a 1 GiB WDDM reserve. The worker checks current free memory again. `recommended` uses normal settings. `fits_reduced` drops the draft or MTP first, then reduces cache and supported prefill widths, then limits automatic context. Explicit context stays fixed. `insufficient_vram` blocks the load. For 8, 12 or 16 GiB, start with Qwen3.5-9B Q4_K_M. Unknown means the file or device could not be assessed.
 
 Qwen4 maps PLE in system memory. Prefer 64 GiB or more and check available RAM before switching. At 32 GiB or less, or below 8 GiB free, expect a warning. For testing only, `OMEGA_VRAM_LIMIT_GIB` and `OMEGA_RAM_LIMIT_GIB` cap reported capacities at positive whole GiB. Unset both to use physical values. These caps do not emulate slower hardware or constrain OS allocations. Rebuild with `cargo build --release --locked`.
 
@@ -140,7 +79,7 @@ Qwen4 maps PLE in system memory. Prefer 64 GiB or more and check available RAM b
 
 Use [Qwen3.5-9B Q4_K_M](https://huggingface.co/unsloth/Qwen3.5-9B-GGUF) (5.68 GB, text only) with 2,048 context and no draft. We tested simulated capacity limits on the RX 7900 XTX. Physical 8 / 12 / 16 GiB cards, other 9B quantizations and image input remain unverified.
 
-Check available space and get approval before downloading. Copy the command from the empty model guide, run it in the application directory, then select **Rescan models**. Check the recommendation and `fitness` in `doctor --json`.
+Check available space and get approval before downloading. Copy the command from the empty model guide, run it in the application directory, then select **Rescan models**. Check the model picker for memory warnings. Models that fit at standard settings have no “Recommended” label. See `fitness` in `doctor --json` for details.
 
     hf download unsloth/Qwen3.5-9B-GGUF Qwen3.5-9B-Q4_K_M.gguf --revision 3885219b6810b007914f3a7950a8d1b469d598a5 --local-dir models
 
@@ -153,6 +92,31 @@ RX 7900 XTX auto-configuration enables WMMA for 64-token Q3_K FFN tiles. Accumul
 For a kernel rebuild, run `python -B tools/build_hip_targets.py --rocm <ROCm> --ggml <ggml-src> --nvfp4 <nvfp4-src> --only qwen35-embed-q3k qwen35-q3k-prefill`, replace `--only qwen35-embed-q3k qwen35-q3k-prefill` with `--verify` for the full check, then run `cargo build --release --locked`.
 
 
+
+## Muse Glimmer 1.5 · Text chat
+
+| To use | Place in `models/` |
+|---|---|
+| Text chat | `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` |
+| DFlash 2 | Add `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` next to the base |
+
+Rescan models or restart the router. The server pairs the draft when the memory budget allows. Check `omega-hip.exe doctor --report` for `Muse Glimmer 1.5` and `Q4_K / paired`. Pairing shows file discovery. The active setting depends on available VRAM.
+
+Use `/v1/chat/completions` for JSON or SSE, parallel function calls and follow-up turns. The client executes the functions. Muse accepts `reasoning_effort` values `low`, `medium`, `high` and `xhigh`. Text input only. No `mmproj` file is needed.
+
+| Variable | Default | Effect |
+|---|---:|---|
+| `MUSE_DFLASH` | 1 | Allow draft pairing. Set 0 for base only. |
+| `MUSE_DFLASH_SAMPLE` | 1 | Enable speculative sampling above temperature 0. |
+| `MUSE_DFLASH_FALLBACK` | 1 | Switch back to ordinary decoding when acceptance drops. |
+| `MUSE_REPACK` | 1 | Reorder weights at load time. |
+| `MUSE_PREFIX_SLOTS` | 4 | Number of conversation prefixes to keep for later turns. |
+| `MUSE_PREFIX_RAM_MIB` | 2048 | System RAM budget for saved prefixes in MiB. |
+| `MUSE_WMMA` | 0 | Try FP16 prefill on RX 7900 XTX. Rounding may change replies. |
+
+Set variables before launch and restart after changes. Use `MUSE_DRAFT_GGUF` for the diagnostic CLI draft and `MUSE_PROFILE_PREFILL=1` for timing. `MUSE_DECODE_GRAPH`, `MUSE_VERIFY_GRAPH`, `MUSE_TREE` and `MUSE_LOOKUP` are experimental and off by default.
+
+- **Rebuild**: `python -X utf8 tools/build_hip_targets.py --rocm <ROCm> --ggml <ggml-src> --nvfp4 <nvfp4-src> --only muse-glimmer muse-glimmer-wmma` → `--verify` → `cargo build --release --locked`.
 
 ## Portable runtime setup
 
@@ -253,10 +217,11 @@ On the same Windows host, create an OpenAI-compatible connection using **`http:/
 
 Match the filenames and quantizations in the README and check each provider’s terms. For Qwen4, download both shards.
 
-Use the tested [Unsloth](https://huggingface.co/unsloth) quantizations below. Match the exact family, size and quantization. Keep the base names shown. A model listing is a filename check, not proof of compatibility or available memory.
+For Qwen and Inkling, use the tested [Unsloth](https://huggingface.co/unsloth) quantizations. Match the exact family, size and quantization. Keep the base names shown. A model listing is a filename check, not proof of compatibility or available memory.
 
 |Base GGUF|HIP|llama.dll and dependencies|nvfp4_hip.dll|
 |---|:---:|:---:|:---:|
+|Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf|Yes|No|No|
 |Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf + shard 2|Yes|No|No|
 |Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf + shard 2|Yes|No|No|
 |Qwen3.8-27B-UD-Q4_K_M.gguf|Yes|Yes|No|
@@ -271,7 +236,7 @@ The external DLLs described here, including `llama.dll` and `nvfp4_hip.dll`, wer
 - **Vocabulary and Inkling.** From the Windows gfx1100 [Inkling llama.cpp v0.2.3 release](https://github.com/kanten2/llama.cpp-inkling-rdna3/releases/tag/v0.2.3), copy `llama.dll`, `ggml.dll`, `ggml-base.dll`, a compatible `ggml-cpu-*.dll` (tested with haswell) and `libomp.dll` from its `runtime/bin/`. Add that build’s `nvfp4_hip.dll` (ABI 1) for Inkling. A broken optional DLL can still prevent loading. Avoid mixing builds.
 - **Search order.** An explicit `--runtime-bin` selects only that directory. Otherwise the server checks `runtime/bin/` beside the executable, then the executable directory, then PATH in order. In each directory it tries `amdhip64_7.dll`, `amdhip64_6.dll`, then `amdhip64.dll`. The first matching directory wins. Older names are recognized but compatibility is not guaranteed. Keep the whole set together.
 - **Discovery.** The auto router scans the root and one subdirectory level at startup. Rescan after file changes. Files starting with `mmproj` or containing `draft` or `dflash` are excluded as bases, case-insensitively. Only the first shard is listed and all declared pieces must exist. Qwen4 requires the exact suffix `-00001-of-00002.gguf` and its sibling `-00002-of-00002.gguf`. Router IDs omit the extension and shard suffix. Case-insensitive collisions get `-2`, `-3`, etc. Direct mode defaults to the file stem including any shard suffix unless `--model-id` is set.
-- **Drafts.** Use `Qwen3.8-27B-DFlash2-Q4_K_M.gguf` or `Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf` beside the corresponding base. The router and file-drop launcher detect these names automatically. For direct Qwen3.8 `serve`, pass `--draft`. See [exact matching rules](docs/AGENT_SETUP.md#draft-selection). Use temperature 0 for speculation. Low VRAM can disable it.
+- **Qwen3.8 and Inkling drafts.** Use `Qwen3.8-27B-DFlash2-Q4_K_M.gguf` or `Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf` beside the corresponding base. The router and file-drop launcher detect these names automatically. For direct Qwen3.8 `serve`, pass `--draft`. See [exact matching rules](docs/AGENT_SETUP.md#draft-selection). Use temperature 0 for speculation. Low VRAM can disable it.
 
 ## Verification Commands
 
@@ -283,7 +248,7 @@ Use PowerShell in the extracted directory. Run only the commands for the files y
 .\omega-hip.exe inspect-dflash .\models\Inkling-2-Mini-UD-Q4_K_M.gguf .\models\Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf
 ~~~
 
-Help prints `OmegaHIP v0.1.3`. Each matching base/draft pair should exit with code 0 and print `layers=`, `width=`, `block=`, `window=`, `mask=`, `tensors=` and `taps=`. Skip draft inspection for Qwen4 and Qwen3.6.
+Help prints `OmegaHIP v0.1.4`. Each matching base/draft pair should exit with code 0 and print `layers=`, `width=`, `block=`, `window=`, `mask=`, `tensors=` and `taps=`. Skip draft inspection for Qwen4 and Qwen3.6.
 
 **Start one server** if the BAT is not running. The first command mirrors folder mode without opening a browser. The second is a direct example for the Qwen3.8 pair. Stop the first before running the second.
 
@@ -319,6 +284,86 @@ Send a short prompt and check the answer. If the list is empty or startup fails,
 Give the agent the repository URL and [this checklist](docs/AGENT_SETUP.md). Confirm model choice, destination and free space before downloading. Reuse trusted local DLLs and GGUFs. Never terminate unrelated inference processes or change firewall settings. Report the selected model, port, checks and any missing dependencies. A list alone does not confirm inference.
 
 > Set up OmegaHIP from this repository’s Windows release. Reuse my existing models and runtime, check before large downloads, verify a short response, and tell me how to reopen and stop the app.
+
+<details>
+<summary>Earlier versions · chat screenshots and v0.1.3 switching tests (210 switches)</summary>
+
+![OmegaHIP built-in chat with the model picker at the top left and language switch at the top right.](docs/images/chat-en.png)
+
+<details>
+<summary>Historical setup illustration. Follow Quick Start above.</summary>
+
+![Historical setup illustration. Follow Quick Start above.](docs/images/overview-en.png)
+
+</details>
+
+## Response and model switching times on the RX 7900 XTX
+
+The response times below are historical. We retested model switching with the v0.1.3 release candidate and the published v0.1.2 build. [v0.1.3 release notes](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.3)
+
+The built-in chat keeps your conversation when you switch models. On Windows x64 with 24 GiB of VRAM, we measured **generation speed**, **time to first visible text (TTFT)** and **time to the complete answer (E2E)**. Both times start when the request is sent.
+
+|Already loaded · 128 output tokens|Speed|TTFT|E2E|
+|---|---:|---:|---:|
+|Qwen4-35B-A3B · greedy sampling without speculative decoding, 2,048 context, 39 of 40 input positions reused|**110.46 tok/s**|**38.5 ms**|**1.188 s**|
+|Qwen3.8-27B + DFlash 2 · number sequence, no reuse|**72.72 tok/s**|192.4 ms|1.970 s|
+
+### Model switching in the built-in Web UI
+
+**Median switch times ranged from 1.474 to 4.791 seconds in v0.1.3.** We tested all 42 directions across seven configurations, five times each (210 switches).
+
+We timed each switch in Chrome from model selection until the ready indicator appeared. This includes releasing the previous model and excludes answer generation. We retained OS caches on Windows x64 with an RX 7900 XTX (24 GiB) and excluded initial loads and warm-up.
+
+**v0.1.3 medians in seconds.** Read from the source row to the destination column.
+
+|From ↓ / To →|Q4 IQ3|Q4 IQ4|Q3.8|Q3.6|Inkling|9B|27B Q3|
+|---|---:|---:|---:|---:|---:|---:|---:|
+|Q4 IQ3|—|4.591|3.626|4.321|3.938|1.474|2.984|
+|Q4 IQ4|4.220|—|3.673|4.351|3.971|1.548|3.005|
+|Q3.8|4.041|4.679|—|4.271|3.908|1.511|2.999|
+|Q3.6|4.106|4.791|3.788|—|4.009|1.598|2.982|
+|Inkling|3.998|4.719|3.597|4.477|—|1.547|2.986|
+|9B|3.820|4.477|3.390|4.156|3.817|—|2.842|
+|27B Q3|3.998|4.668|3.504|4.373|3.930|1.475|—|
+
+Q4 IQ3 and IQ4 are Qwen4-35B-A3B (UD-IQ3_XXS and UD-IQ4_XS, both with MTP). Q3.8 is Qwen3.8-27B, Q3.6 is Qwen3.6-35B-A3B, and Inkling is 2 Mini. Q3.8 and Inkling use DFlash 2. The 9B and 27B Q3 entries are Qwen3.5 in Q4_K_M and Q3_K_M, respectively.
+
+**Comparison with v0.1.2.** We repeated all 12 directions shared by the four original configurations five times each on the published build. Totals and differences use unrounded medians.
+
+The sum of the 12 directional medians changed from **48.364 s to 48.080 s** (-0.6%). The v0.1.3 test cycled through seven configurations and the v0.1.2 test through four. File caching and switch order can affect the differences.
+
+<details>
+<summary>Medians and changes for the 12 shared directions (seconds)</summary>
+
+|From|To|v0.1.2|v0.1.3|Change (− is faster)|
+|---|---|---:|---:|---:|
+|Q4 IQ3|Q3.8|3.502|3.626|+0.124|
+|Q4 IQ3|Q3.6|4.470|4.321|-0.149|
+|Q4 IQ3|Inkling|4.016|3.938|-0.078|
+|Q3.8|Q4 IQ3|3.981|4.041|+0.060|
+|Q3.8|Q3.6|4.421|4.271|-0.150|
+|Q3.8|Inkling|3.992|3.908|-0.084|
+|Q3.6|Q4 IQ3|4.070|4.106|+0.036|
+|Q3.6|Q3.8|3.668|3.788|+0.120|
+|Q3.6|Inkling|4.157|4.009|-0.148|
+|Inkling|Q4 IQ3|4.025|3.998|-0.026|
+|Inkling|Q3.8|3.635|3.597|-0.038|
+|Inkling|Q3.6|4.428|4.477|+0.049|
+
+</details>
+
+![Median and range for 42 directions with changes for the 12 shared directions](docs/images/switch-en.png)
+
+### Historical · Request-triggered E2E (one observation per direction, for reference only)
+
+In a separate test, we asked the auto router for Mount Fuji’s height in one Japanese sentence. **Time from sending the prompt to receiving the complete answer** includes both switching and generation. The UI and E2E tests used different runs, so subtracting their times cannot isolate generation time.
+
+|Switch triggered by the request|Output tokens|TTFT|E2E including switch|
+|---|---:|---:|---:|
+|Qwen4 → Qwen3.8-27B + DFlash 2|12|5.645 s|**5.915 s**|
+|Qwen3.8-27B + DFlash 2 → Qwen4|13|9.878 s|**9.987 s**|
+
+</details>
 
 ## Inkling 2 Mini development history
 
@@ -392,6 +437,7 @@ On the RX 7900 XTX, eight CLI workloads (452 output tokens, same executable, ABB
 
 Rebuild using `cargo build --release --locked`. If changing the MTP kernel, first run `python tools/build_hip_targets.py --rocm <ROCm> --ggml <ggml-src> --nvfp4 <nvfp4-src> --only qwen4-mtp`.
 
+
 We also verified loading and a first response with Qwen3.6-35B-A3B on the auto router.
 
 OmegaHIP is licensed under MIT OR Apache-2.0. See [LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE). See `NOTICE.ja.txt` and `licenses/` in the ZIP. Models and external runtimes have separate terms.
@@ -402,7 +448,7 @@ On the RX 7900 XTX, 16/16 two-turn checks reused the prefix across four Qwen mod
 
 Qwen4 uses the GGUF control IDs for the example and for previous function calls, including when thinking is disabled. Keep the assistant's structured calls in history. Do not insert XML into user messages. With parallel calls disabled, OmegaHIP rejects multiple calls in the response without adding an extra instruction to the Qwen4 template. In auto mode the model can still choose text.
 
-Qwen4-35B-A3B, Qwen3.8-27B, Qwen3.6-35B-A3B and Qwen3.5-9B (plus Qwen3.5-27B Q3_K_M) accept OpenAI function tools at `POST /v1/chat/completions` through the router or a direct server. Use the model ID from `/v1/models`.
+Muse Glimmer 1.5, Qwen4-35B-A3B, Qwen3.8-27B, Qwen3.6-35B-A3B, Qwen3.5-9B and Qwen3.5-27B Q3_K_M accept OpenAI function tools at `POST /v1/chat/completions` through the router or a direct server. Use the model ID from `/v1/models`.
 
 ```json
 {"model":"MODEL_ID","messages":[{"role":"user","content":"Get the weather in Tokyo."}],"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}],"tool_choice":"auto","parallel_tool_calls":false}

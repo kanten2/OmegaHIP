@@ -4,10 +4,10 @@ Given a repository URL, aim for one working local conversation. Use the [English
 
 The built-in UI defaults to Japanese for Japanese browser locales and English otherwise. A manual selection at the top right overrides this for the same origin when storage is available. Look for “GPU load complete” or “GPU へのロード完了”. Changing the interface language does not set the response language.
 
-Download the Windows ZIP and its .zip.sha256 from the [official release](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.3). Before extraction, run this line in PowerShell in the download folder. Continue only if it prints **True** and you trust the source. A checksum alone cannot identify the publisher.
+Download the Windows ZIP and its .zip.sha256 from the [official release](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.4). Before extraction, run this line in PowerShell in the download folder. Continue only if it prints **True** and you trust the source. A checksum alone cannot identify the publisher.
 
 ~~~powershell
-$z='omega-hip-v0.1.3-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
+$z='omega-hip-v0.1.4-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
 ~~~
 
 The executable is unsigned. If SmartScreen warns about an unrecognized app, check the filename and source before choosing **More info → Run anyway**. Stop on errors, a policy block or a malware alert. Keep protection enabled.
@@ -26,7 +26,18 @@ Local GET `/api/status` exposes state, resource use and the last completed chat'
 
 Start the folder router even with an empty `models/`. The guide links to the model repositories. Review and copy an `hf` command, then run it yourself in the application directory. OmegaHIP does not download weights. Place all shards together and keep DFlash 2 beside its base. Unload any active model, choose **Rescan models** and check the badges in all tabs. The local router also accepts a same-origin JSON POST with `{}` at `/api/models/rescan`.
 
-The RX 7900 XTX (24 GiB) is the tested configuration. Other cards are experimental. Check `doctor --json` for the per-model `fitness`. Estimates include the uploaded GGUF regions, workspace, context, optional draft and a 1 GiB WDDM reserve. The worker checks current free memory again. `recommended` uses normal settings. `fits_reduced` drops the draft or MTP first, then reduces cache and supported prefill widths, then limits automatic context. Explicit context stays fixed. `insufficient_vram` blocks the load. The four standard files exceed the 16, 12 and 8 GiB budgets even at minimum settings. Use the exact smaller quantization below. Unknown means the file or device could not be assessed.
+The RX 7900 XTX (24 GiB) is the tested configuration. Other cards are experimental. Check `doctor --json` for the per-model `fitness`. Estimates include the uploaded GGUF regions, workspace, context, optional draft and a 1 GiB WDDM reserve. The worker checks current free memory again. `recommended` uses normal settings. `fits_reduced` drops the draft or MTP first, then reduces cache and supported prefill widths, then limits automatic context. Explicit context stays fixed. `insufficient_vram` blocks the load. For 8, 12 or 16 GiB, start with Qwen3.5-9B Q4_K_M. Unknown means the file or device could not be assessed.
+
+### Muse Glimmer 1.5 (text only)
+
+| Item | Action |
+|---|---|
+| Base | Put `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` in `models/`. The HIP runtime is required. |
+| Optional DFlash 2 | Place `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` beside it and rescan. Verify pairing in `doctor --report` and actual use in the startup log. |
+| Memory | Start with 4,096 context on the RX 7900 XTX (24 GiB). Lower limits can disable the draft. Do not promise physical 16 GiB support. |
+| Accuracy | Leave `MUSE_WMMA` unset for standard prefill. FP16 is opt-in and may change answers. |
+
+### Qwen4
 
 Qwen4 requires both shards of the same quantization (UD-IQ3_XXS or UD-IQ4_XS). On the RX 7900 XTX, leave standard prefill and Adaptive MTP enabled for first use. Keep temperature at zero for deterministic comparisons. Set QWEN4_MTP_ADAPTIVE=0 to fix the verification width or QWEN4_MTP_SAMPLE=0 to disable non-greedy speculation. Sampling with `top_p=1` uses ordinary decoding. With `0 < top_p < 1`, a width-2 draft can be verified against the target distribution. QWEN4_PREFILL_FAST_WMMA=1 is optional and can change long-prompt answers. Direct serve accepts --ctx 2..131072 subject to the memory budget.
 
@@ -52,7 +63,7 @@ On the RX 7900 XTX, 16/16 two-turn checks reused the prefix across four Qwen mod
 
 ## Before downloading
 
-1. Confirm the repository, tag and destination. Prefer its Windows x64 release over a source build. For v0.1.3 look for `omega-hip-v0.1.3-windows-x64.zip` and `omega-hip-v0.1.3-windows-x64.zip.sha256`. Compare the ZIP hash with the first field of the sidecar. Stop on mismatch. If assets are missing, check for a user-provided local copy and report what is missing. Do not substitute an unrelated binary.
+1. Confirm the repository, tag and destination. Prefer its Windows x64 release over a source build. For v0.1.4 look for `omega-hip-v0.1.4-windows-x64.zip` and `omega-hip-v0.1.4-windows-x64.zip.sha256`. Compare the ZIP hash with the first field of the sidecar. Stop on mismatch. If assets are missing, check for a user-provided local copy and report what is missing. Do not substitute an unrelated binary.
 2. Check the Radeon model, dedicated VRAM, RAM, Windows driver and free space. First locate the user's existing weights. Before large downloads confirm model, quantization, source, license, destination and total size including all shards, optional drafts and temporary copies. Do not silently download every model or overwrite existing files.
 3. Inspect and extract the archive into a new directory. Look for trusted HIP installations via HIP_PATH, AMD ROCm version folders under Program Files and PATH. Setup checks these sources and ROCM_PATH. Serving uses the runtime search order in the README. Use a matched set from the README. The file-drop launcher requires runtime/bin next to the executable.
 4. Never stop another inference process, reclaim a busy GPU, change firewall rules or enable Docker features without authorization. Follow applicable GPU coordination rules. If GPU availability cannot be verified, perform only offline checks and report what remains. If 19488 is occupied, use a verified free loopback port with `--listen`. Do not mistake another listener for your server.
@@ -65,7 +76,7 @@ On the RX 7900 XTX, 16/16 two-turn checks reused the prefix across four Qwen mod
 |`gfx1101`, `gfx1102`|Experimental. Prebuilt kernels passed static checks only. No hardware tests.|
 |RDNA4 (`gfx1200`, `gfx1201`)|Experimental. Prebuilt kernels passed static checks only. No hardware tests. WMMA is disabled for safety. Numerical behavior and speed still need testing on these GPUs.|
 
-The four standard models and benchmarks assume **24 GiB of VRAM**. On cards with **16 GiB or less**, the base model, optional draft and working buffers may exceed available VRAM. For Qwen4, we recommend **64 GiB of system RAM**. Testing used 128 GiB. Treat 32 GiB as a possible minimum only. We have not tested memory pressure at 32 or 64 GiB.
+The larger models and benchmarks assume **24 GiB of VRAM**. On cards with **16 GiB or less**, the base model, optional draft and working buffers may exceed available VRAM. For Qwen4, we recommend **64 GiB of system RAM**. Testing used 128 GiB. Treat 32 GiB as a possible minimum only. We have not tested memory pressure at 32 or 64 GiB.
 
 The external DLLs described here, including `llama.dll` and `nvfp4_hip.dll`, were tested on `gfx1100` only. For another GPU, verify the required DLLs and their dependencies against your GPU, driver and HIP runtime before using them.
 
@@ -73,9 +84,9 @@ Before downloading weights, identify the actual GPU and HIP target. For a differ
 
 ## Draft selection
 
-- The folder router looks for a sibling GGUF. It compares family prefixes case-insensitively after replacing spaces and underscores with hyphens. The base and draft must share one key (`Qwen3.8-27B`, `Inkling-2-Mini`, `Inkling2-Mini` or `Inkling2Mini`), followed by the end of the stem, a hyphen or a period. The three Inkling keys are distinct. For the draft token only, periods, spaces and underscores count as hyphens. A whole `dflash2` or `dflash-2` token is required. It explicitly passes its first sorted match and disables Inkling speculation if none matches. Check the Model and Draft startup lines.
+- The folder router pairs drafts in the same directory. It ignores case, normalizes spaces and underscores to hyphens and strips a leading `dflash-` or `dflash2-` before matching the family. The keys are `Muse-Glimmer-1.5`, `Muse-Glimmer`, `Qwen3.8-27B`, `Inkling-2-Mini`, `Inkling2-Mini` and `Inkling2Mini`. Use the same key on both files. The router accepts a separate `dflash`, `dflash2` or `dflash-2` token. If multiple candidates match, the first in sorted order wins. Verify the Model and Draft log lines.
 - Dropping a file uses case-insensitive PowerShell matching. It rejects names containing `draft` or `dflash` and excludes later shards. Pairing requires the base to match `^(Inkling[-_. ]?2[-_. ]?Mini|Qwen3\.8[-_. ]27B)\b`. A sibling must start with the same matched prefix followed by a word boundary, then match `.*dflash[-_. ]?2\b`. The first candidate by Sort-Object Name wins. A recognized Inkling base without a candidate disables speculation.
-- In direct CLI mode pass `--draft` for deterministic selection. Qwen3.8 does not search siblings. Inkling Auto-Config uses the explicit path first, then INKLING_SPEC_DRAFT_GGUF. Unless INKLING_SPEC_DFLASH2 is 0, it can fall back to the first sibling GGUF containing both “dflash” and “draft” in filesystem order without checking the family. Inspect inherited overrides, never change global settings.
+- In direct CLI mode pass `--draft` for deterministic selection. Qwen3.8 does not search siblings. For Muse, keep a single matching draft beside the base. Direct serve can select a sibling containing both “muse” and “dflash”. Inkling Auto-Config uses the explicit path first, then INKLING_SPEC_DRAFT_GGUF. Unless INKLING_SPEC_DFLASH2 is 0, it can fall back to the first sibling GGUF containing both “dflash” and “draft” in filesystem order without checking the family. Inspect inherited overrides, never change global settings.
 
 ## First check and performance report
 
@@ -102,7 +113,7 @@ POST `{}` as `application/json` to `/api/generation/stop`, `/api/models/cancel`,
 
 Qwen4 uses the GGUF control IDs for the example and for previous function calls, including when thinking is disabled. Keep the assistant's structured calls in history. Do not insert XML into user messages. With parallel calls disabled, OmegaHIP rejects multiple calls in the response without adding an extra instruction to the Qwen4 template. In auto mode the model can still choose text.
 
-Qwen4-35B-A3B, Qwen3.8-27B, Qwen3.6-35B-A3B and Qwen3.5-9B (plus Qwen3.5-27B Q3_K_M) accept OpenAI function tools at `POST /v1/chat/completions` through the router or a direct server. Use the model ID from `/v1/models`.
+Muse Glimmer 1.5, Qwen4-35B-A3B, Qwen3.8-27B, Qwen3.6-35B-A3B, Qwen3.5-9B and Qwen3.5-27B Q3_K_M accept OpenAI function tools at `POST /v1/chat/completions` through the router or a direct server. Use the model ID from `/v1/models`.
 
 ```json
 {"model":"MODEL_ID","messages":[{"role":"user","content":"Get the weather in Tokyo."}],"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}],"tool_choice":"auto","parallel_tool_calls":false}

@@ -25,7 +25,52 @@ pub struct Manager {
     local: Option<OwnedServer>,
 }
 
+// None on chat/bench means keep the child's current setting. A load
+// request can explicitly return to standard even with a fast parent env.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Prefill(&'static str, &'static str);
+
+pub fn prefill_mode(catalog: &Value, id: &str, mode: Option<&Value>) -> Result<Option<Prefill>, &'static str> {
+    let fast = match mode {
+        None => return Ok(None),
+        Some(v) if v == "standard" => false,
+        Some(v) if v == "fast" => true,
+        _ => return Err("Expected standard or fast prefill_mode"),
+    };
+    let gpu = &catalog["gpu"];
+    let arch = catalog["models"].as_array()
+        .and_then(|rows| rows.iter().find(|r| r["id"] == id))
+        .and_then(|r| r["fitness"]["architecture"].as_str());
+    let key = match arch {
+        Some("qwen4exp") if gpu["verified_xtx"] == true => "QWEN4_PREFILL_FAST_WMMA",
+        Some("muse-glimmer") if gpu["gfx"] == "gfx1100" => "MUSE_WMMA",
+        _ => return Err("Prefill mode unavailable for this model or GPU"),
+    };
+    let verify = key == "MUSE_WMMA" && matches!(std::env::var(key).as_deref(), Ok("verify" | "all"));
+    Ok(Some(Prefill(key, match (fast, verify) {
+        (true, true) => "all", (false, true) => "verify",
+        (true, false) => "1", (false, false) => "0",
+    })))
+}
+
+#[test]
+fn prefill_mode_is_scoped_to_supported_devices_and_models() {
+    let mut cat = serde_json::json!({"gpu":{"verified_xtx":true,"gfx":"gfx1100"},
+        "models":[{"id":"q","fitness":{"architecture":"qwen4exp"}},
+                  {"id":"m","fitness":{"architecture":"muse-glimmer"}}]});
+    let fast = serde_json::json!("fast");
+    assert_eq!(prefill_mode(&cat,"q",None), Ok(None));
+    assert_eq!(prefill_mode(&cat,"q",Some(&fast)), Ok(Some(Prefill("QWEN4_PREFILL_FAST_WMMA","1"))));
+    assert_eq!(prefill_mode(&cat,"q",Some(&Value::from("standard"))), Ok(Some(Prefill("QWEN4_PREFILL_FAST_WMMA","0"))));
+    assert_eq!(prefill_mode(&cat,"m",Some(&fast)).unwrap().unwrap().0, "MUSE_WMMA");
+    assert!(prefill_mode(&cat,"q",Some(&Value::Null)).is_err());
+    assert!(prefill_mode(&cat,"other",Some(&fast)).is_err());
+    cat["gpu"]=serde_json::json!({"gfx":"gfx1201","verified_xtx":false});
+    for id in ["m","q"] { assert!(prefill_mode(&cat,id,Some(&fast)).is_err()); }
+}
+
 struct OwnedServer {
+    prefill: Option<Prefill>,
     ready: bool,
     model: String,
     child: Child,
@@ -141,12 +186,12 @@ impl Manager {
         self.local.take();
     }
 
-    pub async fn prepare(&mut self, app: &App, id: &str) -> Result<String, String> {
+    pub async fn prepare(&mut self, app: &App, id: &str, mode: Option<Prefill>) -> Result<String, String> {
         let cat=app.control.catalog();
         if let Some(row)=cat.summary["models"].as_array().and_then(|rows|rows.iter().find(|r|r["id"]==id))
             && let Some(msg)=crate::catalog::refusal(&row["fitness"]){return Err(msg)}
         self.live=app.control.live.clone();
-        let result = timeout(TRANSITION, self.switch(app, id)).await
+        let result = timeout(TRANSITION, self.switch(app, id, mode)).await
             .unwrap_or_else(|_| Err(format!("Timed out preparing {id}")));
         if result.is_err() && self.local.as_ref().is_some_and(|s| s.model == id) {
             self.local.take();
@@ -157,13 +202,23 @@ impl Manager {
         result
     }
 
-    async fn switch(&mut self, app: &App, id: &str) -> Result<String, String> {
+    async fn switch(&mut self, app: &App, id: &str, mode: Option<Prefill>) -> Result<String, String> {
         let started = std::time::Instant::now();
         let mut timings = None;
         let mut startup=Value::Null;
         let cat=app.control.catalog();
         let model = cat.models.iter().find(|m| m.id == id).ok_or("Unknown model")?;
         let reuse=model.automatic && crate::weight_io::fast() && std::env::var("OMEGA_REUSE_WORKER").as_deref()!=Ok("0");
+        // Worker recycling passes argv only. Never recycle across different
+        // environment overrides, including between two Qwen4 quantizations.
+        let prefill = match mode {
+            Some(Prefill(key, "0")) if std::env::var_os(key).is_none() => None,
+            Some(setting) => Some(setting),
+            None => self.local.as_ref().filter(|s| s.model == id).and_then(|s| s.prefill),
+        };
+        if self.local.as_ref().is_some_and(|s| s.prefill != prefill) {
+            self.local.take();
+        }
         let mut recycled=false;
         if let Some(server) = &mut self.local {
             if reuse && server.model!=id && server.ready && server.child.stdin.is_some()
@@ -230,6 +285,7 @@ impl Manager {
                     command.args(args).envs(env).current_dir(executable.parent().ok_or("Missing executable directory")?)
                         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::inherit());
                     if model.automatic {
+                        if let Some(Prefill(key, value)) = prefill { command.env(key, value); }
                         command.env_remove("OMEGA_WORKER_PIPE");
                         if reuse{
                             // On Windows, retaining HIP's resource cache across different
@@ -253,7 +309,7 @@ impl Manager {
                         let _ = child.kill(); let _ = child.wait(); e.to_string()
                     })?;
                     eprintln!("model={id} action=start pid={}", child.id());
-                    self.local = Some(OwnedServer { ready:false, base: base.clone(), model: id.to_owned(), child, #[cfg(windows)] _job: job });
+                    self.local = Some(OwnedServer { prefill, ready:false, base: base.clone(), model: id.to_owned(), child, #[cfg(windows)] _job: job });
                     self.live.lock().unwrap().state="loading";
                     if model.automatic {
                         // The OS reserves the port in the child itself. Keep ownership in

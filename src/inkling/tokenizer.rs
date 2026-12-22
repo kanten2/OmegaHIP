@@ -1,6 +1,6 @@
 //! Shared vocabulary interface for native Qwen4 text and llama.dll vocabularies.
 #[path = "qwen4_text.rs"]
-mod qwen4_text;
+pub(crate) mod qwen4_text;
 use super::Result;
 use libloading::os::windows::Library;
 use serde::Deserialize;

@@ -5,7 +5,8 @@ use super::*;
 mod driver;
 use std::{path::{Path,PathBuf},process::Command};
 
-const FAMILIES:[&str;6]=["Inkling 2 Mini","Qwen3.6","Qwen3.8","Qwen4","Qwen3.5-9B","Qwen3.5-27B"];
+const MUSE:&str="Muse Glimmer 1.5";
+const FAMILIES:[&str;7]=["Inkling 2 Mini","Qwen3.6","Qwen3.8","Qwen4","Qwen3.5-9B","Qwen3.5-27B",MUSE];
 const DLLS:[&str;10]=["amdhip64_7.dll","amdhip64_6.dll","amdhip64.dll","amd_comgr.dll",
     "rocm_kpack.dll","llama.dll","ggml.dll","ggml-base.dll","libomp.dll","nvfp4_hip.dll"];
 
@@ -20,8 +21,26 @@ fn q3km_label() {
     assert_eq!(quant(name),"Q3_K_M");
 }
 
+#[test]
+fn muse_label_and_runtime() {
+    let id = "Muse-Glimmer-1.5-30B-INT4-Q4_K";
+    assert_eq!(family(id), MUSE);
+    assert_eq!(quant(id), "Q4_K");
+    assert_eq!(quant(&format!("{id}.gguf")), "Q4_K");
+    assert_eq!(quant("Qwen3.8-27B-UD-Q4_K_M.gguf"), "Q4_K_M");
+    let model = json!({"family":family(id),"quant":quant(id),"draft":true,
+                       "fitness":{"status":"recommended"}});
+    let hip = json!({"amdhip64_7.dll":true,"amd_comgr.dll":true,"rocm_kpack.dll":true});
+    let device = json!({"gfx":"gfx1100"});
+    let r = report(hip, device.clone(), vec![model.clone()], 0, json!({}));
+    assert_eq!(r["matrix"][MUSE]["ready"], true);
+    assert!(r["markdown"].as_str().unwrap().contains("Muse Glimmer 1.5 | OK | Q4_K / paired"));
+    assert_eq!(report(json!({}), device, vec![model], 0, json!({}))["matrix"][MUSE]["ready"], false);
+}
+
 pub fn quant(name:&str)->&'static str{
     let upper=name.to_ascii_uppercase();
+    if upper.trim_end_matches(".GGUF").ends_with("-INT4-Q4_K"){return "Q4_K"}
     ["IQ3_XXS","IQ4_XS","IQ4_NL","Q4_K_XL","Q3_K_M","Q4_K_M","Q4_K_S","Q5_K_M","Q5_K_S","Q6_K","Q8_0","Q4_0","BF16","F16"]
         .into_iter().find(|q|upper.contains(q)).unwrap_or("unknown")
 }
@@ -235,16 +254,20 @@ fn report(dlls:Value,mut device:Value,models:Vec<Value>,missing:usize,ports:Valu
         let _=writeln!(md,"- Qwen3.5-9B Q4_K_M (5.68 GB, ctx 2048, no draft). Tested with simulated VRAM limits on RX 7900 XTX. Physical 8/12/16 GiB cards unverified. [Model]({})\n\n`{}`\n",txt(&device["suggestion"]["url"]),cmd);
     }
     if low && device["suggestion"].is_null(){md.push_str("- WARN: VRAM below 24 GiB. Reduce context or disable draft for large models.\n")}
-    let common=hip_ok && DLLS[..3].iter().any(|k|dlls[*k]==true)
-        && DLLS[3..9].iter().all(|k|dlls[*k]==true) && dlls["ggml-cpu-*.dll"]==true;
+    let hip_runtime=hip_ok && DLLS[..3].iter().any(|k|dlls[*k]==true)
+        && DLLS[3..5].iter().all(|k|dlls[*k]==true);
+    let common=hip_runtime && DLLS[5..9].iter().all(|k|dlls[*k]==true) && dlls["ggml-cpu-*.dll"]==true;
     let abi=device["nvfp4_abi"].as_u64()==Some(1);
     let _=writeln!(md,"- nvfp4 ABI: {}",device["nvfp4_abi"]);
     md.push_str("\n| Model | Prerequisites | GGUF / DFlash 2 |\n|---|---|---|\n");
     let mut matrix=json!({});
     for name in FAMILIES{
-        if name.starts_with("Qwen3.5-") && !models.iter().any(|m|m["family"]==name){continue}
+        if (name.starts_with("Qwen3.5-") || name==MUSE) && !models.iter().any(|m|m["family"]==name){continue}
         let found:Vec<_>=models.iter().filter(|v|v["family"]==name).map(|v|format!("{} / {}",txt(&v["quant"]),if v["draft"]==true{"paired"}else{"off"})).collect();
-        let runtime_ok=common && (name!=FAMILIES[0] || abi) && device["nvfp4_abi"]!="invalid";
+        // Muse reads its tokenizer directly from GGUF and uses only the HIP runtime.
+        let runtime_ok=if name==MUSE { hip_runtime } else {
+            common && (name!=FAMILIES[0] || abi) && device["nvfp4_abi"]!="invalid"
+        };
         let ok=runtime_ok && models.iter().any(|m|m["family"]==name && matches!(m["fitness"]["status"].as_str(),Some("recommended"|"fits_reduced")));
         matrix[name]=json!({"runtime_ok":runtime_ok,"ready":ok});
         let _=writeln!(md,"| {name} | {} | {} |",if ok{"OK"}else{"FAIL"},if found.is_empty(){"missing: add base GGUF".into()}else{found.join(", ")});

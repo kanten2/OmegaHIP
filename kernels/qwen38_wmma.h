@@ -1,108 +1,111 @@
-// gfx1100: each wave owns 16 rows and two tiles of 16 tokens.
-// Integer codes fit exactly in fp16. Apply scales after the 32-code dot
-// to avoid rounding dequantized weights and activations a second time.
+// gfx1100/1101/1102: each wave owns 16 rows and two/four tiles of 16 tokens.
+// Phase K1: Direct 245 TOPS INT8 WMMA (wmma_i32_16x16x16_iu8) without FP16 conversion.
+// Bit-exact (max_abs = 0.0) with previous FP16 integer-dot WMMA and preserves 4-wave K reduction order.
 namespace q38 {
-using Half = _Float16 __attribute__((ext_vector_type(16)));
-using Bytes = signed char __attribute__((ext_vector_type(16)));
+using I4 = int __attribute__((ext_vector_type(4)));
+using I8 = int __attribute__((ext_vector_type(8)));
 using Vec = float __attribute__((ext_vector_type(8)));
-struct Group { Half a,b; float d,offset; };
+struct Group { I4 a, b; float d, offset; };
 
 template<int F>
-__device__ __forceinline__ Group expand(const uint8_t* p,int g) {
-    Bytes a,b;
-    float d,offset=0;
-    if(F==23) {
-        const int lo=(p[4+g/2]>>(4*(g&1)))&15;
-        const int hi=(p[2+g/4]>>(2*(g&3)))&3;
-        d=load_f16_align2(p)*(lo+16*hi-32);
-        uint32_t lo4[4],hi4[4];
+__device__ __forceinline__ Group expand(const uint8_t* p, int g) {
+    I4 a, b;
+    float d, offset = 0;
+    if constexpr (F == 23) {
+        const int lo = (p[4 + g / 2] >> (4 * (g & 1))) & 15;
+        const int hi = (p[2 + g / 4] >> (2 * (g & 3))) & 3;
+        d = load_f16_align2(p) * (lo + 16 * hi - 32);
         #pragma unroll
-        for(int i=0;i<4;i++) {
-            uint32_t packed=load_u32_unaligned(p+8+16*g+4*i);
-            lo4[i]=iq4_lookup(packed);
-            hi4[i]=iq4_lookup(packed>>4);
+        for (int i = 0; i < 4; ++i) {
+            uint32_t packed = load_u32_unaligned(p + 8 + 16 * g + 4 * i);
+            a[i] = int(iq4_lookup(packed));
+            b[i] = int(iq4_lookup(packed >> 4));
         }
-        __builtin_memcpy(&a,lo4,16);
-        __builtin_memcpy(&b,hi4,16);
     } else {
-        const auto* s=p+4;
-        d=load_f16_align2(p)*(g<4?s[g]&63:(s[g+4]&15)|((s[g-4]>>6)<<4));
-        offset=load_f16_align2(p+2)*(g<4?s[g+4]&63:(s[g+4]>>4)|((s[g]>>6)<<4));
-        const auto* q=p+16+(F==13?32:0)+32*(g/2);
-        __builtin_memcpy(&a,q,16);
-        __builtin_memcpy(&b,q+16,16);
-        a=(a>>(4*(g&1)))&15;
-        b=(b>>(4*(g&1)))&15;
-        if(F==13) {
-            Bytes h,l;
-            __builtin_memcpy(&h,p+16,16);
-            __builtin_memcpy(&l,p+32,16);
-            a|=((h>>g)&1)<<4;
-            b|=((l>>g)&1)<<4;
+        const auto* s = p + 4;
+        d = load_f16_align2(p) * (g < 4 ? s[g] & 63 : (s[g + 4] & 15) | ((s[g - 4] >> 6) << 4));
+        offset = load_f16_align2(p + 2) * (g < 4 ? s[g + 4] & 63 : (s[g + 4] >> 4) | ((s[g] >> 6) << 4));
+        const auto* q = p + 16 + (F == 13 ? 32 : 0) + 32 * (g / 2);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            uint32_t qa = (load_u32_unaligned(q + 4 * i) >> (4 * (g & 1))) & 0x0f0f0f0fu;
+            uint32_t qb = (load_u32_unaligned(q + 16 + 4 * i) >> (4 * (g & 1))) & 0x0f0f0f0fu;
+            if constexpr (F == 13) {
+                qa |= ((load_u32_unaligned(p + 16 + 4 * i) >> g) & 0x01010101u) << 4;
+                qb |= ((load_u32_unaligned(p + 32 + 4 * i) >> g) & 0x01010101u) << 4;
+            }
+            a[i] = int(qa);
+            b[i] = int(qb);
         }
     }
-    return {__builtin_convertvector(a,Half),__builtin_convertvector(b,Half),d,offset};
+    return { a, b, d, offset };
 }
 
-// One expansion per activation block, shared across all output rows.
+// One transpose per activation block (40 B vs 64 B FP16, zero int8->FP16 conversion).
 // Group the same K block across adjacent tokens for contiguous wave loads.
 struct Expanded {
-    Half a,b;
+    I4 a, b;
+    float d;
+    int sum_qs;
 };
 extern "C" __global__ void dense_pack_half(const Q8ActBlock* src, Expanded* dst, int blocks, int m) {
-    const int i=blockIdx.x*blockDim.x+threadIdx.x;
-    if(i>=m*blocks) return;
-    Bytes a,b;
-    __builtin_memcpy(&a,src[i].qs,16);
-    __builtin_memcpy(&b,src[i].qs+4,16);
-    dst[(i%blocks)*m+i/blocks]={__builtin_convertvector(a,Half),__builtin_convertvector(b,Half)};
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= m * blocks) return;
+    const Q8ActBlock s = src[i];
+    const I4 a = { s.qs[0], s.qs[1], s.qs[2], s.qs[3] };
+    const I4 b = { s.qs[4], s.qs[5], s.qs[6], s.qs[7] };
+    dst[(i % blocks) * m + i / blocks] = { a, b, s.d, s.sum_qs };
 }
 
-template<int F,bool packed=false,int tiles=2>
-__device__ __forceinline__ void project(const uint8_t* w,const Q8ActBlock* x,float* out,
-    int cols,int rows,const float* residual,int op,int m,const Expanded* half_x=nullptr) {
-    constexpr int stride=F==23?136:F==12?144:176;
-    const int lane=threadIdx.x%32, wave=threadIdx.x/32;
-    const int row=blockIdx.x*16+lane%16, start=blockIdx.y*(16*tiles);
-    Vec sum[tiles]={};
-    for(int block=wave;block<cols/256;block+=4) {
-        const auto* p=w+(row*(cols/256)+block)*stride;
+template<int F, bool packed = false, int tiles = 2>
+__device__ __forceinline__ void project(const uint8_t* w, const Q8ActBlock* x, float* out,
+    int cols, int rows, const float* residual, int op, int m, const Expanded* half_x = nullptr) {
+    constexpr int stride = F == 23 ? 136 : F == 12 ? 144 : 176;
+    constexpr bool b_signed = (F == 23);
+    const int lane = threadIdx.x % 32, wave = threadIdx.x / 32;
+    const int row = blockIdx.x * 16 + lane % 16, start = blockIdx.y * (16 * tiles);
+    Vec sum[tiles] = {};
+    for (int block = wave; block < cols / 256; block += 4) {
+        const auto* p = w + (row * (cols / 256) + block) * stride;
         #pragma unroll 2
-        for(int g=0;g<8;g++) {
-            const Group v=expand<F>(p,g);
+        for (int g = 0; g < 8; g++) {
+            const Group v = expand<F>(p, g);
             #pragma unroll
-            for(int t=0;t<tiles;t++) {
-                const auto& src=x[min(start+t*16+lane%16,m-1)*(cols/32)+block*8+g];
-                Expanded h;
-                if constexpr(packed) {
-                    h=half_x[(block*8+g)*m+min(start+t*16+lane%16,m-1)];
+            for (int t = 0; t < tiles; t++) {
+                const int tok = min(start + t * 16 + lane % 16, m - 1);
+                I4 ha, hb;
+                float xd;
+                int xsum;
+                if constexpr (packed) {
+                    const Expanded h = half_x[(block * 8 + g) * m + tok];
+                    ha = h.a; hb = h.b; xd = h.d; xsum = h.sum_qs;
                 } else {
-                    Bytes a,b;
-                    __builtin_memcpy(&a,src.qs,16);
-                    __builtin_memcpy(&b,src.qs+4,16);
-                    h={__builtin_convertvector(a,Half),__builtin_convertvector(b,Half)};
+                    const auto& src = x[tok * (cols / 32) + block * 8 + g];
+                    ha = { src.qs[0], src.qs[1], src.qs[2], src.qs[3] };
+                    hb = { src.qs[4], src.qs[5], src.qs[6], src.qs[7] };
+                    xd = src.d; xsum = src.sum_qs;
                 }
-                Vec dot=__builtin_amdgcn_wmma_f32_16x16x16_f16_w32(h.a,v.a,Vec{});
-                dot=__builtin_amdgcn_wmma_f32_16x16x16_f16_w32(h.b,v.b,dot);
+                I8 dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, ha, b_signed, v.a, I8{}, false);
+                dot    = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, hb, b_signed, v.b, dot, false);
                 #pragma unroll
-                for(int i=0;i<8;i++) {
-                    int j=2*i+lane/16;
-                    float z=dot[i]*v.d;
-                    if(F!=23) z-=v.offset*__shfl(src.sum_qs,j,32);
-                    sum[t][i]=fmaf(z,__shfl(src.d,j,32),sum[t][i]);
+                for (int i = 0; i < 8; i++) {
+                    int j = 2 * i + lane / 16;
+                    float z = float(dot[i]) * v.d;
+                    if constexpr (F != 23) z -= v.offset * float(__shfl(xsum, j, 32));
+                    sum[t][i] = fmaf(z, __shfl(xd, j, 32), sum[t][i]);
                 }
             }
         }
     }
     __shared__ Vec partial[4][tiles][32];
     #pragma unroll
-    for(int t=0;t<tiles;t++) partial[wave][t][lane]=sum[t];
+    for (int t = 0; t < tiles; t++) partial[wave][t][lane] = sum[t];
     __syncthreads();
-    if(wave<tiles) {
-        Vec v=partial[0][wave][lane]+partial[1][wave][lane]+partial[2][wave][lane]+partial[3][wave][lane];
-        for(int i=0;i<8;i++) {
-            int token=start+16*wave+2*i+lane/16;
-            if(token<m) dense_store(out,token*rows+row,v[i],residual,op);
+    if (wave < tiles) {
+        Vec v = partial[0][wave][lane] + partial[1][wave][lane] + partial[2][wave][lane] + partial[3][wave][lane];
+        for (int i = 0; i < 8; i++) {
+            int token = start + 16 * wave + 2 * i + lane / 16;
+            if (token < m) dense_store(out, token * rows + row, v[i], residual, op);
         }
     }
 }

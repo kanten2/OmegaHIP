@@ -864,7 +864,7 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
     eprintln!("QWEN4 decode mask={decode_fast} bw={decode_bw} compact_sparse={compact_sparse}");
     let stride=4*((x.top+1)*d).max(x.conv+x.vd*x.vh).max(h);
     let _sample_module=if server {
-        if stride < 8192 || vocab > 128*256*8 {return Err("unsupported GPU sampler dimensions".into())}
+        if stride < 10276 || vocab > 128*256*8 {return Err("unsupported GPU sampler dimensions".into())}
         let sm=LoadedModule::from_image(&hip.api,crate::hip_core::hip_images!("decode-gpu-sample"))?;
         for name in ["qwen_full_pass1","qwen_full_pass2","qwen_sample_groups","d2_gpu_sample_pass1","d2_gpu_sample_pass2"] {
             funcs.insert(name,sm.func(&CString::new(name)?)?);

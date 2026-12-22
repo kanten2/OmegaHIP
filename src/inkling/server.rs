@@ -63,6 +63,8 @@ struct Request {
     stream_options: Option<StreamOptions>,
     #[serde(default)]
     chat_template_kwargs: Option<Value>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -866,6 +868,19 @@ async fn serve_with_options(
                     }
                 }
                 "qwen4exp" => { qwen_context=profile.context_length; }
+                "muse-glimmer" => {
+                    if !hip {
+                        return Err("Muse Glimmer requires a HIP GPU (--cpu is not supported)".into());
+                    }
+                    qwen_context = profile.context_length;
+                    opts.draft_path = profile.draft_path;
+                    if let Some(dev) = device.as_ref() {
+                        eprintln!(
+                            "AUTOCONFIG arch=muse-glimmer gpu=\"{}\" (gfx{}.{}) ctx={} dflash={}",
+                            dev.name, dev.major, dev.minor, qwen_context, usize::from(opts.draft_path.is_some())
+                        );
+                    }
+                }
                 "qwen35moe" | "qwen35" => {
                     if !hip {
                         return Err("Qwen requires a HIP GPU (--cpu is not supported)".into());
@@ -903,6 +918,7 @@ async fn serve_with_options(
         (model_id, vocab_size, architecture, chat_template, qwen_context, hip_keepalive)
     };
     startup::set("architecture",architecture.clone());
+    if architecture == "qwen4exp" { startup::set("prefill_mode", "standard"); }
     startup::set("context",qwen_context);
     startup::set("dflash2",false);
     startup::set("quant",crate::doctor::quant(&model.to_string_lossy().rsplit(['/', '\\']).next().unwrap_or("")));
@@ -918,6 +934,25 @@ async fn serve_with_options(
         if !(2..=131072).contains(&qwen_context) {
             return Err("Qwen4 currently supports --ctx 2..131072".into());
         }
+    }
+    if architecture == "muse-glimmer" {
+        if !hip {
+            return Err("muse-glimmer requires HIP (--cpu is not supported)".into());
+        }
+        if !(2..=131072).contains(&qwen_context) {
+            return Err("Muse Glimmer currently supports --ctx 2..131072".into());
+        }
+        let draft_path = opts.draft_path.clone();
+        let worker = std::thread::Builder::new()
+            .name("muse-glimmer-inference".into())
+            .spawn(move || run_muse_glimmer_worker(bin, model, draft_path, qwen_context, vocab_size, receiver, ready))?;
+        loaded
+            .await?
+            .map_err(|message: String| std::io::Error::other(message))?;
+        let state = ServerState { dense: false, queue: sender, model_id };
+        let result = listen(listener, state, open).await;
+        if managed_worker() { worker.join().map_err(|_| "Muse Glimmer worker panic")?; }
+        return result;
     }
     if matches!(architecture.as_str(), "qwen35moe" | "qwen35" | "qwen4exp") {
         let dense = architecture == "qwen35";
@@ -1350,5 +1385,426 @@ fn run_qwen4_worker(
     if let Err(e) = run() {
         if let Some(tx) = ready { let _ = tx.send(Err(e.to_string())); }
         else { eprintln!("Qwen4 worker failed: {e}"); }
+    }
+}
+
+fn parse_atem_messages(raw: &[Value]) -> Result<Vec<crate::muse_glimmer::atem::AtemMessage>> {
+    use crate::muse_glimmer::atem::{AtemMessage, AtemToolCall};
+    let mut out = Vec::with_capacity(raw.len());
+    for v in raw {
+        let role = v.get("role").and_then(Value::as_str).ok_or("message missing role")?.to_owned();
+        let content = match v.get("content") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Array(parts)) => parts
+                .iter()
+                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join(""),
+            Some(Value::Null) | None => String::new(),
+            _ => return Err("unsupported message content type".into()),
+        };
+        let reasoning = v.get("reasoning_content").and_then(Value::as_str).map(str::to_owned);
+        let name = v.get("name").and_then(Value::as_str).map(str::to_owned);
+        let tool_call_id = v.get("tool_call_id").and_then(Value::as_str).map(str::to_owned);
+        let mut tool_calls = Vec::new();
+        if let Some(arr) = v.get("tool_calls").and_then(Value::as_array) {
+            for tc in arr {
+                let func = tc.get("function").ok_or("tool_call missing function")?;
+                let fname = func.get("name").and_then(Value::as_str).ok_or("tool_call missing name")?.to_owned();
+                let args = match func.get("arguments") {
+                    Some(Value::String(s)) => serde_json::from_str(s).unwrap_or_else(|_| Value::String(s.clone())),
+                    Some(other) => other.clone(),
+                    None => json!({}),
+                };
+                tool_calls.push(AtemToolCall { name: fname, arguments: args });
+            }
+        }
+        out.push(AtemMessage { role, content, reasoning, name, tool_call_id, tool_calls });
+    }
+    Ok(out)
+}
+
+fn infer_muse_glimmer(
+    engine: &crate::muse_glimmer::MuseEngine,
+    bpe: &super::tokenizer::qwen4_text::Text,
+    prefix_pool: &mut crate::muse_glimmer::MusePrefixPool,
+    job: Job,
+) -> Result<()> {
+    use crate::muse_glimmer::atem::{
+        AtemEvent, AtemStreamParser, EOS_ID, EOT_ID, ReasoningEffort, RenderOptions, render_prompt,
+    };
+    let effort_raw = job
+        .request
+        .reasoning_effort
+        .as_deref()
+        .or_else(|| {
+            job.request
+                .chat_template_kwargs
+                .as_ref()
+                .and_then(|v| v.get("reasoning_effort"))
+                .and_then(Value::as_str)
+        });
+    let effort = match effort_raw {
+        Some(raw) => match ReasoningEffort::parse(raw) {
+            Ok(e) => e,
+            Err(msg) => {
+                let _ = job.ready.send(Err(msg));
+                return Ok(());
+            }
+        },
+        None => {
+            let think_off = job
+                .request
+                .chat_template_kwargs
+                .as_ref()
+                .and_then(|v| v.get("enable_thinking"))
+                .and_then(Value::as_bool)
+                == Some(false);
+            if think_off { ReasoningEffort::Low } else { ReasoningEffort::XHigh }
+        }
+    };
+    let messages = match parse_atem_messages(&job.request.messages) {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = job.ready.send(Err(e.to_string()));
+            return Ok(());
+        }
+    };
+    let tools = job.plan.tools.as_slice();
+    let opts = RenderOptions {
+        effort,
+        tools,
+        add_generation_prompt: true,
+        ..RenderOptions::default()
+    };
+    let prompt_text = render_prompt(&messages, &opts);
+    let prompt_usize = match bpe.encode_with_bos(&prompt_text, true) {
+        Ok(ids) => ids,
+        Err(e) => {
+            let _ = job.ready.send(Err(e.to_string()));
+            return Ok(());
+        }
+    };
+    let prompt_ids: Vec<u32> = prompt_usize
+        .iter()
+        .map(|&v| u32::try_from(v))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let max = match generation_limit(engine.dims.max_pos, prompt_ids.len(), job.request.max_tokens, true) {
+        Ok(n) => n,
+        Err(msg) => {
+            let _ = job.ready.send(Err(msg));
+            return Ok(());
+        }
+    };
+    if job.ready.send(Ok(prompt_ids.len())).is_err() {
+        return Ok(());
+    }
+
+    // Multi-slot Host RAM Prefix KV cache reuse (0 extra GPU VRAM, SWA & DFlash ring safe).
+    let t_prompt = std::time::Instant::now();
+    let cache_n = prefix_pool.checkout(engine, &prompt_ids)?;
+    let cached_tokens = prefix_pool.active_tokens_mut();
+
+    let mut sampler = super::Sampler::new(
+        job.request.temperature.unwrap_or(0.0),
+        job.request.top_p.unwrap_or(1.0),
+        job.request.seed,
+    );
+    engine.prefill(&prompt_ids[cache_n..], cache_n, true)?;
+    let mut cur = engine.sample(&mut sampler)?;
+    let prompt_elapsed = t_prompt.elapsed();
+
+    cached_tokens.truncate(cache_n);
+    cached_tokens.extend_from_slice(&prompt_ids[cache_n..]);
+
+    let send = |part: Part| job.parts.blocking_send(part).is_ok();
+    let mut parser = AtemStreamParser::default();
+    let mut pending = Vec::new();
+    let mut withheld = String::new();
+    let mut matched_stop = false;
+    let mut tool_idx = 0usize;
+    let mut count = 0usize;
+    let mut finished_eog = false;
+
+    let dispatch_events = |events: Vec<AtemEvent>,
+                           withheld: &mut String,
+                           matched_stop: &mut bool,
+                           tool_idx: &mut usize|
+     -> bool {
+        for ev in events {
+            match ev {
+                AtemEvent::Reasoning(r) => {
+                    if !r.is_empty() && !send(Part::Reasoning(r)) {
+                        return false;
+                    }
+                }
+                AtemEvent::Content(c) => {
+                    let (safe, stop) = filter_stop(withheld, &job.stops, c, false);
+                    *matched_stop = stop;
+                    if !safe.is_empty() && !send(Part::Text(safe)) {
+                        return false;
+                    }
+                    if stop {
+                        return false;
+                    }
+                }
+                AtemEvent::ToolCall(tc) => {
+                    let idx = *tool_idx;
+                    *tool_idx += 1;
+                    let args_str = serde_json::to_string(&tc.arguments).unwrap_or_else(|_| "{}".to_owned());
+                    let call = json!({
+                        "id": format!("call_mg_{}", idx + 1),
+                        "type": "function",
+                        "function": { "name": tc.name, "arguments": args_str }
+                    });
+                    if !send(Part::Call(idx, call)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    };
+
+    let emit_tok = |tok: u32,
+                        pending: &mut Vec<u8>,
+                        parser: &mut AtemStreamParser,
+                        withheld: &mut String,
+                        matched_stop: &mut bool,
+                        tool_idx: &mut usize,
+                        count: &mut usize,
+                        finished_eog: &mut bool|
+     -> Result<bool> {
+        *count += 1;
+        if tok == EOS_ID || tok == EOT_ID {
+            *finished_eog = true;
+            return Ok(false);
+        }
+        bpe.decode(tok as usize, pending, true)?;
+        let piece = take_text(pending, false);
+        if !piece.is_empty() {
+            let events = parser.push(&piece);
+            if !dispatch_events(events, withheld, matched_stop, tool_idx) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+
+    let end_tokens = [EOS_ID, EOT_ID];
+    let t_dec = std::time::Instant::now();
+    if !job.parts.is_closed()
+        && emit_tok(
+            cur,
+            &mut pending,
+            &mut parser,
+            &mut withheld,
+            &mut matched_stop,
+            &mut tool_idx,
+            &mut count,
+            &mut finished_eog,
+        )?
+    {
+        let mut pos = prompt_ids.len();
+        let dflash_sample = std::env::var("MUSE_DFLASH_SAMPLE").as_deref() != Ok("0");
+        if engine.draft.is_some() && (sampler.greedy() || dflash_sample) {
+            let df = engine.draft.as_ref().unwrap();
+            let fb_enabled = std::env::var("MUSE_DFLASH_FALLBACK").as_deref() != Ok("0");
+            let lookup_enabled = sampler.greedy() && std::env::var("MUSE_LOOKUP").as_deref() == Ok("1");
+            let tree_enabled = sampler.greedy() && std::env::var("MUSE_TREE").as_deref() == Ok("1");
+            let adaptive_blk = std::env::var("MUSE_ADAPTIVE_BLOCK").as_deref() != Ok("0");
+            let mut fallback = crate::muse_glimmer::dflash::MuseFallback::new(fb_enabled);
+            while count < max && !finished_eog && !matched_stop && !job.parts.is_closed() {
+                let remaining = max - count;
+                if fallback.in_cooldown() || remaining == 1 || pos + df.block > engine.dims.max_pos {
+                    engine.forward_token(cur, pos, true)?;
+                    cached_tokens.push(cur);
+                    cur = engine.sample(&mut sampler)?;
+                    let keep_going = emit_tok(cur, &mut pending, &mut parser, &mut withheld, &mut matched_stop, &mut tool_idx, &mut count, &mut finished_eog)?;
+                    if keep_going && count < max && pos + 1 < engine.dims.max_pos {
+                        df.inject(engine, pos, 1)?;
+                    }
+                    pos += 1;
+                    fallback.step_standalone();
+                    if !keep_going {
+                        break;
+                    }
+                    continue;
+                }
+                let r_start = std::time::Instant::now();
+                let (committed, used) = if sampler.greedy() && !lookup_enabled && !tree_enabled {
+                    // Zero-sync pipelined propose -> verify (0 CPU-GPU sync between propose and verify!)
+                    let vm = fallback.verify_block(pos, df.block, remaining, adaptive_blk);
+                    df.propose_gpu_only(engine, pos, cur, vm)?;
+                    let verified = engine.verify_batch_from_dev(vm, pos)?;
+                    let proposals = df.read_draft_ids(engine, vm - 1)?;
+                    let mut inputs = Vec::with_capacity(vm);
+                    inputs.push(cur);
+                    inputs.extend_from_slice(&proposals);
+                    let used = crate::muse_glimmer::dflash::committed_count(&inputs, &verified, &end_tokens);
+                    cached_tokens.extend_from_slice(&inputs[..used]);
+                    (verified[..used].to_vec(), used)
+                } else if sampler.greedy() {
+                    let tree = if lookup_enabled {
+                        if let Some(lu) = crate::muse_glimmer::dflash::prompt_lookup_propose(cached_tokens, cur, df.block.saturating_sub(1)) {
+                            crate::muse_glimmer::dflash::DraftTree::linear(cur, &lu, remaining)
+                        } else if tree_enabled && fallback.prefer_tree() {
+                            df.propose_tree(engine, pos, cur, remaining)?
+                        } else {
+                            let proposals = df.propose(engine, pos, cur)?;
+                            crate::muse_glimmer::dflash::DraftTree::linear(cur, &proposals, remaining)
+                        }
+                    } else if tree_enabled && fallback.prefer_tree() {
+                        df.propose_tree(engine, pos, cur, remaining)?
+                    } else {
+                        let proposals = df.propose(engine, pos, cur)?;
+                        crate::muse_glimmer::dflash::DraftTree::linear(cur, &proposals, remaining)
+                    };
+                    let verified = engine.verify_tree(&tree, pos)?;
+                    let (committed, path_nodes) = tree.commit(&verified, &end_tokens, remaining);
+                    let used = committed.len();
+                    if !tree.is_linear {
+                        engine.compact_tree_state(pos, &path_nodes)?;
+                    }
+                    for &pn in &path_nodes {
+                        cached_tokens.push(tree.tokens[pn]);
+                    }
+                    (committed, used)
+                } else {
+                    let proposals = df.propose(engine, pos, cur)?;
+                    let mut inputs = Vec::with_capacity(df.block.min(remaining));
+                    inputs.push(cur);
+                    inputs.extend(proposals.into_iter().take(remaining - 1));
+                    let committed = engine.verify_batch_sample(&inputs, pos, &mut sampler, &end_tokens)?;
+                    let used = committed.len();
+                    cached_tokens.extend_from_slice(&inputs[..used]);
+                    (committed, used)
+                };
+                let mut keep_going = true;
+                for &tok in &committed {
+                    cur = tok;
+                    if !emit_tok(tok, &mut pending, &mut parser, &mut withheld, &mut matched_stop, &mut tool_idx, &mut count, &mut finished_eog)? {
+                        keep_going = false;
+                        break;
+                    }
+                }
+                df.inject(engine, pos, used)?;
+                pos += used;
+                if !keep_going {
+                    break;
+                }
+                let _ = fallback.observe(used, r_start.elapsed().as_secs_f64() * 1000.0, pos);
+            }
+        } else {
+            while count < max && !finished_eog && !matched_stop && !job.parts.is_closed() {
+                engine.forward_token(cur, pos, true)?;
+                cached_tokens.push(cur);
+                cur = engine.sample(&mut sampler)?;
+                pos += 1;
+                if !emit_tok(cur, &mut pending, &mut parser, &mut withheld, &mut matched_stop, &mut tool_idx, &mut count, &mut finished_eog)? {
+                    break;
+                }
+            }
+        }
+    }
+    let decode_elapsed = t_dec.elapsed();
+
+    if !job.parts.is_closed() {
+        let tail_utf8 = take_text(&mut pending, true);
+        if !tail_utf8.is_empty() && !matched_stop {
+            let events = parser.push(&tail_utf8);
+            let _ = dispatch_events(events, &mut withheld, &mut matched_stop, &mut tool_idx);
+        }
+        if !matched_stop {
+            let events = parser.finish();
+            let _ = dispatch_events(events, &mut withheld, &mut matched_stop, &mut tool_idx);
+        }
+        let (final_text, last_stop) = if matched_stop {
+            (String::new(), false)
+        } else {
+            filter_stop(&mut withheld, &job.stops, String::new(), true)
+        };
+        if !final_text.is_empty() {
+            let _ = send(Part::Text(final_text));
+        }
+        let reason = if tool_idx > 0 {
+            "tool_calls"
+        } else if finished_eog || matched_stop || last_stop {
+            "stop"
+        } else {
+            "length"
+        };
+        let timings = GenerationTimings {
+            first_in_prompt: true,
+            cache_n,
+            prompt: prompt_elapsed,
+            predicted: decode_elapsed,
+        };
+        if send(Part::Finished { reason, count, timings }) && job.request.stream {
+            if job.request.stream_options.as_ref().is_some_and(|v| v.include_usage) {
+                let _ = send(Part::Usage { count, timings });
+            }
+            let _ = send(Part::Done);
+        }
+    }
+    Ok(())
+}
+
+fn run_muse_glimmer_worker(
+    bin: PathBuf,
+    model: PathBuf,
+    draft: Option<PathBuf>,
+    context: usize,
+    vocab_size: usize,
+    mut receiver: mpsc::Receiver<Job>,
+    ready: oneshot::Sender<std::result::Result<(), String>>,
+) {
+    let mut ready = Some(ready);
+    let mut run = || -> Result<()> {
+        let boot = std::time::Instant::now();
+        let m_bg = model.clone();
+        let bpe_bg = std::thread::spawn(move || {
+            timed("vocab_ms", || {
+                super::tokenizer::qwen4_text::Text::load_muse_glimmer(&m_bg, vocab_size)
+            })
+            .map_err(|e| e.to_string())
+        });
+        let engine = crate::muse_glimmer::MuseEngine::load_with_draft(&bin, &model, draft.as_deref(), context)?;
+        startup::set("prefill_mode", if engine.wmma_prefill { "fast" } else { "standard" });
+        if engine.draft.is_some() {
+            startup::set("dflash2", true);
+        }
+        let bpe = bpe_bg
+            .join()
+            .map_err(|_| "Muse Glimmer tokenizer thread panicked")?
+            .map_err(std::io::Error::other)?;
+        eprintln!(
+            "STARTUP_MUSE_GLIMMER ctx={context} dflash={} total_ms={:.1}",
+            usize::from(engine.draft.is_some()),
+            boot.elapsed().as_secs_f64() * 1000.0
+        );
+        if ready.take().unwrap().send(Ok(())).is_err() {
+            return Ok(());
+        }
+        let mut prefix_pool = crate::muse_glimmer::MusePrefixPool::from_env();
+        while let Some(job) = receiver.blocking_recv() {
+            if job.parts.is_closed() {
+                continue;
+            }
+            let parts = job.parts.clone();
+            if let Err(e) = infer_muse_glimmer(&engine, &bpe, &mut prefix_pool, job) {
+                prefix_pool.invalidate_active();
+                eprintln!("Muse Glimmer inference failed: {e}");
+                let _ = parts.blocking_send(Part::Error(e.to_string()));
+            }
+        }
+        Ok(())
+    };
+    if let Err(e) = run() {
+        if let Some(tx) = ready {
+            let _ = tx.send(Err(e.to_string()));
+        } else {
+            eprintln!("Muse Glimmer worker failed: {e}");
+        }
     }
 }

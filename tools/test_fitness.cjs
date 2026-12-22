@@ -43,8 +43,10 @@ async function test(){
       fs.linkSync(env.OMEGA_TEST_SMALL_GGUF,path.join(dir,"Qwen3.5-9B-Q4_K_M.gguf"));
       await a.click("#scanAgain");
       for(const page of [a,b])await page.waitForFunction(()=>document.querySelector("#model").options.length===2 && document.querySelector("#onboarding").hidden);
-      assert.match(await a.textContent("#model"),/推奨/);
-      assert.match(await b.textContent("#model"),/Recommended/);
+      for(const page of [a,b]){
+        assert.match(await page.textContent("#model"),/Qwen3\.5-9B/);
+        assert.doesNotMatch(await page.textContent("#model"),/推奨|Recommended/);
+      }
       assert.equal((await cat()).models[0].fitness.variant,"Qwen3.5-9B");
     }else if(!models){
       await a.waitForSelector("#onboarding:visible");
@@ -69,7 +71,8 @@ async function test(){
       if(tier==="24"){
         assert(data.models.every(r=>r.fitness.status==="recommended"));
         assert(await a.isHidden("#onboarding"));
-        assert.match(await a.textContent("#model"),/Recommended/);
+        assert.doesNotMatch(await a.textContent("#model"),/Recommended/);
+        assert.match(await a.textContent("#model"),/Built-in MTP supported/);
       }else{
         await a.waitForSelector("#onboarding:visible");
         assert.equal(await a.locator("#sources button").count(),0);

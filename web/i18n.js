@@ -110,6 +110,12 @@ const messages = {
     "switchLanguage": "Switch to English",
     "topP": "Top P",
     "basic": "Basic settings",
+    "prefillMode": "Prompt processing",
+    "prefillStandard": "Standard",
+    "prefillFast": "Fast",
+    "fastPrefill": "Fast prefill",
+    "prefillHint": "Fast reduces the wait for long prompts and may change answers. Changing modes reloads this model.",
+    "fastUnavailable": "Standard mode is active. Fast prefill is unavailable with the current settings.",
     "advanced": "Advanced & system",
     "idle": "No model loaded",
     "starting": "Starting worker",
@@ -185,6 +191,7 @@ const messages = {
     "fitRAMShort": "RAM warning",
     "fitDone": "Rescanned",
     "fitPaired": "DFlash 2 paired",
+    "fitMtp": "Built-in MTP supported",
     "fitLimited": "VRAM budget adjustment"
   },
   "ja": {
@@ -298,6 +305,12 @@ const messages = {
     "switchLanguage": "日本語に切り替え",
     "topP": "Top P",
     "basic": "基本設定",
+    "prefillMode": "入力処理",
+    "prefillStandard": "標準",
+    "prefillFast": "高速",
+    "fastPrefill": "高速入力",
+    "prefillHint": "高速では長文の入力処理が速くなりますが、回答が変わる場合があります。変更するとこのモデルを再読み込みします。",
+    "fastUnavailable": "現在の設定では高速を利用できないため、標準で動作しています。",
     "advanced": "詳細設定・システム",
     "idle": "未ロード",
     "starting": "子サーバー起動中",
@@ -373,6 +386,7 @@ const messages = {
     "fitRAMShort": "RAM 注意",
     "fitDone": "再スキャン完了",
     "fitPaired": "DFlash 2 認識済み",
+    "fitMtp": "内蔵 MTP 対応",
     "fitLimited": "VRAM 予算による調整"
   }
 };

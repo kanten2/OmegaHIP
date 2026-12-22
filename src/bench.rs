@@ -48,7 +48,7 @@ fn render(mut out:Value,start:&Value,limit:u64)->Value{
     let model=match start["architecture"].as_str(){
         Some("qwen35") if start["fitness"]["variant"]=="Qwen3.5-9B"=>"Qwen3.5-9B",
         Some("qwen35")=>"Qwen3.8-27B",Some("qwen35moe")=>"Qwen3.6-35B-A3B",
-        Some("qwen4exp")=>"Qwen4-35B-A3B",Some("inkling2_loop")=>"Inkling-2-Mini",_=>"Other GGUF"
+        Some("qwen4exp")=>"Qwen4-35B-A3B",Some("inkling2_loop")=>"Inkling-2-Mini",Some("muse-glimmer")=>"Muse-Glimmer-1.5-30B",_=>"Other GGUF"
     };
     let gpu=&start["gpu"];
     let wmma=if gpu["wmma_supported"]==false{"disabled"}else if model=="Inkling-2-Mini"{
@@ -64,6 +64,9 @@ fn render(mut out:Value,start:&Value,limit:u64)->Value{
         "context":start["context"],"mtp":start["mtp"],"dflash2":start["dflash2"],"wmma":wmma,"startup_ms":start["startup_total_ms"],
         "token_limit":limit,"temperature":0,"protocol":"count-v1"});
     out.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+    if let Some(mode @ ("standard" | "fast")) = start["prefill_mode"].as_str() {
+        out["prefill_mode"] = json!(mode);
+    }
     let mut md=String::from("## OmegaHIP benchmark\n\n| Metric | Value |\n|---|---:|\n");
     for (key,v) in out.as_object().unwrap(){
         let text=if v.is_null(){"n/a".into()}else if v.is_f64(){format!("{:.3}",v.as_f64().unwrap())}
@@ -133,7 +136,7 @@ pub fn router(app:Router,state:Shared,addr:SocketAddr)->Router{
             let Ok(guard)=state.control.manager.clone().try_lock_owned() else{return error(StatusCode::CONFLICT,"Router busy")};
             exclusive(&state.control,async {
                 let mut lease=Pending(guard);
-                let url=lease.0.prepare(&state,&model.id).await.map_err(|_|"Model load failed")?;
+                let url=lease.0.prepare(&state,&model.id,None).await.map_err(|_|"Model load failed")?;
                 let target=format!("{}/api/system/bench",url.trim_end_matches("/v1"));
                 state.client.post(target).json(&json!({"model":model.upstream_model,"tokens":n})).send().await
                     .and_then(|r|r.error_for_status()).map_err(|_|"Benchmark interrupted")?.json().await.map_err(|_|"Invalid result")
@@ -171,6 +174,14 @@ pub async fn cli()->Result<(),Box<dyn Error>>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn benchmark_preserves_actual_prefill_mode() {
+        for mode in ["standard", "fast"] {
+            let report = render(json!({}), &json!({"architecture":"qwen4exp","prefill_mode":mode}), 64);
+            assert_eq!(report["prefill_mode"],mode);
+            assert!(report["markdown"].as_str().unwrap().contains(&format!("| prefill_mode | {mode} |")));
+        }
+    }
     #[tokio::test]
     async fn mock_stream_and_privacy(){
         let r=measure(concat!("C:",r"\Users",r"\private-host\secret.gguf"),64,|request|async move{

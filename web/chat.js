@@ -235,6 +235,43 @@ function parameters() {
     el("span","",tr("@temperature") + " " + settings.temperature), el("span","",tr("@topP")+" " + settings.topP)
   );
 }
+const modeKey = id => "omegahip.prefill." + id;
+const sessionModes = new Map();
+function canSetMode(id) {
+  const arch = fitness(id)?.architecture;
+  return preload && ((arch === "qwen4exp" && catalog?.gpu?.verified_xtx === true) ||
+    (arch === "muse-glimmer" && catalog?.gpu?.gfx === "gfx1100"));
+}
+function savedMode(id) {
+  if (!canSetMode(id)) return;
+  let mode = sessionModes.get(id);
+  try { mode = localStorage.getItem(modeKey(id)) ?? mode; } catch {}
+  return ["fast","standard"].includes(mode) ? mode : undefined;
+}
+let loadedMode;
+function updateModeButton() {
+  const button = $("prefillMode");
+  button.hidden = !canSetMode(model.value);
+  button.disabled = !!active || loadedMode?.id !== model.value || !loadedMode?.mode;
+  const fast = loadedMode?.id === model.value && loadedMode.mode === "fast";
+  if (button.getAttribute("aria-pressed") !== String(fast)) {
+    button.setAttribute("aria-pressed", String(fast));
+    setLabel($("modeValue"),fast ? "@prefillFast" : "@prefillStandard");
+  }
+}
+function showMode(id, mode) {
+  loadedMode = {id, mode};
+  $("fastBadge").hidden = mode !== "fast";
+  updateModeButton();
+}
+$("prefillMode").onclick = () => {
+  const id = model.value;
+  if (active || !canSetMode(id) || loadedMode?.id !== id || !loadedMode.mode) return;
+  const mode = loadedMode.mode === "fast" ? "standard" : "fast";
+  sessionModes.set(id, mode);
+  try { localStorage.setItem(modeKey(id), mode); } catch {}
+  model.onchange();
+};
 function openSettings() {
   for (const [key,value] of Object.entries(settings)) $(key).value = value;
   $("tempRange").value = settings.temperature;
@@ -281,6 +318,8 @@ model.onchange = async () => {
   active?.abort();
   const id = model.value;
   describe(plan);
+  const mode = savedMode(id);
+  showMode(null, null);
   const controller = new AbortController();
   active = controller;
   loading = true;
@@ -293,7 +332,7 @@ model.onchange = async () => {
   try {
     const response = await fetch("/api/models/load", {
       method:"POST", headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({model:id}), signal:controller.signal
+      body:JSON.stringify({model:id,prefill_mode:mode}), signal:controller.signal
     });
     const result = await response.json();
     if (controller !== active) return;
@@ -301,7 +340,8 @@ model.onchange = async () => {
       throw new Error(result.error?.message || "@could_not_confirm_model_startup");
     respondingModel = id;
     loadState.className = "ready";
-    setLabel(loadState,"@gpu_load_complete");
+    showMode(id, result.prefill_mode);
+    setLabel(loadState,mode === "fast" && result.prefill_mode !== "fast" ? "@fastUnavailable" : "@gpu_load_complete");
   } catch (error) {
     if (controller !== active) return;
     model.value = "";
@@ -362,6 +402,7 @@ scrollBox.onscroll = () => {
 };
 $("latest").onclick = scrollEnd;
 function syncControls() {
+  updateModeButton();
   submit.disabled = !active && (!input.value.trim() || !model.value);
   submit.classList.toggle("running", !!active);
   submit.replaceChildren(icon(active ? "square" : "send"));
@@ -682,6 +723,10 @@ async function runCheck(bench){
       setLabel($("setupState"),info.local?"@localOffer":"@amdOffer",amdDetails(info.amd));
     }
     report.textContent=result.markdown;
+    if (bench && result.prefill_mode) {
+      report.prepend(uiText("@prefillMode"," · "),
+        uiText(result.prefill_mode === "fast" ? "@prefillFast" : "@prefillStandard","\n\n"));
+    }
     report.hidden=copy.disabled=copy.hidden=false;
     setLabel(diagStatus,"@complete");
   }catch(e){
@@ -786,6 +831,7 @@ function drawStatus(s) {
   const sys=s.system||{}, last=s.last;
   $("runtimeState").dataset.state=s.state;
   setLabel($("runtimeState"),phases[s.state],s.model?" · "+s.model:"");
+  if (!loading) showMode(s.model, s.state === "ready" ? s.prefill_mode : null);
   $("device").textContent=s.gpu?.name||"";
   $("memory").textContent=sys.ram_bytes?tr("@memory",{
     used:format((s.vram_mib??NaN)/1024),total:format(s.gpu?.vram_bytes/2**30),
@@ -873,7 +919,13 @@ function renderCatalog(){
   $("scanModels").hidden=false;
   for(const option of model.options){
     const p=fitness(option.value);
-    if(p)option.textContent=option.value+" · "+tr(fitLabels[p.status])+(catalog.models.find(m=>m.id===option.value)?.paired?" · "+tr("@fitPaired"):"")+(p.ram_warning?" · "+tr("@fitRAMShort"):"");
+    if(!p)continue;
+    const labels=[option.value];
+    if(p.status!=="recommended")labels.push(tr(fitLabels[p.status]));
+    if(p.architecture==="qwen4exp")labels.push(tr("@fitMtp"));
+    if(catalog.models.find(m=>m.id===option.value)?.paired)labels.push(tr("@fitPaired"));
+    if(p.ram_warning)labels.push(tr("@fitRAMShort"));
+    option.textContent=labels.join(" · ");
   }
   describe(fitness(model.value));
   $("missingFiles").hidden=!catalog.missing.length;
@@ -934,4 +986,3 @@ $("scanModels").onclick=$("scanAgain").onclick=async()=>{
   }catch{setLabel($("scanNote"),"@fitFail")}
 };
 loadModels().then(poll);
-

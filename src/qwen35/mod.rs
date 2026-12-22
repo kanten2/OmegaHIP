@@ -895,7 +895,8 @@ impl Qwen35Engine {
         };
         macro_rules! wmma_project {
             ($f:expr,$w:expr,$x:expr,$y:expr,$cols:expr,$rows:expr,$res:expr,$op:expr) => {{
-                let tiles = if k.wide.is_some_and(|wide| wide.contains(&$f)) { 1 } else { mi.div_ceil(32) };
+                let tiles = if k.wide.is_some_and(|wide| wide.contains(&$f))
+                    || k.q3k_ffn.as_ref().is_some_and(|q| q.0 == $f) { 1 } else { mi.div_ceil(32) };
                 let grid=((($rows)/16) as u32,tiles,1);
                 if let (Some(pack),Some(input))=(k.pack_half,&s.half_input) {
                     let nb=($cols)/32;

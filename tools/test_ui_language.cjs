@@ -43,6 +43,89 @@ async function test(url) {
         document.querySelector("#model").value===(["idle","error"].includes(state)?"":"Qwen4"),state)));
     }
     assert.equal(posts,2);
+    await context.route("**/v1/models",async route=>{
+      const response=await route.fetch(), json=await response.json();
+      json.catalog.gpu={gfx:"gfx1100",verified_xtx:true};
+      json.catalog.models=json.data=["Qwen4","IQ4","Muse","Other"].map(id=>({
+        id,fitness:{status:"recommended",architecture:id==="Muse"?"muse-glimmer":id==="Other"?"qwen35":"qwen4exp"}
+      }));
+      await route.fulfill({response,json});
+    });
+    const modes=[];
+    await context.route("**/api/models/load",async route=>{
+      const {model,prefill_mode}=route.request().postDataJSON();
+      modes.push([model,prefill_mode]);
+      live={state:"ready",model,prefill_mode:prefill_mode||"standard"};
+      await route.fulfill({json:{...live,status:"ready"}});
+    });
+    await context.route("**/api/system/bench",route=>route.fulfill({
+      json:{prefill_mode:live.prefill_mode,markdown:"| prefill_mode | "+live.prefill_mode+" |"}
+    }));
+    await Promise.all([a.reload(),b.reload()]);
+    const select=async id=>{
+      await a.selectOption("#model",id);
+      await a.waitForSelector("#loadState.ready");
+    };
+    async function applyMode(mode) {
+      await a.click("#prefillMode");
+      await a.waitForSelector("#loadState.ready");
+      assert.equal(await a.getAttribute("#prefillMode","aria-pressed"),String(mode==="fast"));
+      await a.mouse.move(0,0);
+      await a.waitForFunction(expected =>
+        getComputedStyle(document.querySelector("#prefillMode")).backgroundColor === expected,
+        mode==="fast" ? "rgb(85, 227, 172)" : "rgb(36, 37, 44)", {timeout:3000});
+    }
+    await select("Qwen4");
+    assert.equal(await a.textContent("#modeValue"),"Standard");
+    await a.fill("#input","keep this draft");
+    await a.click("#think");
+    await applyMode("fast");
+    assert.equal(await a.inputValue("#input"),"keep this draft");
+    assert.equal(await a.getAttribute("#think","aria-pressed"),"true");
+    assert.equal(await a.textContent("#modeValue"),"Fast");
+    await b.waitForSelector("#fastBadge");
+    assert.equal(await a.textContent("#fastBadge"),"Fast prefill");
+    await a.click("#settings");
+    await a.click("#openDiagnostics");
+    await a.click("#bench");
+    await a.waitForSelector("#benchReport");
+    assert.match(await a.textContent("#benchReport"),/Prompt processing · Fast/);
+    await a.keyboard.press("Escape");
+    await a.keyboard.press("Escape");
+    // A saved preference must never light the badge when a worker falls back.
+    live.prefill_mode="standard";
+    await a.waitForSelector("#fastBadge",{state:"hidden"});
+    await select("IQ4");
+    assert.equal(await a.isVisible("#fastBadge"),false);
+    await select("Muse");
+    await a.click("#language");
+    assert.equal(await a.textContent("#modeValue"),"標準");
+    for(const width of [320,390,461,741,1280]){
+      await a.setViewportSize({width,height:800});
+      assert.ok(await a.evaluate(()=>{
+        const [think,mode,send]=["think","prefillMode","submit"].map(id=>document.getElementById(id).getBoundingClientRect());
+        return think.right<=mode.left && mode.right<=send.left && send.right<=innerWidth &&
+          Math.abs(think.y-mode.y)<2 && !!document.querySelector("#think + #prefillMode");
+      }),"button layout at "+width);
+    }
+    await applyMode("fast");
+    assert.equal(await a.textContent("#modeValue"),"高速");
+    await a.reload();
+    await select("Other");
+    assert.equal(await a.isVisible("#prefillMode"),false);
+    await select("Muse");
+    await select("Qwen4");
+    await applyMode("standard");
+    await b.waitForSelector("#fastBadge",{state:"hidden"});
+    await a.click("#settings");
+    await a.click("#openDiagnostics");
+    await a.waitForSelector("#bench:enabled");
+    await a.click("#bench");
+    await a.waitForFunction(()=>document.querySelector("#benchReport").textContent.includes("入力処理 · 標準"));
+    assert.deepEqual(modes,[["Qwen4",undefined],["Qwen4","fast"],["IQ4",undefined],
+      ["Muse",undefined],["Muse","fast"],["Other",undefined],["Muse","fast"],
+      ["Qwen4","fast"],["Qwen4","standard"]]);
+    console.log("Per-model prefill, badges and benchmark OK");
     await context.close();
     console.log("Two tabs: load/unload without duplicate requests OK");
     for (const [locale,width] of [["ja-JP",1280],["en-US",390],["fr-FR",320],["en-GB",1280]]) {
@@ -66,7 +149,15 @@ async function test(url) {
           const response=await route.fetch();
           const json=await response.json();
           assert.equal(json.catalog.models[0].fitness.status,"unknown");
-          json.catalog.models[0].fitness=json.data[0].fitness={status:"recommended"};
+          json.catalog.models[0].fitness=json.data[0].fitness={status:"recommended",architecture:"qwen4exp"};
+          for(const [id,status,paired,ram_warning] of [
+            ["Base","recommended"],["Muse","recommended",true],["Small","fits_reduced"],
+            ["Large","insufficient_vram"],["RAM","recommended",false,true]
+          ]){
+            const fitness={status,ram_warning};
+            json.catalog.models.push({id,paired,fitness});
+            json.data.push({id,fitness});
+          }
           return route.fulfill({response,json});
         }
         if (req.method()==="GET") return route.continue();
@@ -95,6 +186,9 @@ async function test(url) {
       await ready();
       assert.equal(await lang(),ja?"ja":"en");
       if (ja) await toggle();
+      const labels=()=>page.locator("#model option:not(:disabled)").allTextContents();
+      assert.deepEqual(await labels(),["Qwen4 · Built-in MTP supported","Base","Muse · DFlash 2 paired",
+        "Small · Reduced","Large · Insufficient VRAM","RAM · RAM warning"]);
       await page.click("#help");
       assert.equal(await page.innerText("#getDll"),"Get verified DLLs");
       assert(await page.evaluate(()=>document.querySelector("#diagnostics").scrollWidth<=document.querySelector("#diagnostics").clientWidth));
@@ -117,6 +211,8 @@ async function test(url) {
       await page.click("#options .primary");
       await page.selectOption("#model","Qwen4");
       await toggle();
+      assert.deepEqual(await labels(),["Qwen4 · 内蔵 MTP 対応","Base","Muse · DFlash 2 認識済み",
+        "Small · 省メモリ","Large · VRAM 不足","RAM · RAM 注意"]);
       assert.match(await page.textContent("#loadState"),/読み込み中/);
       releaseLoad();
       await page.waitForSelector("#loadState.ready");

@@ -8,7 +8,7 @@ pub(super) const BW_DENSE: u8 = 4;
 pub(super) const BW_SMALL: u8 = 8;
 pub(super) const BW_ALL: u8 = BW_MOE | BW_HC | BW_DENSE | BW_SMALL;
 pub(super) const BW_WINNERS: u8 = BW_MOE | BW_DENSE | BW_SMALL;
-pub(super) const BW_SYMBOLS: [&str; 22] = [
+pub(super) const BW_SYMBOLS: [&str; 21] = [
     "q4_bw_moe_down_sub16",
     "q4_bw_moe_down_q4k",
     "q4_bw_moe_gu_fused",
@@ -30,7 +30,6 @@ pub(super) const BW_SYMBOLS: [&str; 22] = [
     "q4_bw_hc_down_m2",
     "q4_bw_hc_down_m3",
     "q4_bw_hc_down_m4",
-    "q4_spec_extract",
 ];
 
 pub(super) fn bw_mask(eligible: bool, setting: Option<&str>) -> Result<u8> {

@@ -47,7 +47,7 @@ pub fn route(app:Router,c:Arc<control::Control>,addr:SocketAddr)->Router{
             let cat=c.catalog();
             let gpu=if live.boot["gpu"].is_null(){&cat.summary["gpu"]}else{&live.boot["gpu"]};
             let body=json!({"version":env!("CARGO_PKG_VERSION"),"state":state,"model":live.model,
-                "gpu":gpu,"fitness":live.boot["fitness"],"catalog":cat.summary,"context":live.boot["context"],"mtp":live.boot["mtp"],"dflash2":live.boot["dflash2"],
+                "gpu":gpu,"prefill_mode":live.boot["prefill_mode"],"fitness":live.boot["fitness"],"catalog":cat.summary,"context":live.boot["context"],"mtp":live.boot["mtp"],"dflash2":live.boot["dflash2"],
                 "system":system,"vram_mib":memory,"last":latest});
             ([(axum::http::header::CACHE_CONTROL,"no-store")],Json(body)).into_response()
         }

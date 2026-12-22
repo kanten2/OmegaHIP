@@ -14,8 +14,7 @@ ZIP = ROOT / f"dist/omega-hip-v{VERSION}-windows-x64.zip"
 ASSETS = ROOT / "release/v1"
 IMAGES = tuple(f"docs/images/{chart}-{lang}.png"
                for lang in ("en", "ja") for chart in ("chat", "overview", "switch", "prefill", "decode"))
-NOTE_IMAGES = tuple(f"docs/images/v013-{chart}-{lang}.png"
-                    for lang in ("en", "ja") for chart in ("updates", "speed", "switch"))
+NOTE_IMAGES = ()  # The current release notes use Markdown tables.
 NOTES = ("release/v1/RELEASE_NOTES.md", "release/v1/RELEASE_NOTES.ja.md")
 
 
@@ -122,7 +121,7 @@ if __name__ == "__main__":
             parser.error(f"Set {key} for the real model tests")
     if "x86_64-pc-windows-msvc" not in subprocess.check_output(["rustc", "-vV"], text=True):
         parser.error("Use x64 MSVC Rust")
-    meta = json.loads(subprocess.check_output(cargo + ["metadata", "--locked", "--format-version", "1"]))
+    meta = json.loads(subprocess.check_output(cargo + ["metadata", "--locked", "--filter-platform", "x86_64-pc-windows-msvc", "--format-version", "1"]))
     os.environ["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(release_flags(meta))
     subprocess.run(cargo + ["test", "--release", "--locked", "--", "--include-ignored"], check=True)
     subprocess.run(cargo + ["build", "--release", "--locked"], check=True)

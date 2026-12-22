@@ -154,8 +154,9 @@ def test_discovery(engine, profile, flags):
             dom = subprocess.run([*flags, "--dump-dom", base], timeout=45, check=True,
                                  capture_output=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
             assert b"<title>OmegaHIP</title>" in dom, dom[:500]
-            assert b'<option value="Qwen3.8-27B">Qwen3.8-27B' in dom and b'<option value="Qwen4">Qwen4' in dom
-            assert "OmegaHIP でモデルを選択してください".encode() in dom and dom.count(b"<option ") == 3, dom[:500]
+            model_options = dom.split(b'<select id="model"', 1)[1].split(b'</select>', 1)[0]
+            assert b'<option value="Qwen3.8-27B">Qwen3.8-27B' in model_options and b'<option value="Qwen4">Qwen4' in model_options
+            assert "OmegaHIP でモデルを選択してください".encode() in model_options and model_options.count(b"<option ") == 3, model_options
             print("auto router DOM and model list OK", flush=True)
         finally:
             router.terminate()

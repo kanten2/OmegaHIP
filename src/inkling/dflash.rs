@@ -49,21 +49,28 @@ impl DraftModel {
             taps.push(point);
         }
         let dense=target.architecture()=="qwen35";
+        let muse=target.architecture()=="muse-glimmer";
         let expect=|name:&str,format:u32,dims:&[usize]|->Result<()> {
             let t=weights.info(name)?;
-            let format_ok=if dense && format==8 { matches!(t.format,12|14) } else { t.format==format };
+            let format_ok=if dense && format==8 {
+                matches!(t.format,12|14)
+            } else if muse && format==8 {
+                matches!(t.format,12|30)
+            } else {
+                t.format==format
+            };
             if !format_ok || t.dims!=dims {return Err(format!("unexpected {name} shape/type").into());}
             Ok(())
         };
         for n in ["output.weight","token_embd.weight"] {
             let t=target.info(n)?;
-            let expected=if !dense {8} else if n=="token_embd.weight" {12} else {14};
+            let expected=if muse {12} else if !dense {8} else if n=="token_embd.weight" {12} else {14};
             if t.format!=expected || t.dims.len()!=2 || t.dims[0]!=width || t.dims[1]<vocab || weights.tensors.contains_key(n) {
                 return Err(format!("incompatible shared {n}").into());
             }
         }
         expect("fc.weight",8,&[width*taps.len(),width])?;
-        if !dense || weights.tensors.contains_key("token_embd_norm.weight") {expect("token_embd_norm.weight",0,&[width])?;}
+        if (!dense && !muse) || weights.tensors.contains_key("token_embd_norm.weight") {expect("token_embd_norm.weight",0,&[width])?;}
         for n in ["enc.output_norm.weight","output_norm.weight"] {expect(n,0,&[width])?;}
         expect("selector_hidden.weight",8,&[width,rank])?;
         for n in ["selector_predecessor.weight","selector_successor.weight"] {expect(n,8,&[rank,vocab])?;}
@@ -115,6 +122,7 @@ pub fn inspect()->Result<()> {
     let visits=match target.architecture() {
         "inkling2_loop"=>48,
         "qwen35"=>target.meta_u64("block_count").and_then(|n|n.checked_sub(target.meta_u64("nextn_predict_layers").unwrap_or(0))).ok_or("invalid active layer count")? as usize,
+        "muse-glimmer"=>target.meta_u64("block_count").ok_or("missing block_count")? as usize,
         _=>return Err("unsupported draft target".into()),
     };
     let path=args.next().or_else(||std::env::var_os("INKLING_SPEC_DRAFT_GGUF")).ok_or("expected draft GGUF")?;

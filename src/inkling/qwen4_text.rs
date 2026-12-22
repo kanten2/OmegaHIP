@@ -4,13 +4,17 @@ use libloading::os::windows::Library;
 use std::{cmp::Reverse,collections::{HashMap,BinaryHeap},ffi::c_void,path::Path};
 
 const PATTERN:&str=r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+const INKLING2_PATTERN:&str=r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const MARKERS:[&str;4]=["<|im_start|>","<|im_end|>","<think>","</think>"];
 
-pub(super) struct Text {
+pub(crate) struct Text {
     pieces: Vec<Vec<u8>>,
     normal: HashMap<Vec<u8>,usize>,
     control: HashMap<String,usize>,
     merges: HashMap<(usize,usize),(usize,usize)>,
+    pattern: &'static str,
+    markers: Vec<String>,
+    bos: Option<usize>,
     icu: Library,
 }
 
@@ -67,7 +71,71 @@ impl Text {
         }
         // Resolve only the OS copy of ICU. No model-provided DLL paths.
         let icu=unsafe{Library::load_with_flags("icu.dll",0x800)?};
-        Ok(Self{pieces,normal,control,merges,icu})
+        let markers = MARKERS.iter().map(|s| (*s).to_owned()).collect();
+        Ok(Self{pieces,normal,control,merges,pattern:PATTERN,markers,bos:None,icu})
+    }
+
+    pub(crate) fn load_muse_glimmer(path:&Path, size:usize)->Result<Self>{
+        let model=crate::gguf::Model::open_architecture(path,"muse-glimmer")?;
+        if model.meta.get("tokenizer.ggml.model").and_then(|v| v.as_str()) != Some("gpt2")
+            || model.vocab_size()!=size {
+            return Err("unsupported Muse Glimmer vocabulary".into());
+        }
+        let arrays=model.bpe_arrays()?;
+        let mut byte=HashMap::new();
+        let mut extra=256;
+        for b in 0..=255u8 {
+            let c=if matches!(b,33..=126|161..=172|174..=255){b as char}
+                else {extra+=1;char::from_u32(extra-1).unwrap()};
+            byte.insert(c,b);
+        }
+        let mut pieces=Vec::with_capacity(size);
+        let mut normal=HashMap::new();
+        let mut control=HashMap::new();
+        let mut labels=HashMap::new();
+        let [tokens,types,pairs]=&arrays;
+        if tokens.len()!=size || types.len()!=size{return Err("Muse Glimmer token count".into())}
+        for (id,(label,kind)) in tokens.iter().zip(types).enumerate(){
+            let text=label.as_str().ok_or("invalid token")?;
+            let bytes=match kind.as_u64(){
+                Some(1)=>{
+                    let data=text.chars().map(|c|byte.get(&c).copied()).collect::<Option<Vec<_>>>().ok_or("invalid BPE byte")?;
+                    normal.entry(data.clone()).or_insert(id);
+                    labels.insert(text,id);
+                    data
+                }
+                Some(3|4|5)=>{
+                    control.insert(text.to_owned(),id);
+                    text.as_bytes().to_vec()
+                }
+                _=>text.as_bytes().to_vec(),
+            };
+            pieces.push(bytes);
+        }
+        if (0..=255u8).any(|b|!normal.contains_key(&[b][..])){
+            return Err("incomplete Muse Glimmer alphabet".into())
+        }
+        let mut merges=HashMap::new();
+        for (rank,v) in pairs.iter().enumerate(){
+            let (a,b)=v.as_str().and_then(|s|s.split_once(' ')).ok_or("invalid merge")?;
+            if let (Some(&ia),Some(&ib),Some(&iab))=(labels.get(a),labels.get(b),labels.get(format!("{a}{b}").as_str())){
+                merges.insert((ia,ib),(rank,iab));
+            }
+        }
+        let mut markers:Vec<String>=control.keys().filter(|k| k.starts_with("<|") && k.ends_with("|>")).cloned().collect();
+        markers.sort_by(|a,b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        let bos = if model.meta.get("tokenizer.ggml.add_bos_token").and_then(|v| v.as_bool()).unwrap_or(true) {
+            model.meta.get("tokenizer.ggml.bos_token_id").and_then(|v| v.as_u64()).map(|v| v as usize)
+        } else { None };
+        let icu=unsafe{Library::load_with_flags("icu.dll",0x800)?};
+        Ok(Self{pieces,normal,control,merges,pattern:INKLING2_PATTERN,markers,bos,icu})
+    }
+
+    pub(crate) fn encode_with_bos(&self, text:&str, special:bool)->Result<Vec<usize>>{
+        let mut ids=Vec::new();
+        if let Some(bos)=self.bos { ids.push(bos); }
+        self.append(&mut ids, text, special)?;
+        Ok(ids)
     }
 
     // A complete vocabulary hit takes priority over applying pair ranks.
@@ -99,9 +167,9 @@ impl Text {
         while i<n {ids.push(parts[i]);i=next[i];}
     }
 
-    pub(super) fn append(&self,ids:&mut Vec<usize>,mut text:&str,special:bool)->Result<()>{
+    pub(crate) fn append(&self,ids:&mut Vec<usize>,mut text:&str,special:bool)->Result<()>{
         while !text.is_empty(){
-            let marker=if special {MARKERS.iter().filter_map(|&m|text.find(m).map(|i|(i,m))).min()}else{None};
+            let marker=if special {self.markers.iter().filter_map(|m|text.find(m.as_str()).map(|i|(i,m.as_str()))).min_by_key(|(i,m)| (*i, std::cmp::Reverse(m.len())))}else{None};
             let Some((at,m))=marker else{return self.ordinary(ids,text)};
             if at>0 {self.ordinary(ids,&text[..at])?;}
             ids.push(self.control[m]);
@@ -110,13 +178,13 @@ impl Text {
         Ok(())
     }
 
-    pub(super) fn decode(&self,id:usize,out:&mut Vec<u8>,special:bool)->Result<()>{
-        let piece=self.pieces.get(id).ok_or("invalid Qwen4 token")?;
+    pub(crate) fn decode(&self,id:usize,out:&mut Vec<u8>,special:bool)->Result<()>{
+        let piece=self.pieces.get(id).ok_or("invalid token")?;
         if special || piece==b"</think>" || piece==b"<think>" || self.normal.get(piece)==Some(&id) {out.extend_from_slice(piece);}
         Ok(())
     }
     fn ordinary(&self,ids:&mut Vec<usize>,text:&str)->Result<()>{
-        let pattern:Vec<_>=PATTERN.encode_utf16().collect();
+        let pattern:Vec<_>=self.pattern.encode_utf16().collect();
         let input:Vec<_>=text.encode_utf16().collect();
         let mut err=0i32;
         type Re=*mut c_void;

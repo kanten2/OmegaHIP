@@ -1,18 +1,18 @@
 #include "q8_dot.h"
 
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__)
-using HalfFragment = _Float16 __attribute__((ext_vector_type(16)));
-using CodeFragment = signed char __attribute__((ext_vector_type(16)));
+using I4 = int __attribute__((ext_vector_type(4)));
+using I8 = int __attribute__((ext_vector_type(8)));
 using Accumulator = float __attribute__((ext_vector_type(8)));
 
-static __device__ HalfFragment unpack(const Q8Block *block, int half_index) {
-    CodeFragment codes{};
-    if (block) __builtin_memcpy(&codes, block->codes + half_index*16, sizeof(codes));
-    return __builtin_convertvector(codes, HalfFragment);
+static __device__ __forceinline__ I4 unpack_i4(const Q8Block *block, int half_index) {
+    I4 codes{};
+    if (block) __builtin_memcpy(&codes, block->codes + half_index * 16, sizeof(codes));
+    return codes;
 }
 
-// A wave computes 16 tokens by 16 output rows. Both matrices share the
-// packed activations. Keep each Q8_0 scale outside the exact integer block dot.
+// Phase K4: Direct 245 TOPS INT8 WMMA (wmma_i32_16x16x16_iu8) for Q8_0 x Q8_0 without FP16 conversion.
+// Bit-exact (max_abs = 0.0) with previous FP16 integer-dot WMMA.
 extern "C" __global__ void inkling_q_gate_wmma(const Q8Block *gate, const Q8Block *query,
         const Q8Block *inputs, float *output, int blocks, int gate_rows, int query_rows, int tokens) {
     const int lane = threadIdx.x % 32;
@@ -25,16 +25,16 @@ extern "C" __global__ void inkling_q_gate_wmma(const Q8Block *gate, const Q8Bloc
     for (int b=0; b<blocks; ++b) {
         const Q8Block *w = row<rows ? weights + size_t(row)*blocks+b : nullptr;
         const Q8Block *x = input_token<tokens ? inputs + size_t(input_token)*blocks+b : nullptr;
-        Accumulator dot{};
+        I8 dot{};
         #pragma unroll
         for (int h=0; h<2; ++h)
-            dot = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(unpack(x,h),unpack(w,h),dot);
+            dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, unpack_i4(x, h), true, unpack_i4(w, h), dot, false);
         const float sw = w ? __half2float(w->scale) : 0.f;
         const float sx = x ? __half2float(x->scale) : 0.f;
         #pragma unroll
         for (int i=0;i<8;++i) {
             const float scale = sw * __shfl(sx,2*i+lane/16,32);
-            sum[i] = fmaf(scale,dot[i],sum[i]);
+            sum[i] = fmaf(scale,float(dot[i]),sum[i]);
         }
     }
     if (row>=rows) return;

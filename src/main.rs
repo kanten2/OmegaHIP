@@ -23,6 +23,8 @@ mod gguf;
 #[cfg(windows)]
 mod qwen4;
 #[cfg(windows)]
+mod muse_glimmer;
+#[cfg(windows)]
 mod hip_core;
 #[cfg(windows)]
 mod autoconfig;
@@ -99,7 +101,7 @@ fn public_model(value: &mut Value, id: &str) {
 }
 
 // Chat holds the lease until the response ends. A UI load only waits for readiness.
-async fn acquire(app: &Shared, model: &Model) -> Result<(
+async fn acquire(app: &Shared, model: &Model, mode: Option<lifecycle::Prefill>) -> Result<(
     Option<tokio::sync::OwnedMutexGuard<Manager>>, String, u64, Instant
 ), Response> {
     let request = app.request_id.fetch_add(1, Ordering::Relaxed);
@@ -136,7 +138,7 @@ async fn acquire(app: &Shared, model: &Model) -> Result<(
                     guard.cancel_pending();
                     return Err("Load cancelled".to_owned())
                 },
-                r=guard.prepare(&owner,&id)=>r?,
+                r=guard.prepare(&owner,&id,mode)=>r?,
             };
             Ok::<_, String>((guard, url))
         });
@@ -157,8 +159,17 @@ async fn load_model(State(app): State<Shared>, Json(body): Json<Value>) -> Respo
     let Some(model) = cat.models.iter().find(|m| m.automatic && m.id == id) else {
         return error(StatusCode::NOT_FOUND, "Unknown local model ID");
     };
-    match acquire(&app, model).await {
-        Ok(_) => Json(json!({"model":id, "status":"ready"})).into_response(),
+    let mode = match lifecycle::prefill_mode(&cat.summary, id, body.get("prefill_mode")) {
+        Ok(mode) => mode,
+        Err(message) => return error(StatusCode::BAD_REQUEST, message),
+    };
+    match acquire(&app, model, mode).await {
+        Ok((_lease, ..)) => {
+            let actual = app.control.live.lock().unwrap().boot["prefill_mode"].clone();
+            let mut result = json!({"model":id, "status":"ready"});
+            if !actual.is_null() { result["prefill_mode"] = actual; }
+            Json(result).into_response()
+        },
         Err(response) => response,
     }
 }
@@ -173,7 +184,7 @@ async fn chat(State(app): State<Shared>, Json(mut body): Json<Value>) -> Respons
     };
     body["model"] = json!(model.upstream_model);
     let released = app.control.release.subscribe();
-    let (lease, base, request, started) = match acquire(&app, model).await {
+    let (lease, base, request, started) = match acquire(&app, model, None).await {
         Ok(ready) => ready,
         Err(response) => return response,
     };
@@ -276,6 +287,7 @@ Example: omega-hip.exe router --models-dir models --open", env!("CARGO_PKG_VERSI
         Some("forward-tokens") => return inkling::run_forward(),
         Some("inspect-qwen4-iq3") => return qwen4::iq3::inspect(),
         Some("generate-qwen4") => return qwen4::forward::run(),
+        Some("generate-muse-glimmer") => return muse_glimmer::run(),
         Some("inspect-qwen4") => return qwen4::inspect(),
         Some("inspect-dflash") => return inkling::dflash::inspect(),
         Some("generate") => return inkling::run(true),

@@ -52,6 +52,8 @@
   "loop-planar": "loop_planar",
   "loop-planar-fast-rms": "loop_planar INKLING_PARALLEL_CONTROL_RMS",
   "moe-route": "moe_route",
+  "muse-glimmer": "muse_glimmer",
+  "muse-glimmer-wmma": "muse_glimmer_wmma",
   "multi-query-scores": "multi_query_scores",
   "normalize-ffn": "normalize_ffn",
   "nvfp4-q8": "nvfp4_q8",

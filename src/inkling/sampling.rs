@@ -33,6 +33,26 @@ mod tests {
         assert!(ids.iter().all(|&id| id < 2));
         assert_eq!(Sampler::new(0., 1., None).select(&scores), 0);
     }
+
+    #[test]
+    fn verify_exact_proposal_preserves_target_distribution() {
+        let scores = [2.0f32, 1.0, 0.5, -1.0];
+        let mut s_ref = Sampler::new(0.7, 0.9, Some(12345));
+        let mut s_spec = Sampler::new(0.7, 0.9, Some(12345));
+        let mut cnt_ref = [0usize; 4];
+        let mut cnt_spec = [0usize; 4];
+        let n = 40_000usize;
+        for i in 0..n {
+            cnt_ref[s_ref.select(&scores)] += 1;
+            let (tok, _) = s_spec.verify_exact_proposal(&scores, i % 4);
+            cnt_spec[tok] += 1;
+        }
+        let tvd: f64 = (0..4)
+            .map(|i| ((cnt_ref[i] as f64 - cnt_spec[i] as f64) / n as f64).abs())
+            .sum::<f64>()
+            * 0.5;
+        assert!(tvd < 0.015, "TVD too large: {tvd}");
+    }
 }
 
 impl Sampler {
@@ -127,6 +147,51 @@ impl Sampler {
         best
     }
 
+    /// Exact full-vocabulary rejection sampling for a deterministic draft proposal `draft_id`.
+    /// Accepts `draft_id` with exact target probability `p(draft_id)`; otherwise samples from
+    /// the exact residual `p(v) / (1 - p(draft_id))` (`v != draft_id`).
+    /// Preserves the exact target distribution with 0 TVD for any `temperature > 0` and `top_p`.
+    pub(crate) fn verify_exact_proposal(&mut self, logits: &[f32], draft_id: usize) -> (usize, bool) {
+        let mut best = 0;
+        for i in 1..logits.len() {
+            if logits[i] > logits[best] {
+                best = i;
+            }
+        }
+        if self.greedy() {
+            return (best, best == draft_id);
+        }
+        let max = f64::from(logits[best]);
+        let (candidates, mass) = self.nucleus(logits, max);
+        let w_draft = candidates
+            .iter()
+            .find(|&&(id, _)| id == draft_id)
+            .map(|&(_, w)| w)
+            .unwrap_or(0.0);
+        let p_draft = if mass > 0.0 { w_draft / mass } else { 0.0 };
+        let u = self.uniform();
+        if u < p_draft {
+            return (draft_id, true);
+        }
+        let res_mass = mass - w_draft;
+        if res_mass <= 0.0 {
+            return (best, best == draft_id);
+        }
+        let mut draw = ((u - p_draft) / (1.0 - p_draft)) * res_mass;
+        let mut fallback = best;
+        for (id, weight) in candidates {
+            if id == draft_id {
+                continue;
+            }
+            fallback = id;
+            if draw < weight {
+                return (id, false);
+            }
+            draw -= weight;
+        }
+        (fallback, false)
+    }
+
     fn nucleus(&self, logits: &[f32], max: f64) -> (Vec<(usize, f64)>, f64) {
         let mut candidates: Vec<_> = logits.iter().enumerate().map(|(id, &score)| {
             (id, ((f64::from(score) - max) / self.temperature).exp())
@@ -156,7 +221,7 @@ impl Sampler {
     /// cutoff touches that bound or a rounding boundary, use full logits.
     pub(crate) fn certified_nucleus(&self, data: &[u8], vocab: usize)
         -> super::Result<Option<Vec<(usize, f64)>>> {
-        if self.top_p >= 1.0 || data.len() != 1024 + 8192 + 4 { return Ok(None); }
+        if !(self.top_p > 0.0 && self.top_p < 1.0) || !(self.temperature > 0.0) || data.len() != 1024 + 8192 + 4 { return Ok(None); }
         let total = data[..1024].chunks_exact(8)
             .map(|b| f64::from_le_bytes(b.try_into().unwrap())).sum::<f64>();
         let max = f32::from_le_bytes(data[9216..].try_into()?);
