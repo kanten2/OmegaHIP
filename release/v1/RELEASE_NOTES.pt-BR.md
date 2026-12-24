@@ -13,7 +13,7 @@ Para usar o DFlash 2, coloque o modelo auxiliar `Qwen4-35B-A3B-DFlash2-Q8_0.gguf
 | Tarefa (`UD-IQ4_XS` + `DFlash2 Q8_0`, RX 7900 XTX) | Um token por vez (M1) | MTP integrado | DFlash 2 | Verificação |
 |---|---:|---:|---:|---|
 | Sequência numérica (`temp=0`) | 147,7 tok/s | 293,6 tok/s | **464,5 tok/s** | SHA-256 da saída igual ao do M1 |
-| Edição de código (`temp=0`) | 146,3 tok/s | 275,0 tok/s | **403,9 tok/s** | SHA-256 da saída igual ao do M1 |
+| Edição de código (`temp=0`) | 146,4 tok/s | 275,0 tok/s | **403,9 tok/s** | SHA-256 da saída igual ao do M1 |
 | Edição de código (`temp=0.7, top_p=0.95`) | 136,5 tok/s | — | **381,0 tok/s** | Amostragem especulativa exata (0-TVD) |
 | Geração de código (`temp=0.7, top_p=0.95`) | 137,2 tok/s | — | **214,2 tok/s** | Amostragem especulativa exata (0-TVD) |
 | Texto de 512 tokens (`temp=0.7, top_p=0.95`) | 137,9 tok/s | — | **184,0 tok/s** | Amostragem especulativa exata (0-TVD) |

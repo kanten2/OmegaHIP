@@ -13,7 +13,7 @@
 | 課題（`UD-IQ4_XS`＋`DFlash2 Q8_0`、RX 7900 XTX） | 単独生成 (M1) | 内蔵 MTP | DFlash 2 | 検証 |
 |---|---:|---:|---:|---|
 | 数列（`temp=0`） | 147.7 tok/s | 293.6 tok/s | **464.5 tok/s** | M1 と SHA-256 100% 一致 |
-| コード編集（`temp=0`） | 146.3 tok/s | 275.0 tok/s | **403.9 tok/s** | M1 と SHA-256 100% 一致 |
+| コード編集（`temp=0`） | 146.4 tok/s | 275.0 tok/s | **403.9 tok/s** | M1 と SHA-256 100% 一致 |
 | コード編集（`temp=0.7, top_p=0.95`） | 136.5 tok/s | — | **381.0 tok/s** | 厳密 Speculative Sampling（0-TVD） |
 | コード生成（`temp=0.7, top_p=0.95`） | 137.2 tok/s | — | **214.2 tok/s** | 厳密 Speculative Sampling（0-TVD） |
 | 文章生成 512（`temp=0.7, top_p=0.95`） | 137.9 tok/s | — | **184.0 tok/s** | 厳密 Speculative Sampling（0-TVD） |

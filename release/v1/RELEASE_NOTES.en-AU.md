@@ -13,7 +13,7 @@ Place an optional DFlash 2 draft (`Qwen4-35B-A3B-DFlash2-Q8_0.gguf`, 411 MiB, fa
 | Task (`UD-IQ4_XS` + `DFlash2 Q8_0`, RX 7900 XTX) | One token at a time (M1) | Built-in MTP | DFlash 2 | Verification |
 |---|---:|---:|---:|---|
 | Number sequence (`temp=0`) | 147.7 tok/s | 293.6 tok/s | **464.5 tok/s** | 100% SHA-256 match vs M1 |
-| Code editing (`temp=0`) | 146.3 tok/s | 275.0 tok/s | **403.9 tok/s** | 100% SHA-256 match vs M1 |
+| Code editing (`temp=0`) | 146.4 tok/s | 275.0 tok/s | **403.9 tok/s** | 100% SHA-256 match vs M1 |
 | Code editing (`temp=0.7, top_p=0.95`) | 136.5 tok/s | — | **381.0 tok/s** | Exact speculative sampling (0-TVD) |
 | Code generation (`temp=0.7, top_p=0.95`) | 137.2 tok/s | — | **214.2 tok/s** | Exact speculative sampling (0-TVD) |
 | General prose 512 (`temp=0.7, top_p=0.95`) | 137.9 tok/s | — | **184.0 tok/s** | Exact speculative sampling (0-TVD) |
