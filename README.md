@@ -2,7 +2,7 @@
 
 A Windows x64 Rust/HIP engine with a built-in chat page and an OpenAI-compatible chat API. You can start with one model. No Rust toolchain, Python or environment variables are needed for the packaged app.
 
-[Verify the ZIP and start chatting](#quick-start-built-in-web-ui) · [Release notes and prefill tables](release/v1/RELEASE_NOTES.md)
+[Verify the ZIP and start chatting](#quick-start-built-in-web-ui) · [Release notes and prefill tables](release/v1/RELEASE_NOTES.md) · [Model switching across 11 configurations (4.96 s median)](#model-switching-in-v015)
 
 [日本語](README.ja.md) · [Agent setup checklist](docs/AGENT_SETUP.md) · [Open WebUI](#using-with-open-webui) · [Verify your setup](#verification-commands)
 
@@ -285,6 +285,30 @@ Send a short prompt and check the answer. If the list is empty or startup fails,
 Give the agent the repository URL and [this checklist](docs/AGENT_SETUP.md). Confirm model choice, destination and free space before downloading. Reuse trusted local DLLs and GGUFs. Never terminate unrelated inference processes or change firewall settings. Report the selected model, port, checks and any missing dependencies. A list alone does not confirm inference.
 
 > Set up OmegaHIP from this repository’s Windows release. Reuse my existing models and runtime, check before large downloads, verify a short response, and tell me how to reopen and stop the app.
+
+## Model switching in v0.1.5
+
+**Median switch time was 4.96 s** across 110 switches (range 1.38–9.24 s) on Windows x64 with a Radeon RX 7900 XTX (24 GiB). We tested each pair of the 11 configurations once in each direction, including changes to the draft model for the same base weights.
+
+![Median switch times by destination across 11 configurations. The overall median was 4.96 seconds.](docs/images/v015-launch-switch-en.png)
+
+Each row summarizes the 10 switches into that configuration, one from each of the other configurations.
+
+| Destination | Speculative decoding | Context limit | Median (s) | Min (s) | Max (s) |
+|---|---|---:|---:|---:|---:|
+| Qwen3.5-9B-Q4_K_M | — | 2,048 | **2.38** | 1.38 | 2.69 |
+| Qwen3.5-27B-Q3_K_M | — | 2,048 | **3.96** | 2.64 | 5.44 |
+| Qwen4-35B-A3B-UD-IQ4_XS | DFlash 2 Q4_K_M | 4,096 | **4.63** | 4.45 | 8.07 |
+| Qwen4-35B-A3B-UD-IQ4_XS | MTP | 4,096 | **4.65** | 4.30 | 5.64 |
+| Qwen4-35B-A3B-UD-IQ4_XS | DFlash 2 Q8_0 | 4,096 | **4.68** | 4.57 | 8.27 |
+| Muse Glimmer 1.5 30B-INT4-Q4_K | DFlash 2 | 4,096 | **6.26** | 3.61 | 6.95 |
+| Qwen3.8-27B-UD-Q4_K_M | DFlash 2 Q4_K_M | 2,048 | **6.35** | 3.45 | 6.75 |
+| Inkling 2 Mini-UD-Q4_K_M | DFlash 2 Q8_0 | 4,096 | **6.71** | 3.70 | 7.02 |
+| Qwen4-35B-A3B-UD-IQ3_XXS | MTP | 4,096 | **6.93** | 3.84 | 7.13 |
+| Qwen3.6-35B-A3B-UD-Q4_K_XL | — | 8,192 | **7.70** | 4.18 | 8.18 |
+| Qwen4-35B-A3B-UD-Q4_K_M | — | 4,096 | **8.74** | 4.96 | 9.24 |
+
+Using the same API as the built-in Web UI, we timed the router from the start of a switch until the next model was ready. We loaded each configuration once before testing and kept the OS file cache intact. Times exclude initial loads, UI rendering and response generation.
 
 <details>
 <summary>Earlier versions · chat screenshots and v0.1.3 switching tests (210 switches)</summary>

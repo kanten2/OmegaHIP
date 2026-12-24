@@ -1,8 +1,12 @@
 # OmegaHIP v0.1.5 for Windows x64
 
-**Major Qwen4-35B-A3B acceleration and full Open WebUI compatibility on Windows Radeon.** This release brings lossless **DFlash 2** block-diffusion speculative decoding (up to **464.5 token/s** greedy and **381.0 token/s** at positive temperature), **+55% faster bit-exact Standard prefill** and up to **4,682 token/s Fast prefill**, Unsloth 4-bit quantization support (`UD-Q4_K_M`, `UD-Q4_K_S`, `UD-IQ4_NL`), and multi-conversation Host RAM prefix caching with zero extra GPU VRAM.
+**Major Qwen4-35B-A3B acceleration and improved Open WebUI compatibility on Windows Radeon.** This release brings lossless **DFlash 2** block-diffusion speculative decoding (up to **464.5 token/s** greedy and **381.0 token/s** at positive temperature), **+55% faster bit-exact Standard prefill** and up to **4,682 token/s Fast prefill**, Unsloth 4-bit quantization support (`UD-Q4_K_M`, `UD-Q4_K_S`, `UD-IQ4_NL`), and multi-conversation Host RAM prefix caching with zero extra GPU VRAM.
+
+The built-in chat interface is available in English and Japanese.
 
 ## Qwen4-35B-A3B · DFlash 2 speculative decoding
+
+![Number sequence generation reached 147.7 token/s alone, 293.6 with MTP and 464.5 with DFlash 2. A separate 128K context test reached 161.1 token/s.](../../docs/images/v015-launch-decode-en.png)
 
 Place an optional DFlash 2 draft (`Qwen4-35B-A3B-DFlash2-Q8_0.gguf`, 411 MiB, fastest; or `Q4_K_M` / `Q6_K`, 240–340 MiB, saves more VRAM) beside the Qwen4 shards in `models/`. The router pairs it automatically and replaces built-in MTP (reducing dedicated VRAM).
 
@@ -18,6 +22,8 @@ Without a draft file, Qwen4's built-in MTP + 4-gram Prompt Lookup reaches **243.
 
 ## Qwen4-35B-A3B · Long-context Prefill (0 external BLAS DLLs)
 
+![Processing 32,768 tokens took 18.50 s in Standard and 7.17 s in Fast. Fast can change the answer.](../../docs/images/v015-launch-prefill-en.png)
+
 | Mode & Model (RX 7900 XTX 24 GiB) | 4K Prefill | 32K Prefill | Notes |
 |---|---:|---:|---|
 | **Standard (default, bit-exact)** · `UD-IQ4_XS` | **1,870.1 tok/s** | **1,771.0 tok/s** | Full-vocab FP32 `max_abs = 0.0` (1,986,560 elems) |
@@ -26,15 +32,25 @@ Without a draft file, Qwen4's built-in MTP + 4-gram Prompt Lookup reaches **243.
 | **Fast (`QWEN4_PREFILL_FAST_WMMA=1`)** · `UD-IQ4_XS` (`w=1024`) | **4,682.0 tok/s** | **4,572.9 tok/s** | Auto-enabled when VRAM allows; 32K Needle E2E **5.784 s** |
 | **Fast (`QWEN4_PREFILL_FAST_WMMA=1`)** · `UD-IQ3_XXS` (`w=1024`) | — | **4,310.1 tok/s** | 18.60 GiB peak VRAM |
 
-Standard precision remains the default. Switch between Standard and Fast per model directly from the chat UI button next to **Thinking**.
+Standard is the default. It matched the reference bit for bit in the 4K test. Fast can change the answer. Switch between Standard and Fast per model directly from the chat UI button next to **Thinking**.
 
 ## Open WebUI & Agent API compatibility
+
+![Reusing 1,663 tokens after Open WebUI generated a title cut follow-up prefill from 1,405.6 to 159.5 ms.](../../docs/images/v015-launch-openwebui-en.png)
 
 - **Multi-conversation Host RAM Prefix Pool** (`QWEN4_PREFIX_SLOTS=4`, 2 GiB RAM budget, **0 B extra GPU VRAM**): Parks live KV, recurrent states, and DFlash 2 KV ring to system RAM during background requests (such as Open WebUI title generation). In one test, resuming the conversation cut prompt processing from **1,405.6 to 159.5 ms**. A separate DFlash 2 test reached **362.8 tok/s** with the same reply as M1.
 - **Extended sampling**: `top_k`, `min_p`, `presence_penalty`, `frequency_penalty`, `repeat_penalty`, and reproducible `seed`.
 - **Structured output**: `response_format` (`json_object` and `json_schema`).
 - **Qwen4 Tool Calling & Chat API**: `tool_choice: "required"` and named function forcing, OpenAI multi-part text `content` arrays, Qwen4 `reasoning_effort`, and router `GET /health`.
 - **Additional Qwen4 4-bit quantizations**: `UD-Q4_K_M`, `UD-Q4_K_S`, and `UD-IQ4_NL` with automatic `batch128` VRAM fallback on 24 GiB cards (close other GPU apps when using `UD-Q4_K_M` on 24 GiB Windows).
+
+## Model switching in v0.1.5
+
+![Median switch times by destination across 11 configurations. The overall median was 4.96 seconds.](../../docs/images/v015-launch-switch-en.png)
+
+**Median switch time was 4.96 s** across 110 switches (range 1.38–9.24 s) on Windows x64 with a Radeon RX 7900 XTX (24 GiB). We tested each pair of the 11 configurations once in each direction, including changes to the draft model for the same base weights.
+
+Using the same API as the built-in Web UI, we timed the router from the start of a switch until the next model was ready. We loaded each configuration once before testing and kept the OS file cache intact. Times exclude initial loads, UI rendering and response generation.
 
 ## Stability & Safety Hardening
 

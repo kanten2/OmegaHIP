@@ -8,14 +8,17 @@ import re
 import subprocess
 import zipfile
 
+from prepare_release_body import LANGUAGES, note_name
+
 ROOT = Path(__file__).resolve().parents[1]
 VERSION = re.search(r'(?m)^version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"', (ROOT / "Cargo.toml").read_text(encoding="utf8"))[1]
 ZIP = ROOT / f"dist/omega-hip-v{VERSION}-windows-x64.zip"
 ASSETS = ROOT / "release/v1"
 IMAGES = tuple(f"docs/images/{chart}-{lang}.png"
                for lang in ("en", "ja") for chart in ("chat", "overview", "switch", "prefill", "decode"))
-NOTE_IMAGES = ()  # The current release notes use Markdown tables.
-NOTES = ("release/v1/RELEASE_NOTES.md", "release/v1/RELEASE_NOTES.ja.md")
+NOTE_IMAGES = tuple(f"docs/images/v015-launch-{kind}-{lang}.png"
+                    for lang in ("en", "ja") for kind in ("decode", "prefill", "openwebui", "switch"))
+NOTES = tuple("release/v1/" + note_name(locale) for locale, _ in LANGUAGES)
 
 
 def release_flags(meta):

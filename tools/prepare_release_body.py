@@ -1,10 +1,26 @@
-"""Format standalone English and Japanese notes for one GitHub Release."""
+"""Build an English GitHub release with collapsed translations."""
 import argparse
 from pathlib import Path
 import re
 
+LANGUAGES = (
+    ("", "English"),
+    ("ja", "日本語"),
+    ("zh-Hans", "简体中文"),
+    ("zh-Hant", "繁體中文"),
+    ("ko", "한국어"),
+    ("es", "Español"),
+    ("pt-BR", "Português (Brasil)"),
+    ("de", "Deutsch"),
+    ("en-AU", "English (Australia)"),
+)
 
-def section(text, japanese):
+
+def note_name(locale):
+    return "RELEASE_NOTES" + ("." + locale if locale else "") + ".md"
+
+
+def section(text, collapsed):
     # ZIP and repository notes use local paths. Releases need tag-pinned images.
     version = re.search(r"^# OmegaHIP (v[0-9.]+) ", text, re.M)
     if version:
@@ -13,8 +29,6 @@ def section(text, japanese):
     lines = text.strip().splitlines()
     if lines and lines[0].startswith("# OmegaHIP "):
         lines.pop(0)
-    if japanese and lines and lines[0] == "## 日本語":
-        return text.strip()
     result = []
     fence = None
     for line in lines:
@@ -25,7 +39,7 @@ def section(text, japanese):
             fence = match[1]
         elif re.match(r"^#\s|^#+\s+OmegaHIP\s+v\d", line):
             raise ValueError(f"Duplicate release heading: {line}")
-        elif japanese and re.match(r"^#{2,5} ", line):
+        elif collapsed and re.match(r"^#{2,5} ", line):
             line = "#" + line
         result.append(line)
     if fence:
@@ -33,16 +47,29 @@ def section(text, japanese):
     body = "\n".join(result).strip()
     if not body:
         raise ValueError("Missing release notes")
-    return ("## 日本語\n\n" if japanese else "") + body
+    return body
+
+
+def render(folder):
+    sections = []
+    version = None
+    for locale, label in LANGUAGES:
+        name = note_name(locale)
+        text = (folder / name).read_text(encoding="utf-8-sig")
+        title = re.match(r"^# OmegaHIP (v[0-9.]+) ", text)
+        if not title or (version and version != title[1]):
+            raise ValueError(f"Missing or inconsistent version in {name}")
+        version = title[1]
+        body = section(text, bool(locale))
+        if locale:
+            body = (f"<details>\n<summary>{label}</summary>\n\n"
+                    f"## {label}\n\n{body}\n\n</details>")
+        sections.append(body)
+    return "\n\n---\n\n".join(sections) + "\n"
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, nargs="?", default=Path("dist"))
     folder = parser.parse_args().directory
-    notes = [section((folder / name).read_text(encoding="utf-8-sig"), ja)
-             for name, ja in [("RELEASE_NOTES.md", False), ("RELEASE_NOTES.ja.md", True)]]
-    body = "\n\n---\n\n".join(notes) + "\n"
-    if re.search(r"(?m)^#\s|^#+\s+OmegaHIP\s+v\d", body) or body.count("## 日本語\n") != 1:
-        raise ValueError("Unexpected product or language heading")
-    (folder / "GITHUB_RELEASE.md").write_bytes(body.encode())
+    (folder / "GITHUB_RELEASE.md").write_bytes(render(folder).encode())

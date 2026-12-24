@@ -2,7 +2,11 @@
 
 **Windows の Radeon で Qwen4-35B-A3B を大幅に高速化し、Open WebUI との実用互換を全面強化しました。** 無劣化の **DFlash 2** 投機生成（温度 0 で最大 **464.5 token/s**、正温度チャットでも最大 **381.0 token/s**）、**完全ビット一致の標準 Prefill +55% 高速化**と**高速モード最大 4,682 token/s**、Unsloth 4-bit 量子化（`UD-Q4_K_M` / `UD-Q4_K_S` / `UD-IQ4_NL`）対応、追加 GPU VRAM **0 B** の複数会話 Host RAM Prefix キャッシュを搭載しています。
 
+内蔵チャットの表示言語は英語と日本語です。
+
 ## Qwen4-35B-A3B の DFlash 2 投機生成
+
+![数列の生成速度は単独で147.7、内蔵MTPで293.6、DFlash 2で464.5 token/s。別計測の128Kコンテキストでは161.1 token/s。](../../docs/images/v015-launch-decode-ja.png)
 
 `models/` 内の Qwen4 本体の隣に任意の DFlash 2 ドラフト（`Qwen4-35B-A3B-DFlash2-Q8_0.gguf` 411 MiB・最速、または `Q4_K_M` / `Q6_K` 240〜340 MiB・省 VRAM）を置くと、ルーターが自動ペアリングし内蔵 MTP に代えて使用します（専用 VRAM も削減）。
 
@@ -18,6 +22,8 @@
 
 ## Qwen4-35B-A3B の長文入力処理（外部 BLAS DLL 0）
 
+![32,768トークンの入力処理は標準18.50秒、高速7.17秒。高速では回答が変わる場合があります。](../../docs/images/v015-launch-prefill-ja.png)
+
 | モード・量子化（RX 7900 XTX 24 GiB） | 4K 入力処理 | 32K 入力処理 | 備考 |
 |---|---:|---:|---|
 | **標準（既定・完全ビット一致）**・`UD-IQ4_XS` | **1,870.1 tok/s** | **1,771.0 tok/s** | 全語彙 FP32 `max_abs = 0.0`（1,986,560 要素） |
@@ -26,15 +32,25 @@
 | **高速（`QWEN4_PREFILL_FAST_WMMA=1`）**・`UD-IQ4_XS`（`w=1024`） | **4,682.0 tok/s** | **4,572.9 tok/s** | VRAM 余裕時に自動選択・32K Needle E2E **5.784 秒** |
 | **高速（`QWEN4_PREFILL_FAST_WMMA=1`）**・`UD-IQ3_XXS`（`w=1024`） | — | **4,310.1 tok/s** | ピーク VRAM 18.60 GiB |
 
-既定は完全一致の「標準」モードです。内蔵チャット画面の「思考モード」右隣のボタンからモデルごとに標準／高速を切り替えられます。
+既定の「標準」は 4K 試験で基準と完全ビット一致しました。「高速」では回答が変わる場合があります。内蔵チャット画面の「思考モード」右隣のボタンからモデルごとに標準／高速を切り替えられます。
 
 ## Open WebUI・エージェント API 互換の強化
+
+![Open WebUIのタイトル生成後に1,663トークンを再利用し、追質問の入力処理を1,405.6ミリ秒から159.5ミリ秒に短縮。](../../docs/images/v015-launch-openwebui-ja.png)
 
 - **複数会話 Host RAM Prefix キャッシュ**（既定 4 枠・RAM 予算 2 GiB・追加 GPU VRAM **0 B**）：Open WebUI の裏側のタイトル生成などが割り込んでも、会話の KV・再帰状態・DFlash 2 KV リングをシステム RAM へ退避・復元します。会話再開時の入力処理は **1,405.6 → 159.5 ms** に短縮しました。別の DFlash 2 試験では **362.8 tok/s** を記録し、本文は M1 と一致しました。
 - **追加サンプリング**：`top_k`、`min_p`、`presence_penalty`、`frequency_penalty`、`repeat_penalty`、決定的 `seed` に対応。
 - **構造化出力**：`response_format`（`json_object` / `json_schema`）に対応。
 - **Qwen4 Tool Calling・チャット API**：`tool_choice: "required"`・関数名固定、OpenAI マルチパートテキスト配列、Qwen4 `reasoning_effort`、ルーター `GET /health` に対応。
 - **Qwen4 4-bit 量子化の拡充**：`UD-Q4_K_M` / `UD-Q4_K_S` / `UD-IQ4_NL` に対応し、24 GiB 環境向けの `batch128` 段階 AutoConfig を追加（24 GiB Windows で `UD-Q4_K_M` を使う場合は他の GPU アプリを閉じて空き VRAM を確保してください）。
+
+## v0.1.5 のモデル切り替え時間
+
+![11構成の切り替え先別中央値。全110方向の中央値は4.96秒。](../../docs/images/v015-launch-switch-ja.png)
+
+**全 110 方向の中央値は 4.96 秒**（最短 1.38 秒、最長 9.24 秒）。Windows x64・Radeon RX 7900 XTX（24 GiB）で、同じモデルのドラフト違いを含む 11 構成を、すべての組み合わせで双方向に 1 回ずつ切り替えました。
+
+内蔵 Web UI と同じ API で、ルーターが切り替えを開始してから次のモデルが使用可能になるまでを測定しました。全構成を一度読み込み、OS のファイルキャッシュを維持しています。初回ロード、画面描画、回答生成は含みません。
 
 ## 安定性・安全性の強化
 
