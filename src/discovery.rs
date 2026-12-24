@@ -62,7 +62,7 @@ fn family(name:&str)->Option<&'static str>{
         .strip_prefix("dflash2-")
         .or_else(|| normalized.strip_prefix("dflash-"))
         .unwrap_or(&normalized);
-    ["qwen3.8-27b","inkling-2-mini","inkling2-mini","inkling2mini","muse-glimmer-1.5","muse-glimmer"].into_iter()
+    ["qwen4-35b-a3b","qwen4-35b","qwen3.8-27b","inkling-2-mini","inkling2-mini","inkling2mini","muse-glimmer-1.5","muse-glimmer"].into_iter()
         .find(|prefix|stripped.strip_prefix(prefix).is_some_and(|s|s.is_empty()||s.starts_with(['-','.'])))
 }
 
@@ -191,6 +191,19 @@ mod tests {
     #[test]
     fn q3km_has_no_automatic_draft() {
         assert_eq!(family("qwen3.5-27b-q3_k_m.gguf"), None);
+    }
+    #[test]
+    fn pairs_qwen4_dflash2() {
+        let f = Fixture::new();
+        f.add("Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf");
+        f.add("Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf");
+        f.add("Qwen4-35B-A3B-DFlash2-Q8_0.gguf");
+        let (config, _) = f.config().unwrap();
+        assert_eq!(config.models.len(), 1);
+        assert_eq!(config.models[0].id, "Qwen4-35B-A3B-UD-IQ4_XS");
+        let Some(Management::LocalServer { args, .. }) = &config.models[0].management else { panic!() };
+        assert!(args.contains(&"--draft".to_string()));
+        assert!(args.last().unwrap().ends_with("Qwen4-35B-A3B-DFlash2-Q8_0.gguf"));
     }
     #[test]
     fn pairs_muse_glimmer_dflash_and_skips_mmproj() {

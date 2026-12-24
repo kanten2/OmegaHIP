@@ -1038,6 +1038,88 @@ extern "C" __global__ __launch_bounds__(128) void qwen_gdn_conv_silu_l2(
     conv_state[ch * 3 + 2] = s2;
 }
 
+#ifdef Q4_JOURNAL
+// Phase 7-B2: 4-node 2-Branch Tree [0:root, 1:top1, 2:top2, 3:top1_child] GDN conv1d (0 B extra VRAM).
+extern "C" __global__ __launch_bounds__(128) void qwen_gdn_conv_silu_l2_tree(
+    const float* __restrict__ qkv_in,
+    const float* __restrict__ conv_w,
+    float* __restrict__ conv_state,
+    float* __restrict__ qkv_conv_out,
+    int conv_dim,
+    int two_key_dim,
+    float eps,
+    float* saved
+) {
+    __shared__ float warp_sq[4];
+    const int ch = blockIdx.x * 128 + threadIdx.x;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const float4 w4 = *reinterpret_cast<const float4*>(conv_w + ch * 4);
+    float s0 = conv_state[ch * 3 + 0];
+    float s1 = conv_state[ch * 3 + 1];
+    float s2 = conv_state[ch * 3 + 2];
+    float r0 = 0.f, r1 = 0.f, r2 = 0.f;
+    float t1_0 = 0.f, t1_1 = 0.f, t1_2 = 0.f;
+    const bool is_qk = (ch < two_key_dim);
+    for (int t = 0; t < 4; ++t) {
+        if (t == 2) { s0 = r0; s1 = r1; s2 = r2; }
+        else if (t == 3) { s0 = t1_0; s1 = t1_1; s2 = t1_2; }
+        const float x_new = qkv_in[size_t(t) * conv_dim + ch];
+#ifdef QWEN_GDN_ORDER
+        float y = fmaf(w4.w, x_new, fmaf(w4.z, s2, fmaf(w4.y, s1, w4.x * s0)));
+#else
+        float y = w4.x * s0 + w4.y * s1 + w4.z * s2 + w4.w * x_new;
+#endif
+        s0 = s1; s1 = s2; s2 = x_new;
+        y = silu_f32(y);
+        if (is_qk) {
+#ifdef QWEN_GDN_ORDER
+            __shared__ float values[128];
+            values[threadIdx.x] = y;
+            __syncthreads();
+            float sq = 0;
+            if (!warp) {
+                const float* p = values + lane * 4;
+                sq = fmaf(p[0], p[0], p[1] * p[1]);
+                sq = fmaf(p[2], p[2], sq);
+                sq = fmaf(p[3], p[3], sq);
+                sq = wave_reduce_sum(sq);
+            }
+#else
+            float sq = wave_reduce_sum(y * y);
+#endif
+            if (lane == 0) warp_sq[warp] = sq;
+            __syncthreads();
+            if (warp == 0) {
+                float tot = (lane < 4) ? warp_sq[lane] : 0.0f;
+                tot = wave_reduce_sum(tot);
+#ifdef QWEN_GDN_ORDER
+                if (!lane) warp_sq[0] = rsqrtf((tot + eps) / float(blockDim.x));
+#else
+                if (lane == 0) warp_sq[0] = rsqrtf(tot + eps);
+#endif
+            }
+            __syncthreads();
+            y *= warp_sq[0];
+#ifdef QWEN_GDN_ORDER
+            y *= rsqrtf(float(blockDim.x));
+#endif
+            __syncthreads();
+        }
+        if (t == 0) { r0 = s0; r1 = s1; r2 = s2; }
+        else if (t == 1) { t1_0 = s0; t1_1 = s1; t1_2 = s2; }
+        if (t < 3) {
+            float* dst = saved + 3 * (t * conv_dim + ch);
+            dst[0] = s0; dst[1] = s1; dst[2] = s2;
+        }
+        qkv_conv_out[size_t(t) * conv_dim + ch] = y;
+    }
+    conv_state[ch * 3 + 0] = s0;
+    conv_state[ch * 3 + 1] = s1;
+    conv_state[ch * 3 + 2] = s2;
+}
+#endif
+
 // High-bandwidth Gated DeltaNet state update across M tokens (M=1 in decode Graph, M>=1 in prefill).
 // State S_v=128, H_k=16, H_v=32. CRITICAL: iq1 = h_idx % H_k!
 // Grid: (H_v, 8) = (32, 8) = 256 WGs, Block: (128, 1) -> 8 lanes per column, 16 columns per WG!
@@ -1138,6 +1220,245 @@ extern "C" __global__ __launch_bounds__(128) void qwen_gdn_state_step(
         head_state[r * 8 + lane_in_col] = s_reg[r];
     }
 }
+
+#ifdef Q4_JOURNAL
+// Phase 7-B2: 4-node 2-Branch Tree [0:root, 1:top1, 2:top2, 3:top1_child] GDN state step (0 B extra VRAM).
+extern "C" __global__ __launch_bounds__(128) void qwen_gdn_state_step_tree(
+    const float* __restrict__ qkv_conv,
+    const float* __restrict__ g_in,
+    const float* __restrict__ beta_in,
+    float* __restrict__ ssm_state,
+    float* __restrict__ raw_out,
+    int conv_dim,
+    int h_k,
+    int h_v,
+    float* saved
+) {
+    const int h_idx = blockIdx.x;
+    const int col_grp = blockIdx.y;
+    const int col_local = threadIdx.x >> 3;
+    const int lane_in_col = threadIdx.x & 7;
+    const int col = col_grp * 16 + col_local;
+    const int iq1 = h_idx % h_k;
+    const int key_dim = h_k * 128;
+    const float scale = 0.08838834764831845f;
+    const size_t state_off = (size_t(h_idx) * 128 + col) * 128;
+    float* head_state = ssm_state + state_off;
+    float s_reg[16];
+    #pragma unroll
+    for (int r = 0; r < 16; ++r) s_reg[r] = head_state[r * 8 + lane_in_col];
+    for (int t = 0; t < 4; ++t) {
+        if (t == 2 || t == 3) {
+            const float* src = saved + size_t(t - 2) * h_v * 128 * 128 + state_off;
+            #pragma unroll
+            for (int r = 0; r < 16; ++r) s_reg[r] = src[r * 8 + lane_in_col];
+        }
+        const float* row_qkv = qkv_conv + size_t(t) * conv_dim;
+        const float* q_t = row_qkv + iq1 * 128;
+        const float* k_t = row_qkv + key_dim + iq1 * 128;
+        const float* v_t = row_qkv + 2 * key_dim + h_idx * 128;
+        const float g_val = expf(g_in[size_t(t) * h_v + h_idx]);
+        const float beta_val = beta_in[size_t(t) * h_v + h_idx];
+        const float v_col = v_t[col];
+        float kv_part = 0.0f;
+        float k_reg[16], q_reg[16];
+        #pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            const int i = r * 8 + lane_in_col;
+            k_reg[r] = k_t[i];
+            q_reg[r] = q_t[i];
+            kv_part = fmaf(s_reg[r], k_reg[r], kv_part);
+        }
+        const float kv_col = sub8_reduce_sum(kv_part);
+        const float delta_col = (v_col - g_val * kv_col) * beta_val;
+        float out_part = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            s_reg[r] = fmaf(g_val, s_reg[r], k_reg[r] * delta_col);
+            out_part = fmaf(s_reg[r], q_reg[r], out_part);
+        }
+        if (t < 3) {
+            float* dst = saved + size_t(t) * h_v * 128 * 128 + state_off;
+            #pragma unroll
+            for (int r = 0; r < 16; ++r) dst[r * 8 + lane_in_col] = s_reg[r];
+        }
+        const float out_col = sub8_reduce_sum(out_part) * scale;
+        if (lane_in_col == 0) raw_out[(size_t(t) * h_v + h_idx) * 128 + col] = out_col;
+    }
+    #pragma unroll
+    for (int r = 0; r < 16; ++r) head_state[r * 8 + lane_in_col] = s_reg[r];
+}
+#endif
+
+#ifndef QWEN_PREFIX_STATE
+#ifndef Q4_JOURNAL
+// Phase 6-A3: 100% bit-exact LDS-staged GDN state recurrence (16x fewer global Q/K loads,
+// expf computed once per token instead of 128x). Preserves exact FP32 rounding order.
+extern "C" __global__ __launch_bounds__(128) void q4_gdn_state_lds(
+    const float* __restrict__ qkv_conv,
+    const float* __restrict__ g_in,
+    const float* __restrict__ beta_in,
+    float* __restrict__ ssm_state,
+    float* __restrict__ raw_out,
+    int conv_dim,
+    int h_k,
+    int h_v,
+    int M
+) {
+    __shared__ float s_k[16][128];
+    __shared__ float s_q[16][128];
+    __shared__ float s_g[16];
+    __shared__ float s_b[16];
+
+    const int h_idx = blockIdx.x;
+    const int col_grp = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int col_local = tid >> 3;
+    const int lane_in_col = tid & 7;
+    const int col = col_grp * 16 + col_local;
+
+    const int iq1 = h_idx % h_k;
+    const int key_dim = h_k * 128;
+    const float scale = 0.08838834764831845f;
+
+    float* head_state = ssm_state + (size_t(h_idx) * 128 + col) * 128;
+    float s_reg[16];
+    #pragma unroll
+    for (int r = 0; r < 16; ++r) {
+        s_reg[r] = head_state[r * 8 + lane_in_col];
+    }
+
+    const int ld_t = tid >> 5;
+    const int ld_d = (tid & 31) * 4;
+
+    for (int t0 = 0; t0 < M; t0 += 16) {
+        const int nt = (M - t0) < 16 ? (M - t0) : 16;
+        #pragma unroll
+        for (int pass = 0; pass < 4; ++pass) {
+            const int dt = pass * 4 + ld_t;
+            if (dt < nt) {
+                const float* row_qkv = qkv_conv + size_t(t0 + dt) * conv_dim;
+                *reinterpret_cast<float4*>(&s_q[dt][ld_d]) = *reinterpret_cast<const float4*>(row_qkv + iq1 * 128 + ld_d);
+                *reinterpret_cast<float4*>(&s_k[dt][ld_d]) = *reinterpret_cast<const float4*>(row_qkv + key_dim + iq1 * 128 + ld_d);
+            }
+        }
+        if (tid < nt) {
+            const size_t idx_gb = size_t(t0 + tid) * h_v + h_idx;
+            s_g[tid] = expf(g_in[idx_gb]);
+            s_b[tid] = beta_in[idx_gb];
+        }
+        __syncthreads();
+
+        for (int dt = 0; dt < nt; ++dt) {
+            const int t = t0 + dt;
+            const float g_val = s_g[dt];
+            const float beta_val = s_b[dt];
+            const float v_col = qkv_conv[size_t(t) * conv_dim + 2 * key_dim + h_idx * 128 + col];
+            const float* k_t = s_k[dt];
+            const float* q_t = s_q[dt];
+
+            float kv_part = 0.0f;
+            float k_reg[16], q_reg[16];
+            #pragma unroll
+            for (int r = 0; r < 16; ++r) {
+                const int i = r * 8 + lane_in_col;
+                k_reg[r] = k_t[i];
+                q_reg[r] = q_t[i];
+                kv_part = fmaf(s_reg[r], k_reg[r], kv_part);
+            }
+            const float kv_col = sub8_reduce_sum(kv_part);
+            const float delta_col = (v_col - g_val * kv_col) * beta_val;
+
+            float out_part = 0.0f;
+            #pragma unroll
+            for (int r = 0; r < 16; ++r) {
+                s_reg[r] = fmaf(g_val, s_reg[r], k_reg[r] * delta_col);
+                out_part = fmaf(s_reg[r], q_reg[r], out_part);
+            }
+            const float out_col = sub8_reduce_sum(out_part) * scale;
+            if (lane_in_col == 0) {
+                raw_out[(size_t(t) * h_v + h_idx) * 128 + col] = out_col;
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int r = 0; r < 16; ++r) {
+        head_state[r * 8 + lane_in_col] = s_reg[r];
+    }
+}
+
+#ifdef Q4_JOURNAL
+// Phase 7-B2: 4-node 2-Branch Tree [0:root, 1:top1, 2:top2, 3:top1_child] GDN state step (0 B extra VRAM).
+extern "C" __global__ __launch_bounds__(128) void qwen_gdn_state_step_tree(
+    const float* __restrict__ qkv_conv,
+    const float* __restrict__ g_in,
+    const float* __restrict__ beta_in,
+    float* __restrict__ ssm_state,
+    float* __restrict__ raw_out,
+    int conv_dim,
+    int h_k,
+    int h_v,
+    float* saved
+) {
+    const int h_idx = blockIdx.x;
+    const int col_grp = blockIdx.y;
+    const int col_local = threadIdx.x >> 3;
+    const int lane_in_col = threadIdx.x & 7;
+    const int col = col_grp * 16 + col_local;
+    const int iq1 = h_idx % h_k;
+    const int key_dim = h_k * 128;
+    const float scale = 0.08838834764831845f;
+    const size_t state_off = (size_t(h_idx) * 128 + col) * 128;
+    float* head_state = ssm_state + state_off;
+    float s_reg[16];
+    #pragma unroll
+    for (int r = 0; r < 16; ++r) s_reg[r] = head_state[r * 8 + lane_in_col];
+    for (int t = 0; t < 4; ++t) {
+        if (t == 2 || t == 3) {
+            const float* src = saved + size_t(t - 2) * h_v * 128 * 128 + state_off;
+            #pragma unroll
+            for (int r = 0; r < 16; ++r) s_reg[r] = src[r * 8 + lane_in_col];
+        }
+        const float* row_qkv = qkv_conv + size_t(t) * conv_dim;
+        const float* q_t = row_qkv + iq1 * 128;
+        const float* k_t = row_qkv + key_dim + iq1 * 128;
+        const float* v_t = row_qkv + 2 * key_dim + h_idx * 128;
+        const float g_val = expf(g_in[size_t(t) * h_v + h_idx]);
+        const float beta_val = beta_in[size_t(t) * h_v + h_idx];
+        const float v_col = v_t[col];
+        float kv_part = 0.0f;
+        float k_reg[16], q_reg[16];
+        #pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            const int i = r * 8 + lane_in_col;
+            k_reg[r] = k_t[i];
+            q_reg[r] = q_t[i];
+            kv_part = fmaf(s_reg[r], k_reg[r], kv_part);
+        }
+        const float kv_col = sub8_reduce_sum(kv_part);
+        const float delta_col = (v_col - g_val * kv_col) * beta_val;
+        float out_part = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            s_reg[r] = fmaf(g_val, s_reg[r], k_reg[r] * delta_col);
+            out_part = fmaf(s_reg[r], q_reg[r], out_part);
+        }
+        if (t < 3) {
+            float* dst = saved + size_t(t) * h_v * 128 * 128 + state_off;
+            #pragma unroll
+            for (int r = 0; r < 16; ++r) dst[r * 8 + lane_in_col] = s_reg[r];
+        }
+        const float out_col = sub8_reduce_sum(out_part) * scale;
+        if (lane_in_col == 0) raw_out[(size_t(t) * h_v + h_idx) * 128 + col] = out_col;
+    }
+    #pragma unroll
+    for (int r = 0; r < 16; ++r) head_state[r * 8 + lane_in_col] = s_reg[r];
+}
+#endif
+#endif
+#endif
 
 // Epilogue: per-128-dim RMSNorm(ssm_norm) * SiLU(z) + direct Q8ActBlock quantization!
 // Grid: (H_v, M) = (32, M), Block: (128, 1)
@@ -1391,6 +1712,107 @@ extern "C" __global__ __launch_bounds__(256) void qwen_gqa_qknorm_rope_kv(
         k_cache[(size_t(pos) * n_head_kv + kv_h) * 256 + d] = __float2half(out_val);
     }
 }
+
+#ifdef Q4_JOURNAL
+// Phase 7-B2: 4-node 2-Branch Tree QK-norm + M-RoPE + KV write.
+// Writes KV to distinct slots [pos, pos+1, pos+2, pos+3] while applying RoPE at [pos, pos+1, pos+1, pos+2].
+extern "C" __global__ __launch_bounds__(256) void qwen_gqa_qknorm_rope_kv_tree(
+    const float* __restrict__ qg_in,
+    const float* __restrict__ k_in,
+    const float* __restrict__ v_in,
+    const float* __restrict__ q_norm_w,
+    const float* __restrict__ k_norm_w,
+    const int* __restrict__ d_pos,
+    float* __restrict__ q_out,
+    float* __restrict__ gate_out,
+    __half* __restrict__ k_cache,
+    __half* __restrict__ v_cache,
+    int n_head,
+    int n_head_kv,
+    int rope_dim,
+    float freq_base,
+    float eps
+) {
+    __shared__ float warp_sq[8];
+    __shared__ float vec[256];
+    const int idx = blockIdx.x;
+    const int token = blockIdx.y;
+    const int d = threadIdx.x;
+    const int warp = d >> 5;
+    const int lane = d & 31;
+    const int kv_slot = d_pos[0] + token;
+    const int rope_pos = d_pos[0] + (token == 0 ? 0 : (token <= 2 ? 1 : 2));
+    const bool is_q = (idx < n_head);
+    float raw_val;
+    if (is_q) {
+        const float* qg_head = qg_in + (size_t(token) * n_head + idx) * 512;
+        raw_val = qg_head[d];
+        gate_out[(size_t(token) * n_head + idx) * 256 + d] = qg_head[256 + d];
+    } else {
+        const int kv_h = idx - n_head;
+        raw_val = k_in[(size_t(token) * n_head_kv + kv_h) * 256 + d];
+        const float vv = v_in[(size_t(token) * n_head_kv + kv_h) * 256 + d];
+        v_cache[(size_t(kv_slot) * n_head_kv + kv_h) * 256 + d] = __float2half(vv);
+    }
+#ifdef QWEN_GQA_ORDER
+    vec[d] = raw_val;
+    __syncthreads();
+    float sq = 0;
+    if (d < blockDim.x / 4) {
+        const float* p = vec + 4 * d;
+        sq = fmaf(p[0], p[0], p[1] * p[1]);
+        sq = fmaf(p[2], p[2], sq);
+        sq = fmaf(p[3], p[3], sq);
+    }
+    sq = wave_reduce_sum(sq);
+#else
+    float sq = wave_reduce_sum(raw_val * raw_val);
+#endif
+    if (lane == 0) warp_sq[warp] = sq;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (lane < 8) ? warp_sq[lane] : 0.0f;
+        tot = wave_reduce_sum(tot);
+        if (lane == 0) warp_sq[0] = rsqrtf(tot / 256.0f + eps);
+    }
+    __syncthreads();
+    const float nw = is_q ? q_norm_w[d] : k_norm_w[d];
+    vec[d] = (raw_val * warp_sq[0]) * nw;
+    __syncthreads();
+    const int half_rope = rope_dim >> 1;
+#ifdef QWEN4_FORWARD
+    if (!is_q && d < rope_dim) {
+        if (d < half_rope) {
+            const float angle = float(rope_pos) * powf(freq_base, float(d));
+            const float c = cosf(angle), s = sinf(angle);
+            const float x = vec[d], y = vec[d + half_rope];
+            __half* dst = k_cache + (size_t(kv_slot) * n_head_kv + idx - n_head) * blockDim.x;
+            dst[d] = static_cast<__half>(x * c - y * s);
+            volatile float high = x * s + y * c;
+            dst[d + half_rope] = __float2half(high);
+        }
+        return;
+    }
+#endif
+    float out_val = vec[d];
+    if (d < half_rope) {
+        const float theta = float(rope_pos) * powf(freq_base, float(d));
+        const float c = cosf(theta), s = sinf(theta);
+        out_val = vec[d] * c - vec[d + half_rope] * s;
+    } else if (d < rope_dim) {
+        const int k = d - half_rope;
+        const float theta = float(rope_pos) * powf(freq_base, float(k));
+        const float c = cosf(theta), s = sinf(theta);
+        out_val = vec[k] * s + vec[d] * c;
+    }
+    if (is_q) {
+        q_out[(size_t(token) * n_head + idx) * 256 + d] = out_val;
+    } else {
+        const int kv_h = idx - n_head;
+        k_cache[(size_t(kv_slot) * n_head_kv + kv_h) * 256 + d] = __float2half(out_val);
+    }
+}
+#endif
 
 // Split-KV GQA: grid (n_head, num_splits, M). Each query sees only its causal prefix.
 // Online softmax within each split -> writes partial (max, lse_sum, acc[256]).

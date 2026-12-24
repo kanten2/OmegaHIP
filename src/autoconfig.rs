@@ -116,9 +116,22 @@ fn q4_wide_auto_and_rollback() {
         assert!(!q4_auto_policy(flags.0,flags.1,flags.2,flags.3));
     }
     assert_eq!((512-128)*2304*1024,864*MIB);
+    assert_eq!(q4_gemm_extra_for_width(128), 0);
+    assert_eq!(q4_gemm_extra_for_width(256), 288*MIB);
+    assert_eq!(q4_gemm_extra_for_width(512), 864*MIB);
+    assert_eq!(q4_gemm_extra_for_width(1024), 1888*MIB);
 }
 
 pub(crate) fn q4_gemm_rows(auto:bool) -> usize {
+    if let Ok(b) = std::env::var("QWEN4_PREFILL_BATCH") {
+        match b.as_str() {
+            "1024" => return 1024,
+            "512" => return 512,
+            "256" => return 256,
+            "128" => return 128,
+            _ => {}
+        }
+    }
     if auto {return 512;}
     match std::env::var("QWEN4_GEMM_PREFILL").as_deref() {
         Ok("1" | "hc" | "delta" | "attn" | "hc+delta" | "hc+attn" | "delta+attn" | "wide") => match std::env::var("QWEN4_GEMM_MAX").as_deref() {
@@ -130,11 +143,45 @@ pub(crate) fn q4_gemm_rows(auto:bool) -> usize {
     }
 }
 
-pub(crate) fn q4_gemm_extra(auto:bool) -> usize {
-    (q4_gemm_rows(auto)-128)*2304*1024
+pub(crate) fn q4_gemm_extra_for_width(rows: usize) -> usize {
+    if rows <= 128 {
+        0
+    } else if rows <= 512 {
+        (rows - 128) * 2304 * 1024
+    } else {
+        (512 - 128) * 2304 * 1024 + (rows - 512) * 2048 * 1024
+    }
 }
 
-fn required_bytes(arch:&str, weight:usize, ctx:usize, draft:bool) -> usize {
+pub(crate) fn q4_gemm_extra(auto:bool) -> usize {
+    q4_gemm_extra_for_width(q4_gemm_rows(auto))
+}
+
+pub(crate) fn q4_auto_1024_requested() -> bool {
+    std::env::var_os("QWEN4_PREFILL_BATCH").is_none()
+        && std::env::var("QWEN4_PREFILL_FAST").map_or(true, |v| v == "1")
+        && std::env::var("QWEN4_PREFILL_FAST_WMMA").as_deref() == Ok("1")
+        && std::env::var("QWEN4_AUTO_W1024").as_deref() != Ok("0")
+}
+
+// Replace the base workspace, including when a manual GEMM policy starts at 128/256.
+pub(crate) fn q4_upgrade_budget(required:usize, rows:usize, cap:usize)->Option<usize> {
+    let delta=q4_gemm_extra_for_width(1024).checked_sub(q4_gemm_extra_for_width(rows))?;
+    required.checked_add(delta).filter(|&n| n<=cap)
+}
+
+#[test]
+fn q4_upgrade_preserves_draft_and_reserve() {
+    let base=20usize<<30;
+    let cap=base+1888*MIB;
+    for rows in [128,256,512] {
+        let required=base+q4_gemm_extra_for_width(rows);
+        assert_eq!(q4_upgrade_budget(required,rows,cap),Some(cap));
+        assert_eq!(q4_upgrade_budget(required,rows,cap-1),None);
+    }
+}
+
+pub(crate) fn required_bytes(arch:&str, weight:usize, ctx:usize, draft:bool) -> usize {
     let (workspace,kv,draft_bytes)=match arch {
         // Extra headroom over the old workspace for 512 rows and draft features.
         // 1024 MiB + KV covers observed 27B peaks before adding the WDDM reserve.
@@ -144,7 +191,7 @@ fn required_bytes(arch:&str, weight:usize, ctx:usize, draft:bool) -> usize {
         "qwen35-9b" => (576*MIB,ctx.saturating_mul(8*4*256*4),0),
         "inkling2_loop" => (INKLING_WORKSPACE_OVERHEAD_BYTES,
             ctx.div_ceil(1024).saturating_mul(INKLING_KV_BYTES_PER_1K),INKLING_DRAFT_OVERHEAD_BYTES),
-        "qwen4exp" => (512*MIB,if ctx<=4096{ctx.max(2048).saturating_mul(96*1024)}else{4096*96*1024+(ctx-4096).saturating_mul(27*1024)},0),
+        "qwen4exp" => (512*MIB,if ctx<=4096{ctx.max(2048).saturating_mul(96*1024)}else{ctx.saturating_mul(27*1024).max(384*MIB)},0),
         "muse-glimmer" => (256*MIB,80*MIB+ctx.saturating_mul(13*2*128*4),2048*MIB),
         _ => (768*MIB,ctx.saturating_mul(128*1024),1536*MIB),
     };
@@ -335,7 +382,7 @@ impl RuntimeProfile {
         });
 
         if let Some(dev)=device {
-            let draft=draft_path.is_some() && (architecture=="qwen35" ||
+            let draft=draft_path.is_some() && (architecture=="qwen35" || architecture=="qwen4exp" ||
                 (architecture=="inkling2_loop" && std::env::var("INKLING_SPEC_DFLASH2").as_deref()!=Ok("0")) || (architecture=="muse-glimmer" && std::env::var("MUSE_DFLASH").as_deref()!=Ok("0")));
             let gpu=crate::doctor::gpu(dev);
             let plan=estimate(gguf, draft_path.as_deref().filter(|_|draft), &gpu,
@@ -355,6 +402,8 @@ impl RuntimeProfile {
                     "inkling2_loop"=>std::env::set_var("INKLING_PROMPT_CACHE_SLOTS","1"),
                     _=>std::env::set_var("QWEN35_COMPACT","1"),
                 }}
+            }else if plan["batch128"]==true && architecture=="qwen4exp" {
+                unsafe{std::env::set_var("QWEN4_PREFILL_BATCH","128");}
             }
             context_length=ctx;
             if draft && !keep {
@@ -828,7 +877,11 @@ pub fn estimate(m:&GgufModel,draft:Option<&Path>,gpu:&Value,sys:&Value,requested
     let mut optional=0;
     if arch=="qwen4exp" {
         let auto=gpu["verified_xtx"]==true && ["QWEN4_HC_FUSED","QWEN4_MOE_WAVE"].iter().all(|k|std::env::var(k).map_or(true,|s|s=="1"));
-        if std::env::var("QWEN4_MTP").map_or(auto,|s|s=="1"){
+        if let Some(file)=draft.filter(|_|std::env::var("QWEN4_DFLASH").as_deref()!=Ok("0") &&
+            std::env::var("INKLING_SPEC_DFLASH2").as_deref()!=Ok("0")){
+            // External DFlash replaces MTP. Keep the same scratch allowance.
+            optional=usize::try_from(file.metadata()?.len())?.saturating_add(640*MIB);
+        }else if std::env::var("QWEN4_MTP").map_or(auto,|s|s=="1"){
             optional=crate::qwen4::forward::mtp_bytes(m).unwrap_or(0);
         }
     }else if let Some(file)=draft.filter(|_| !q3k) {
@@ -867,21 +920,26 @@ fn select(arch:&str, weight:usize, extra:usize, cap:usize, ctx:usize, fixed:bool
 fn select_with_policy(arch:&str, weight:usize, extra:usize, cap:usize, mut ctx:usize, fixed:bool,auto:bool)->Value{
     let mut draft=extra>0;
     let mut compact=false;
+    let mut wide_auto=auto;
     let mut adjustments=vec![];
     let mut next=[65536,32768,16384,8192,4096,2048,1024,512].into_iter();
     loop{
         // Keep the loader's minimum workspace and WDDM reserve even in compact mode.
         let scratch=match arch{
-            "qwen4exp" if !compact=>160*MIB+q4_gemm_extra(auto),
+            "qwen4exp" if !compact=>if wide_auto{q4_gemm_extra(true)}else{0},
             "inkling2_loop"=>ctx.min(4096).saturating_mul(360*1024),
             "qwen35"|"qwen35-9b"|"qwen35-gemm" if !compact=>64*MIB,
             _=>0,
         };
         let active=if compact && arch=="qwen35-gemm" {"qwen35"} else {arch};
-        let required=required_bytes(active,weight,ctx,false).saturating_add(scratch)
+        let mut required=required_bytes(active,weight,ctx,false).saturating_add(scratch)
             .saturating_add(if draft{extra}else{0});
+        if arch=="qwen4exp" && wide_auto && !compact && q4_auto_1024_requested() {
+            required=q4_upgrade_budget(required,512,cap).unwrap_or(required);
+        }
         let fits=required<=cap;
         if !fits {
+            if arch=="qwen4exp" && wide_auto {wide_auto=false;adjustments.push("batch128");continue}
             if draft {draft=false;adjustments.push(if arch=="qwen4exp"{"mtp_off"}else{"dflash_off"});continue}
             if !compact {compact=true;adjustments.push(if arch=="inkling2_loop"{"cache_one"}else{"batch32"});continue}
             if !fixed && let Some(n)=next.find(|n|*n<ctx && (arch!="qwen4exp" || *n>=2048)){
@@ -890,8 +948,9 @@ fn select_with_policy(arch:&str, weight:usize, extra:usize, cap:usize, mut ctx:u
                 continue
             }
         }
+        let batch128=arch=="qwen4exp" && auto && !wide_auto && !compact;
         return json!({"status":if !fits{"insufficient_vram"}else if compact||!adjustments.is_empty(){"fits_reduced"}else{"recommended"},
-            "required_bytes":required,"budget_bytes":cap,"context":ctx,"draft":draft,"compact":compact,
+            "required_bytes":required,"budget_bytes":cap,"context":ctx,"draft":draft,"compact":compact,"batch128":batch128,
             "adjustments":adjustments,"reserve_bytes":WDDM_SAFETY_MARGIN_BYTES})
     }
 }
@@ -963,6 +1022,23 @@ fn capacity_matrix(){
         }
     }
     assert!(ram_warning(&json!({"available_ram_bytes":1})));
+    // Qwen4 20-21 GiB quants shrink prefill 512->128 before dropping MTP.
+    let p_nl = select_with_policy("qwen4exp", 20_005 * MIB, 566 * MIB, 23_500 * MIB, 4096, false, true);
+    assert_eq!(p_nl["status"], "recommended");
+    assert_eq!(p_nl["draft"], true);
+    let p_ks = select_with_policy("qwen4exp", 21_029 * MIB, 566 * MIB, 23_600 * MIB, 4096, false, true);
+    assert_eq!(p_ks["status"], "fits_reduced");
+    assert_eq!(p_ks["draft"], true);
+    assert_eq!(p_ks["batch128"], true);
+    assert_eq!(p_ks["compact"], false);
+    assert_eq!(p_ks["adjustments"], json!(["batch128"]));
+    // Qwen4 UD-Q4_K_M (21.48 GiB) fits 24 GiB via batch128 + mtp_off without dropping to batch32.
+    let p_km = select_with_policy("qwen4exp", 21_992 * MIB, 566 * MIB, 24_300 * MIB, 4096, false, true);
+    assert_eq!(p_km["status"], "fits_reduced");
+    assert_eq!(p_km["draft"], false);
+    assert_eq!(p_km["batch128"], true);
+    assert_eq!(p_km["compact"], false);
+    assert_eq!(p_km["adjustments"], json!(["batch128", "mtp_off"]));
 }
 
 pub(crate) fn dense_decode_attention(eligible: bool, setting: Option<&str>) -> std::result::Result<bool, &'static str> {

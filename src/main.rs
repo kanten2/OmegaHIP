@@ -335,7 +335,10 @@ fn build_router(config:Config,c:Arc<control::Control>,addr:SocketAddr)->Result<R
     let catalog=if automatic{discovery::initial(config.models)?}else{catalog::Catalog{models:config.models,summary:Value::Null}};
     *c.catalog.write().unwrap()=Arc::new(catalog);
     let state=Arc::new(App { client, control:c.clone(), request_id: AtomicU64::new(1) });
-    let app = Router::new().route("/v1/models", get(list)).route("/v1/chat/completions", post(chat))
+    let app = Router::new()
+        .route("/health", get(|| async { Json(json!({ "status": "ok" })) }))
+        .route("/v1/models", get(list))
+        .route("/v1/chat/completions", post(chat))
         .route("/api/models/load", post(load_model))
         .with_state(state.clone())
         .merge(web_ui::routes());

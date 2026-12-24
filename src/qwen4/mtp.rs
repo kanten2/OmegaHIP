@@ -80,7 +80,15 @@ impl Draft {
         for s in 0..x.h{
             copy(hip,v.wrapping_byte_add(d*4),normed.wrapping_byte_add(s*d*4),d*4)?;
             o.pack(v,2*d)?;
-            o.dense(self.eh,packed,state.wrapping_byte_add(s*d*4))?;
+            let dst=state.wrapping_byte_add(s*d*4);
+            let p6b1=std::env::var("QWEN4_P6_B1").as_deref()!=Ok("0");
+            if p6b1 && bw&BW_DENSE!=0 && self.eh.fmt==13 && o.funcs.contains_key("q4_bw_q5k_wave1") {
+                go!(o,"q4_bw_q5k_wave1",(grid(self.eh.n,4).0,1,1),128,0;self.eh.w,packed,dst,self.eh.k,self.eh.n);
+            }else if p6b1 && bw&BW_DENSE!=0 && self.eh.fmt==12 && o.funcs.contains_key("q4_bw_q4k_wave1") {
+                go!(o,"q4_bw_q4k_wave1",(grid(self.eh.n,4).0,1,1),128,0;self.eh.w,packed,dst,self.eh.k,self.eh.n);
+            }else{
+                o.dense(self.eh,packed,dst)?;
+            }
         }
     }
     save!(state,h);
@@ -88,15 +96,24 @@ impl Draft {
     o.hc(state,&l.attn)?;
     let Mixer::Attn{index,q,k:wk,v:wv,qn:nq,kn:nk,out,kc,vc}=&l.mix else{unreachable!()};
     if let Some(w)=index{o.index(w,pos,1,up,down,scores,ids)?;}
+    let p6b1=std::env::var("QWEN4_P6_B1").as_deref()!=Ok("0");
     if bw&BW_DENSE!=0 && q.fmt==8 {
         go!(o,"q4_bw_q8_wave1",(grid(q.n,4).0,1,1),128,0;q.w,packed,qz,q.k,q.n,q.k/32,q.n);
     }else if bw&BW_DENSE!=0 && q.fmt==13 {
         go!(o,"q4_bw_q5k_wave1",(grid(q.n,4).0,1,1),128,0;q.w,packed,qz,q.k,q.n);
+    }else if p6b1 && bw&BW_DENSE!=0 && q.fmt==12 && o.funcs.contains_key("q4_bw_q4k_wave1") {
+        go!(o,"q4_bw_q4k_wave1",(grid(q.n,4).0,1,1),128,0;q.w,packed,qz,q.k,q.n);
     }else{
         o.dense(*q,packed,qz)?;
     }
     if bw&BW_SMALL!=0 && wk.fmt==8 && wv.fmt==8 && wk.k==wv.k && wk.n==wv.n {
         go!(o,"q4_bw_q8_pair_cta256",(wk.n as u32,2,1),256,0;wk.w,wv.w,packed,k,v,wk.k,wk.n,wk.n,0);
+    }else if p6b1 && bw&BW_DENSE!=0 && wk.fmt==13 && wv.fmt==13 {
+        go!(o,"q4_bw_q5k_wave1",(grid(wk.n,4).0,1,1),128,0;wk.w,packed,k,wk.k,wk.n);
+        go!(o,"q4_bw_q5k_wave1",(grid(wv.n,4).0,1,1),128,0;wv.w,packed,v,wv.k,wv.n);
+    }else if p6b1 && bw&BW_DENSE!=0 && wk.fmt==12 && wv.fmt==12 && o.funcs.contains_key("q4_bw_q4k_wave1") {
+        go!(o,"q4_bw_q4k_wave1",(grid(wk.n,4).0,1,1),128,0;wk.w,packed,k,wk.k,wk.n);
+        go!(o,"q4_bw_q4k_wave1",(grid(wv.n,4).0,1,1),128,0;wv.w,packed,v,wv.k,wv.n);
     }else{
         o.dense(*wk,packed,k)?;
         o.dense(*wv,packed,v)?;
@@ -126,6 +143,8 @@ impl Draft {
         go!(o,"q4_bw_q8_wave1",(grid(out.n,4).0,1,1),128,0;out.w,packed,branch,out.k,out.n,out.k/32,out.n);
     }else if bw&BW_DENSE!=0 && out.fmt==13 {
         go!(o,"q4_bw_q5k_wave1",(grid(out.n,4).0,1,1),128,0;out.w,packed,branch,out.k,out.n);
+    }else if p6b1 && bw&BW_DENSE!=0 && out.fmt==12 && o.funcs.contains_key("q4_bw_q4k_wave1") {
+        go!(o,"q4_bw_q4k_wave1",(grid(out.n,4).0,1,1),128,0;out.w,packed,branch,out.k,out.n);
     }else{
         o.dense(*out,packed,branch)?;
     }
@@ -137,12 +156,23 @@ impl Draft {
     if bw&BW_MOE!=0 && l.gate.fmt==l.up.fmt && matches!(l.gate.fmt,18|21|23) && l.gate.stride==l.up.stride {
         go!(o,"q4_bw_moe_gu_fused",(grid(x.ff,4).0,1,x.top as u32),128,0;
             l.gate.w,l.up.w,l.gate.fmt,packed,gate,up,d,x.ff,ids,l.gate.stride,x.top);
+    }else if p6b1 && bw&BW_MOE!=0 && l.gate.fmt==l.up.fmt && matches!(l.gate.fmt,12|13) && l.gate.stride==l.up.stride {
+        go!(o,"q4_bw_moe_gu_fused_k",(grid(x.ff,4).0,1,x.top as u32),128,0;
+            l.gate.w,l.up.w,l.gate.fmt,packed,gate,up,d,x.ff,ids,l.gate.stride,x.top);
     }else{
         o.routed(l.gate,ids,false,gate)?;
         o.routed(l.up,ids,false,up)?;
     }
     if bw&BW_SMALL!=0 && l.sg.fmt==8 && l.su.fmt==8 {
         go!(o,"q4_bw_q8_pair_cta256",(x.ff as u32,2,1),256,0;l.sg.w,l.su.w,packed,gate,up,d,x.ff,(x.top+1)*x.ff,x.top*x.ff);
+    }else if p6b1 && bw&BW_DENSE!=0 && l.sg.fmt==13 && l.su.fmt==13 {
+        let off=x.top*x.ff*4;
+        go!(o,"q4_bw_q5k_wave1",(grid(l.sg.n,4).0,1,1),128,0;l.sg.w,packed,gate.wrapping_byte_add(off),l.sg.k,l.sg.n);
+        go!(o,"q4_bw_q5k_wave1",(grid(l.su.n,4).0,1,1),128,0;l.su.w,packed,up.wrapping_byte_add(off),l.su.k,l.su.n);
+    }else if p6b1 && bw&BW_DENSE!=0 && l.sg.fmt==12 && l.su.fmt==12 && o.funcs.contains_key("q4_bw_q4k_wave1") {
+        let off=x.top*x.ff*4;
+        go!(o,"q4_bw_q4k_wave1",(grid(l.sg.n,4).0,1,1),128,0;l.sg.w,packed,gate.wrapping_byte_add(off),l.sg.k,l.sg.n);
+        go!(o,"q4_bw_q4k_wave1",(grid(l.su.n,4).0,1,1),128,0;l.su.w,packed,up.wrapping_byte_add(off),l.su.k,l.su.n);
     }else{
         let off=x.top*x.ff*4;
         o.dense(l.sg,packed,gate.wrapping_byte_add(off))?;
@@ -155,6 +185,12 @@ impl Draft {
     }else if bw&BW_MOE!=0 && l.down.fmt==12 {
         go!(o,"q4_bw_moe_down_q4k",(grid(l.down.n,16).0,1,x.top as u32),128,0;
             l.down.w,packed,down,l.down.k,l.down.n,ids,l.down.stride,x.top);
+    }else if p6b1 && bw&BW_MOE!=0 && l.down.fmt==13 {
+        go!(o,"q4_bw_moe_down_q5k",(grid(l.down.n,16).0,1,x.top as u32),128,0;
+            l.down.w,packed,down,l.down.k,l.down.n,ids,l.down.stride,x.top);
+    }else if p6b1 && bw&BW_MOE!=0 && l.down.fmt==14 {
+        go!(o,"q4_bw_moe_down_q6k",(grid(l.down.n,4).0,1,x.top as u32),128,0;
+            l.down.w,packed,down,l.down.k,l.down.n,ids,l.down.stride,x.top);
     }else{
         o.routed(l.down,ids,true,down)?;
     }
@@ -162,6 +198,10 @@ impl Draft {
     let sd_out=down.wrapping_byte_add(x.top*l.sd.n*4);
     if bw&BW_SMALL!=0 && l.sd.fmt==8 {
         go!(o,"q4_bw_q8_wave1",(grid(l.sd.n,4).0,1,1),128,0;l.sd.w,sd_in,sd_out,l.sd.k,l.sd.n,l.sd.k/32,l.sd.n);
+    }else if p6b1 && bw&BW_DENSE!=0 && l.sd.fmt==13 {
+        go!(o,"q4_bw_q5k_wave1",(grid(l.sd.n,4).0,1,1),128,0;l.sd.w,sd_in,sd_out,l.sd.k,l.sd.n);
+    }else if p6b1 && bw&BW_DENSE!=0 && l.sd.fmt==12 && o.funcs.contains_key("q4_bw_q4k_wave1") {
+        go!(o,"q4_bw_q4k_wave1",(grid(l.sd.n,4).0,1,1),128,0;l.sd.w,sd_in,sd_out,l.sd.k,l.sd.n);
     }else{
         o.dense(l.sd,sd_in,sd_out)?;
     }
@@ -169,7 +209,12 @@ impl Draft {
     save!(state,h);
     o.hc(state,&self.head)?;
     save!(mixed,d);
-    o.dense(output,packed,logits)?;
+    if bw&BW_DENSE!=0 && output.fmt==14 {
+        let kname=if o.funcs.contains_key("q4_bw_q6_rp_wave1"){"q4_bw_q6_rp_wave1"}else{"q4_bw_q6_wave1"};
+        go!(o,kname,(grid(output.n,4).0,1,1),128,0;output.w,packed,logits,output.k,output.n);
+    }else{
+        o.dense(output,packed,logits)?;
+    }
     b.reduce(logits,output.n,0)?;
     let id=b.read_ids(1,output.n)?[0];
     if check || trace.is_some(){
@@ -261,13 +306,16 @@ pub fn recalibrated(rounds:usize,accepted:usize,ms:f64,base:f64)->bool {
     (rounds>=20 && accepted<rounds && ms>base*(rounds+accepted) as f64*1.05)
 }
 
-/// Spike-resilient windowed MTP fallback tracker (16-round sliding window, drops top-2 OS/WDDM spikes).
+/// Spike-resilient windowed MTP fallback tracker (16-round sliding window, drops top-2 OS/WDDM spikes)
+/// with exponential-backoff auto-reprobe (32 -> 64 -> 128 -> 256 scalar steps).
 #[derive(Default)]
 pub struct RecoveryTracker {
     window: Vec<(f64, usize)>,
     cursor: usize,
     total_rounds: usize,
     total_accepted: usize,
+    cooldown_left: usize,
+    next_cooldown: usize,
 }
 impl RecoveryTracker {
     const CAP: usize = 16;
@@ -280,6 +328,25 @@ impl RecoveryTracker {
             self.window[self.cursor] = (round_ms, accepted);
             self.cursor = (self.cursor + 1) % Self::CAP;
         }
+    }
+    pub fn enter_fallback(&mut self) {
+        let cd = if self.next_cooldown == 0 { 32 } else { self.next_cooldown };
+        self.cooldown_left = cd;
+        self.next_cooldown = (cd * 2).min(256);
+    }
+    pub fn tick_scalar_step(&mut self) -> bool {
+        if self.cooldown_left == 0 {
+            return false;
+        }
+        self.cooldown_left -= 1;
+        if self.cooldown_left == 0 {
+            self.window.clear();
+            self.cursor = 0;
+            self.total_rounds = 0;
+            self.total_accepted = 0;
+            return true;
+        }
+        false
     }
     pub fn should_fallback(&self, base: f64) -> bool {
         if self.total_rounds >= 5 && self.total_accepted * 4 < self.total_rounds {
@@ -321,9 +388,22 @@ pub struct Adaptive {
     wide_tokens:usize,
     wide_ms:f64,
     locked_w2:bool,
+    use_ewma:bool,
+    ewma_hits:f64,
+    ewma_trials:f64,
 }
 impl Adaptive {
+    pub fn from_env()->Self {
+        let mut a = Self::default();
+        a.use_ewma = std::env::var("QWEN4_MTP_EWMA").as_deref() != Ok("0");
+        a
+    }
     pub fn width(&self)->usize {
+        if self.use_ewma {
+            if self.ewma_trials < 2.0 { return 2; }
+            let p = self.ewma_hits / self.ewma_trials;
+            return if p >= 0.80 { 4 } else if p >= 0.65 { 3 } else { 2 };
+        }
         if self.locked_w2 { return 2; }
         match self.streak {0..=7=>2,8=>3,_=>4}
     }
@@ -332,6 +412,14 @@ impl Adaptive {
         self.streak=if keep==m{self.streak+1}else{0};
     }
     pub fn record_timed(&mut self,m:usize,keep:usize,round_ms:f64){
+        if self.use_ewma {
+            let hits = (keep - 1) as f64;
+            let trials = ((keep - 1) + usize::from(keep < m)) as f64;
+            const DECAY: f64 = 0.85;
+            self.ewma_hits = self.ewma_hits * DECAY + hits;
+            self.ewma_trials = self.ewma_trials * DECAY + trials;
+            return;
+        }
         if m==2 {
             self.w2_rounds+=1;
             self.w2_tokens+=keep;
@@ -350,6 +438,47 @@ impl Adaptive {
         }
         self.streak=if !self.locked_w2 && keep==m{self.streak+1}else{0};
     }
+}
+
+/// Phase 7-B1: Zero-cost 4-gram prompt/history suffix lookup.
+/// Searches the most recent 16,384 tokens backwards for an exact 4-gram match and returns
+/// up to `max_draft` continuation tokens (0.0 ms GPU cost, 100% lossless after target verify).
+pub fn prompt_lookup(history: &[u32], max_draft: usize) -> Option<&[u32]> {
+    let n = history.len();
+    const NGRAM: usize = 4;
+    if max_draft == 0 || n <= NGRAM { return None; }
+    let min_start = n.saturating_sub(16384);
+    let pat = &history[n - NGRAM..n];
+    let mut i = n - NGRAM;
+    while i > min_start {
+        i -= 1;
+        if &history[i..i + NGRAM] == pat {
+            let start = i + NGRAM;
+            let end = (start + max_draft).min(n);
+            if end > start {
+                return Some(&history[start..end]);
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn ewma_and_prompt_lookup_behavior() {
+    let h = vec![10, 20, 30, 40, 50, 60, 70, 99, 10, 20, 30, 40];
+    assert_eq!(prompt_lookup(&h, 3), Some(&[50, 60, 70][..]));
+    let h3 = vec![1, 2, 3, 4, 5, 9, 2, 3, 4];
+    assert_eq!(prompt_lookup(&h3, 2), None); // 3-gram ignored to avoid prose/number false positives
+    assert_eq!(prompt_lookup(&[1, 2, 3, 4, 5], 3), None);
+
+    let mut a = Adaptive { use_ewma: true, ..Default::default() };
+    assert_eq!(a.width(), 2);
+    for _ in 0..4 { a.record_timed(2, 2, 7.0); }
+    assert_eq!(a.width(), 4);
+    for _ in 0..8 { a.record_timed(4, 1, 9.0); }
+    assert_eq!(a.width(), 2);
+    for _ in 0..6 { a.record_timed(2, 2, 7.0); }
+    assert!(a.width() >= 3);
 }
 #[test]
 fn adaptive_rejection_and_calibration(){
@@ -399,4 +528,12 @@ fn adaptive_rejection_and_calibration(){
     let mut slow=RecoveryTracker::default();
     for i in 0..16 { slow.record(16.0, usize::from(i < 5)); }
     assert!(slow.should_fallback(7.5));
+    // Exponential-backoff auto-reprobe: 32 -> 64 scalar steps, then resets window cleanly.
+    slow.enter_fallback();
+    for _ in 0..31 { assert!(!slow.tick_scalar_step()); }
+    assert!(slow.tick_scalar_step());
+    assert!(!slow.should_fallback(7.5));
+    slow.enter_fallback();
+    for _ in 0..63 { assert!(!slow.tick_scalar_step()); }
+    assert!(slow.tick_scalar_step());
 }

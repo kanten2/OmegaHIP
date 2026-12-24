@@ -1,10 +1,54 @@
+use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
+use super::json_constraint::TokenConstraint;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SamplingConfig {
+    pub temperature: f64,
+    pub top_p: f64,
+    pub top_k: usize,
+    pub min_p: f64,
+    pub presence_penalty: f64,
+    pub frequency_penalty: f64,
+    pub repeat_penalty: f64,
+    pub seed: Option<i64>,
+}
+
+impl SamplingConfig {
+    pub(crate) fn basic(temperature: f64, top_p: f64, seed: Option<i64>) -> Self {
+        Self {
+            temperature,
+            top_p,
+            top_k: 0,
+            min_p: 0.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            repeat_penalty: 1.0,
+            seed,
+        }
+    }
+
+    pub(crate) fn has_penalties(&self) -> bool {
+        self.presence_penalty != 0.0 || self.frequency_penalty != 0.0 || self.repeat_penalty != 1.0
+    }
+
+    pub(crate) fn has_extra_filters(&self) -> bool {
+        self.top_k > 0 || self.min_p > 0.0 || self.has_penalties()
+    }
+}
 
 pub(crate) struct Sampler {
     temperature: f64,
     top_p: f64,
+    top_k: usize,
+    min_p: f64,
+    presence_penalty: f64,
+    frequency_penalty: f64,
+    repeat_penalty: f64,
     state: u64,
     qwen_gpu: bool,
+    counts: HashMap<usize, u32>,
+    constraint: Option<TokenConstraint>,
 }
 
 #[cfg(test)]
@@ -53,6 +97,57 @@ mod tests {
             * 0.5;
         assert!(tvd < 0.015, "TVD too large: {tvd}");
     }
+
+    #[test]
+    fn verify_exact_proposal_sparse_preserves_target_distribution() {
+        let p = [(10usize, 0.50), (20, 0.30), (30, 0.15), (40, 0.05)];
+        let mut s = Sampler::new(0.7, 0.95, Some(54321));
+        let mut counts = std::collections::HashMap::<u32, usize>::new();
+        let trials = 40_000usize;
+        for i in 0..trials {
+            let draft_id = p[i % p.len()].0;
+            let (tok, _) = s.verify_exact_proposal_sparse(&p, draft_id);
+            *counts.entry(tok).or_default() += 1;
+        }
+        for &(id, expected) in &p {
+            let observed = *counts.get(&(id as u32)).unwrap_or(&0) as f64 / trials as f64;
+            assert!((observed - expected).abs() < 0.015, "id={id} obs={observed} exp={expected}");
+        }
+    }
+
+    #[test]
+    fn extended_sampling_applies_penalties_min_p_and_top_k() {
+        use super::SamplingConfig;
+        let scores = [3.0f32, 2.5, 0.5, -1.0];
+
+        // Presence + frequency penalty demotes repeated token 0 below token 1 even at temp=0.
+        let mut cfg = SamplingConfig::basic(0.0, 1.0, Some(1));
+        cfg.presence_penalty = 1.0;
+        let mut s = Sampler::with_config(cfg);
+        assert!(s.has_cpu_filters());
+        assert!(!s.greedy());
+        let first = s.select(&scores);
+        assert_eq!(first, 0);
+        s.observe(first);
+        let second = s.select(&scores);
+        assert_eq!(second, 1);
+
+        // top_k=2 never selects tokens 2 or 3.
+        let mut cfg_k = SamplingConfig::basic(1.0, 1.0, Some(7));
+        cfg_k.top_k = 2;
+        let mut sk = Sampler::with_config(cfg_k);
+        for _ in 0..64 {
+            assert!(sk.select(&scores) < 2);
+        }
+
+        // min_p=0.5 filters out tokens with exp((s - max)/T) < 0.5 (here token 2 and 3).
+        let mut cfg_m = SamplingConfig::basic(1.0, 1.0, Some(9));
+        cfg_m.min_p = 0.5;
+        let mut sm = Sampler::with_config(cfg_m);
+        for _ in 0..64 {
+            assert!(sm.select(&scores) < 2);
+        }
+    }
 }
 
 impl Sampler {
@@ -80,17 +175,84 @@ impl Sampler {
         }
         Ok(())
     }
-    pub(crate) fn greedy(&self) -> bool { self.temperature == 0. || self.top_p == 0. }
+    pub(crate) fn greedy(&self) -> bool {
+        !self.has_cpu_filters() && (self.temperature == 0. || self.top_p == 0.)
+    }
+
+    pub(crate) fn has_cpu_filters(&self) -> bool {
+        self.top_k > 0
+            || self.min_p > 0.0
+            || self.presence_penalty != 0.0
+            || self.frequency_penalty != 0.0
+            || self.repeat_penalty != 1.0
+            || self.constraint.is_some()
+    }
+
     pub(crate) fn new(temperature: f64, top_p: f64, seed: Option<i64>) -> Self {
-        let state = seed.map_or_else(|| RandomState::new().hash_one(0u8), |s| s as u64);
+        Self::with_config(SamplingConfig::basic(temperature, top_p, seed))
+    }
+
+    pub(crate) fn with_config(cfg: SamplingConfig) -> Self {
+        let state = cfg.seed.map_or_else(|| RandomState::new().hash_one(0u8), |s| s as u64);
         // At p=1 the CPU draws in vocabulary order, not score order.
-        let qwen_gpu = temperature > 0. && top_p > 0. && top_p <= 1.
+        let qwen_gpu = !cfg.has_extra_filters()
+            && cfg.temperature > 0.
+            && cfg.top_p > 0.
+            && cfg.top_p <= 1.
             && std::env::var("QWEN_GPU_SAMPLE").as_deref() != Ok("0");
-        Self { temperature, top_p, state, qwen_gpu }
+        Self {
+            temperature: cfg.temperature,
+            top_p: cfg.top_p,
+            top_k: cfg.top_k,
+            min_p: cfg.min_p,
+            presence_penalty: cfg.presence_penalty,
+            frequency_penalty: cfg.frequency_penalty,
+            repeat_penalty: cfg.repeat_penalty,
+            state,
+            qwen_gpu,
+            counts: HashMap::new(),
+            constraint: None,
+        }
+    }
+
+    pub(crate) fn set_constraint(&mut self, constraint: TokenConstraint) {
+        self.qwen_gpu = false;
+        self.constraint = Some(constraint);
+    }
+
+    pub(crate) fn observe(&mut self, token: usize) {
+        if self.presence_penalty != 0.0
+            || self.frequency_penalty != 0.0
+            || self.repeat_penalty != 1.0
+        {
+            *self.counts.entry(token).or_insert(0) += 1;
+        }
+        if let Some(c) = &mut self.constraint {
+            c.advance(token);
+        }
     }
 
     pub(crate) fn qwen_gpu(&self) -> bool {
-        self.qwen_gpu
+        self.qwen_gpu && self.constraint.is_none()
+    }
+
+    #[inline]
+    fn adjusted_logit(&self, id: usize, raw: f32) -> f64 {
+        let mut s = f64::from(raw);
+        if let Some(&cnt) = self.counts.get(&id) {
+            if cnt > 0 {
+                if self.repeat_penalty != 1.0 {
+                    if s > 0.0 {
+                        s /= self.repeat_penalty;
+                    } else {
+                        s *= self.repeat_penalty;
+                    }
+                }
+                s -= self.presence_penalty;
+                s -= self.frequency_penalty * f64::from(cnt);
+            }
+        }
+        s
     }
 
     fn uniform(&mut self) -> f64 {
@@ -126,17 +288,134 @@ impl Sampler {
     }
 
     pub(crate) fn select_with_draw(&self, logits: &[f32], u: f64) -> usize {
-        let mut best = 0;
-        for i in 1..logits.len() {
-            if logits[i] > logits[best] {
-                best = i;
+        if let Some(c) = &self.constraint {
+            if let Some(eog) = c.force_eog() {
+                return eog;
             }
         }
-        if self.greedy() {
+        let has_pen = self.presence_penalty != 0.0
+            || self.frequency_penalty != 0.0
+            || self.repeat_penalty != 1.0;
+
+        // Fast path: no extended filters or constraints -> identical to original code.
+        if !self.has_cpu_filters() {
+            let mut best = 0;
+            for i in 1..logits.len() {
+                if logits[i] > logits[best] {
+                    best = i;
+                }
+            }
+            if self.temperature == 0. || self.top_p == 0. {
+                return best;
+            }
+            let max = f64::from(logits[best]);
+            let (candidates, mass) = self.nucleus(logits, max);
+            let mut draw = u * mass;
+            for (id, weight) in candidates {
+                if draw < weight {
+                    return id;
+                }
+                draw -= weight;
+            }
             return best;
         }
-        let max = f64::from(logits[best]);
-        let (candidates, mass) = self.nucleus(logits, max);
+
+        // Greedy (temperature == 0 or top_p == 0) with penalties and/or constraint.
+        if self.temperature == 0. || self.top_p == 0. {
+            // Fast-path: check unconstrained best first if no penalties.
+            if !has_pen {
+                let mut best = 0;
+                for i in 1..logits.len() {
+                    if logits[i] > logits[best] {
+                        best = i;
+                    }
+                }
+                if self.constraint.as_ref().is_none_or(|c| c.allows(best)) {
+                    return best;
+                }
+            }
+            let mut best_id = None;
+            let mut best_score = f64::NEG_INFINITY;
+            for (id, &raw) in logits.iter().enumerate() {
+                if let Some(c) = &self.constraint {
+                    if !c.allows(id) {
+                        continue;
+                    }
+                }
+                let s = if has_pen { self.adjusted_logit(id, raw) } else { f64::from(raw) };
+                if s > best_score {
+                    best_score = s;
+                    best_id = Some(id);
+                }
+            }
+            return best_id.unwrap_or(0);
+        }
+
+        // Stochastic sampling with extended filters (penalties -> min_p -> top_k -> top_p) + optional constraint.
+        let mut max_score = f64::NEG_INFINITY;
+        let mut best = 0usize;
+        let mut allowed_scores: Vec<(usize, f64)> = Vec::new();
+        if let Some(c) = &self.constraint {
+            // Fast path: gather top-64 raw logits first; if any allowed, use full allowed scan only if needed.
+            for (id, &raw) in logits.iter().enumerate() {
+                if !c.allows(id) {
+                    continue;
+                }
+                let s = if has_pen { self.adjusted_logit(id, raw) } else { f64::from(raw) };
+                if s > max_score {
+                    max_score = s;
+                    best = id;
+                }
+                allowed_scores.push((id, s));
+            }
+            if allowed_scores.is_empty() {
+                return 0;
+            }
+        } else {
+            allowed_scores.reserve(logits.len());
+            for (id, &raw) in logits.iter().enumerate() {
+                let s = if has_pen { self.adjusted_logit(id, raw) } else { f64::from(raw) };
+                if s > max_score {
+                    max_score = s;
+                    best = id;
+                }
+                allowed_scores.push((id, s));
+            }
+        }
+
+        let mut candidates: Vec<(usize, f64)> = allowed_scores
+            .into_iter()
+            .map(|(id, s)| (id, ((s - max_score) / self.temperature).exp()))
+            .collect();
+
+        // 1. min_p (relative to peak probability = 1.0 since shifted by max_score)
+        if self.min_p > 0.0 {
+            let threshold = self.min_p;
+            candidates.retain(|&(_, w)| w >= threshold);
+            if candidates.is_empty() {
+                return best;
+            }
+        }
+
+        // 2. top_k / top_p require score-descending order
+        if self.top_k > 0 || self.top_p < 1.0 {
+            candidates.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        }
+        if self.top_k > 0 && candidates.len() > self.top_k {
+            candidates.truncate(self.top_k);
+        }
+        let mut mass: f64 = candidates.iter().map(|&(_, w)| w).sum();
+        if self.top_p < 1.0 {
+            let cutoff = mass * self.top_p;
+            mass = 0.0;
+            for i in 0..candidates.len() {
+                mass += candidates[i].1;
+                if mass >= cutoff {
+                    candidates.truncate(i + 1);
+                    break;
+                }
+            }
+        }
         let mut draw = u * mass;
         for (id, weight) in candidates {
             if draw < weight {
@@ -192,6 +471,33 @@ impl Sampler {
         (fallback, false)
     }
 
+    /// Sparse-distribution counterpart of `verify_exact_proposal` (0 TVD) for GPU `certified_nucleus`.
+    pub(crate) fn verify_exact_proposal_sparse(&mut self, dist: &[(usize, f64)], draft_id: usize) -> (u32, bool) {
+        let p_draft = dist.iter().find(|&&(id, _)| id == draft_id).map_or(0.0, |&(_, p)| p);
+        let u = self.uniform();
+        if u < p_draft {
+            return (draft_id as u32, true);
+        }
+        let res_mass = 1.0 - p_draft;
+        if res_mass <= 0.0 {
+            let best = dist.first().map_or(draft_id, |&(id, _)| id);
+            return (best as u32, best == draft_id);
+        }
+        let mut draw = u - p_draft;
+        let mut fallback = dist.first().map_or(draft_id, |&(id, _)| id);
+        for &(id, p) in dist {
+            if id == draft_id {
+                continue;
+            }
+            fallback = id;
+            if draw < p {
+                return (id as u32, false);
+            }
+            draw -= p;
+        }
+        (fallback as u32, false)
+    }
+
     fn nucleus(&self, logits: &[f32], max: f64) -> (Vec<(usize, f64)>, f64) {
         let mut candidates: Vec<_> = logits.iter().enumerate().map(|(id, &score)| {
             (id, ((f64::from(score) - max) / self.temperature).exp())
@@ -212,7 +518,9 @@ impl Sampler {
         (candidates, mass)
     }
 
-    pub(crate) fn use_nucleus(&self) -> bool { self.top_p > 0. && self.top_p < 1. && self.qwen_gpu }
+    pub(crate) fn use_nucleus(&self) -> bool {
+        !self.has_cpu_filters() && self.top_p > 0. && self.top_p < 1. && self.qwen_gpu
+    }
     pub(crate) fn temperature(&self) -> f64 { self.temperature }
 
     /// d2_gpu_sample_pass1 returns 128 FP64 masses covering the entire

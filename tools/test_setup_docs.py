@@ -39,6 +39,7 @@ def verify():
         assert sorted(n for n in names if n.endswith((".exe", ".dll", ".gguf"))) == ["omega-hip.exe"]
         assert "AGENTS.md" not in names
         assert f"<small>v{VERSION}</small>" in (ROOT / "web/index.html").read_text(encoding="utf8")
+        assert f"<small>v{VERSION}</small>".encode() in archive.read("omega-hip.exe")
         assert f"OmegaHIP v{VERSION}" in archive.read("NOTICE.ja.txt").decode()
         snippets = []
         for name in ("README.md", "README.ja.md", "docs/AGENT_SETUP.md"):

@@ -1,4 +1,4 @@
-# OmegaHIP v0.1.4 · Local chat on AMD Radeon
+# OmegaHIP v0.1.5 · Local chat on AMD Radeon
 
 A Windows x64 Rust/HIP engine with a built-in chat page and an OpenAI-compatible chat API. You can start with one model. No Rust toolchain, Python or environment variables are needed for the packaged app.
 
@@ -10,22 +10,22 @@ A Windows x64 Rust/HIP engine with a built-in chat page and an OpenAI-compatible
 
 | What you want | Start with | Setup |
 |---|---|---|
-| New in v0.1.4 · chat and code | **Muse Glimmer 1.5 30B** INT4-Q4_K | One GGUF, optional DFlash 2 |
-| Long documents | Qwen4-35B-A3B UD-IQ3_XXS or UD-IQ4_XS | Both shards of one quantization |
+| New in v0.1.5 · flagship chat, code & long context | **Qwen4-35B-A3B** UD-IQ4_XS (or UD-IQ3_XXS / UD-Q4_K_M) | Both shards of one quantization; optional DFlash 2 |
+| Alternative 30B chat & code | **Muse Glimmer 1.5 30B** INT4-Q4_K | One GGUF, optional DFlash 2 |
 | A smaller memory footprint | Qwen3.5-9B Q4_K_M | 2,048 context, no draft |
 
-### Muse Glimmer 1.5 · Generation speed
+### Qwen4-35B-A3B · Generation & Prefill speed (v0.1.5)
 
-| Task | Generated tokens | Decode (token/s) | Time to finish |
-|---|---:|---:|---:|
-| Code | 255 | **119.56** | 2.35 s |
-| English | 255 | 61.75 | 4.24 s |
-| Japanese | 255 | 48.82 | 5.34 s |
-| Number sequence | 247 | 319.80 | 0.85 s |
+| Task / Mode (UD-IQ4_XS, RX 7900 XTX 24 GiB) | Throughput | Notes |
+|---|---:|---|
+| DFlash 2 (`Q8_0`) · Number sequence / Code edit (`temp=0`) | **464.5 / 403.9 tok/s** | Bit-exact match with single-token baseline |
+| DFlash 2 (`Q8_0`) · Code edit / Code gen (`temp=0.7, top_p=0.95`) | **381.0 / 214.2 tok/s** | Exact speculative sampling (0-TVD) |
+| Built-in MTP (no draft file) · Code / Number sequence (`temp=0`) | **243.5 / 293.6 tok/s** | Bit-exact default path |
+| Long-context 128K decode (`UD-IQ3_XXS`, 118,865 prompt tokens) | **161.1 tok/s** | 128K FP16 KV, exact needle retrieval |
+| Prefill 4K / 32K · Standard (default, bit-exact) | **1,870 / 1,771 tok/s** | `UD-IQ3_XXS` 4K: **2,089 tok/s** |
+| Prefill 4K / 32K · Fast (`QWEN4_PREFILL_FAST_WMMA=1`) | **4,303–4,682 / 4,196–4,573 tok/s** | 32K Needle E2E **5.78–6.43 s** (`w=512` / `w=1024`) |
 
-Windows x64 · RX 7900 XTX (24 GiB) · Muse Glimmer 1.5 30B INT4-Q4_K · DFlash 2 · default settings. Two HTTP runs averaged per task. Predictable sequences benefit most from speculative decoding. Use the language rows to gauge chat speed.
-
-**Working with long prompts?** On the 7,733-token test, Muse took **13.25 s** to finish by default and **10.45 s** with Fast prefill (FP16). Changing the mode can change the answer.
+Windows x64 · RX 7900 XTX (24 GiB) · Qwen4-35B-A3B · 0 external BLAS DLLs. Predictable sequences and edits benefit most from speculative decoding. **Muse Glimmer 1.5 30B** continues to run at **119.56 tok/s** (code) / **319.80 tok/s** (number sequence) with DFlash 2.
 
 ## GPU and memory requirements
 
@@ -41,22 +41,22 @@ On another GPU or with less than 24 GiB of VRAM, check available memory and DLL 
 
 ## Quick Start (Built-in Web UI)
 
-Download the Windows ZIP and its .zip.sha256 from the [official release](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.4). Before extraction, run this line in PowerShell in the download folder. Continue only if it prints **True** and you trust the source. A checksum alone cannot identify the publisher.
+Download the Windows ZIP and its .zip.sha256 from the [official release](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.5). Before extraction, run this line in PowerShell in the download folder. Continue only if it prints **True** and you trust the source. A checksum alone cannot identify the publisher.
 
 ~~~powershell
-$z='omega-hip-v0.1.4-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
+$z='omega-hip-v0.1.5-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
 ~~~
 
 The executable is unsigned. If SmartScreen warns about an unrecognized app, check the filename and source before choosing **More info → Run anyway**. Stop on errors, a policy block or a malware alert. Keep protection enabled.
 
-1. **Extract the release.** From the repository’s Releases page, get `omega-hip-v0.1.4-windows-x64.zip` and its `.sha256` sidecar. Compare the ZIP’s SHA-256 before extracting the entire archive into a new writable folder. GitHub’s source archive has no ready-to-run executable. Install a compatible AMD driver and the Microsoft Visual C++ x64 runtime.
+1. **Extract the release.** From the repository’s Releases page, get `omega-hip-v0.1.5-windows-x64.zip` and its `.sha256` sidecar. Compare the ZIP’s SHA-256 before extracting the entire archive into a new writable folder. GitHub’s source archive has no ready-to-run executable. Install a compatible AMD driver and the Microsoft Visual C++ x64 runtime.
 2. **Prepare the DLLs.** Use `omega-hip.exe setup --dry-run` and `omega-hip.exe setup --apply` as described below or follow the manual DLL table.
 3. **Add the base GGUF** to `models/`. For Qwen4, put both shards together. Drafts are optional and go beside the base file. Run `omega-hip.exe doctor` afterwards.
 4. **Double-click `start-webui.bat`.** Select a model at [the local chat page](http://127.0.0.1:19488/), wait for **GPU load complete**, and send a message. If the browser does not open, use the printed Web UI URL. Stop generation in the page. To stop the server, press Ctrl+C in its console and answer Y if prompted.
 
 ### Choose a model and switch prompt processing modes
 
-In the folder router’s built-in chat, select **Muse Glimmer 1.5 30B** or **Qwen4-35B-A3B (UD-IQ3_XXS or UD-IQ4_XS)**. On supported hardware, the button **to the right of Thinking** shows the current prompt processing mode.
+In the folder router’s built-in chat, select **Muse Glimmer 1.5 30B** or **Qwen4-35B-A3B** (`UD-IQ3_XXS`, `UD-IQ4_XS`, `UD-IQ4_NL`, `UD-Q4_K_S`, or `UD-Q4_K_M`). On 24 GiB Windows cards, `UD-IQ4_XS` (18.55 GiB) is recommended for daily use with built-in MTP or DFlash 2; `UD-Q4_K_M` (21.48 GiB) requires closing other GPU apps to avoid WDDM shared-RAM spillover (or using a 32 GiB+ GPU). Place an optional `Qwen4-35B-A3B-DFlash2-Q8_0.gguf` (411 MiB, fastest) or `Q4_K_M` / `Q6_K` (240–340 MiB, saves more VRAM) beside the Qwen4 shards in `models/` (or pass `--draft <path>` / `QWEN4_DFLASH_GGUF=<path>`) to automatically switch from built-in MTP to lossless DFlash 2 block-diffusion decoding (`QWEN4_DFLASH_ADAPTIVE=0` / `QWEN4_DFLASH_GRAPH=0` / `QWEN4_DFLASH_PL=1` for tuning). On supported hardware, the button **to the right of Thinking** shows the current prompt processing mode.
 
 | Button | When to use it |
 |---|---|
@@ -224,6 +224,7 @@ For Qwen and Inkling, use the tested [Unsloth](https://huggingface.co/unsloth) q
 |Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf|Yes|No|No|
 |Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf + shard 2|Yes|No|No|
 |Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf + shard 2|Yes|No|No|
+|Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf + shard 2 *(24 GiB: MTP off; also supports UD-Q4_K_S / UD-IQ4_NL)*|Yes|No|No|
 |Qwen3.8-27B-UD-Q4_K_M.gguf|Yes|Yes|No|
 |Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf|Yes|Yes|No|
 |Qwen3.5-9B-Q4_K_M.gguf|Yes|Yes|No|
@@ -248,7 +249,7 @@ Use PowerShell in the extracted directory. Run only the commands for the files y
 .\omega-hip.exe inspect-dflash .\models\Inkling-2-Mini-UD-Q4_K_M.gguf .\models\Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf
 ~~~
 
-Help prints `OmegaHIP v0.1.4`. Each matching base/draft pair should exit with code 0 and print `layers=`, `width=`, `block=`, `window=`, `mask=`, `tensors=` and `taps=`. Skip draft inspection for Qwen4 and Qwen3.6.
+Help prints `OmegaHIP v0.1.5`. Each matching base/draft pair should exit with code 0 and print `layers=`, `width=`, `block=`, `window=`, `mask=`, `tensors=` and `taps=`. Skip draft inspection for Qwen4 and Qwen3.6.
 
 **Start one server** if the BAT is not running. The first command mirrors folder mode without opening a browser. The second is a direct example for the Qwen3.8 pair. Stop the first before running the second.
 
@@ -423,7 +424,10 @@ The automatic server profile on the verified 24 GiB card uses two independent sw
 - `$env:QWEN4_PREFILL_FAST="0"` restores width 64 and the original value reads. The fast path bounds the expert pair grid and reads time-adjacent V pairs. Explicit `QWEN4_PREFILL_BATCH=32` or `64` disables widening. The authoritative KV layout and the MTP verifier stay independent of this optimization.
 - Qwen4 supports `--ctx 2..131072` (default `4096`). Contexts above 4,096 automatically switch to compact sparse QSA (`qsa_score_stride`, 1,024-word `qsa_select_compact`, and 4-head KV-sharing `qsa_gqa_*_compact` with a fixed 64 MiB score buffer; opt-in at 4,096 via `QWEN4_SPARSE_COMPACT=1`) and compact 2 MiB inline MTP staging (`hc_stage`), peaking at `18.40 GiB` (32K) / `19.22 GiB` (64K) / `20.88 GiB` (128K) VRAM with MTP enabled.
 - `QWEN4_DECODE_BW=1` (default on RX 7900 XTX) includes bit-exact width-2/3/4 weight-sharing kernels (`q4_bw_q6_m2/m3/m4`, `q4_bw_q8_m2/m3/m4`, `q4_bw_hc_down_m2/m3/m4`) for MTP verification, `Draft::step` high-bandwidth projections, and speculative sampling for `temperature > 0` and `0 < top_p < 1` (`QWEN4_MTP_SAMPLE=0` disables non-greedy MTP; `QWEN4_DECODE_BW=0` restores the previous decode path).
-- `QWEN4_PREFILL_FAST_WMMA=1` enables optional WMMA projections and attention on gfx1100. Keep the default off for reference comparisons.
+- `QWEN4_MOE_DEDUP=1` (default on RX 7900 XTX with `QWEN4_DECODE_BW!=0`) enables bit-exact width-2/3/4 Q8 pair/router weight-sharing (`q4_bw_q8_pair_m2/m3/m4`, `q4_bw_router_m2/m3/m4`) across all Qwen4 models and zero-gather/scatter pair-dedup MoE (`q4_bw_moe_dedup_small`, `q4_bw_moe_gu_dedup_*`, `q4_bw_moe_down_*_dedup`) on IQ3 formats (`QWEN4_MOE_DEDUP=0` disables; `pair`/`moe` for diagnostics). Rebuild with `--only qwen4-mtp` → `--verify` → `cargo build --release --locked`.
+- `QWEN4_PREFIX_SLOTS=4` / `QWEN4_PREFIX_RAM_MIB=2048` (defaults, +0 B GPU VRAM) enable Qwen4 multi-slot Host RAM prefix parking across interleaved Open WebUI utility requests (`QWEN4_PREFIX_SLOTS=1` restores single-slot mode). Long-context QSA uses bit-exact 4-token tiled `qsa_score_stride` and 11-bit MSB LDS compaction `qsa_select_compact` (rebuild with `--only qwen4-forward qwen4-batch qwen4-mtp` → `--verify` → `cargo build --release --locked`).
+- `QWEN4_PREFILL_V4=1` (default on RX 7900 XTX) enables bit-exact Phase 4-B prefill optimizations: ordered INT8 WMMA for `Q5_K` `attn_qkv_gate` (`i8_v2_qz_q5k`) and `Q6_K` `hc_up` (`i8_v2_hc_q6k`), unpadded MoE WMMA tiling (`moe_tiles_wmma` + `down_q4k_v2` + `*_v2`), 8-head DPP/LDS compact QSA GQA (`qsa_gqa_scores_compact_v2` / `qsa_gqa_values_compact_v2`), and token-parallel DeltaNet Conv1D (`q4_gdn_conv_parallel`). Set `QWEN4_PREFILL_V4=0` to revert to the previous exact prefill path. Rebuild with `--only qwen4-int8 qwen4-batch` → `--verify` → `cargo build --release --locked`.
+- `QWEN4_PREFILL_FAST_WMMA=1` enables optional WMMA projections, Split-KV QSA FlashAttention-2 (`QWEN4_QSA_FLASH_V2=0` disables), Chunk-wise WY DeltaNet (`QWEN4_GDN_WY=0` disables), double-buffered 64×128 INT8 WMMA and fused shared-expert Gate+Up+SiLU (`QWEN4_FULL128=0` disables), and adaptive `width=1024` when VRAM budget allows (`QWEN4_AUTO_W1024=0` disables) on gfx1100. Direct MoE down merge (`QWEN4_DIRECT_MERGE=0` disables) and bit-exact fused Gate+Up (`QWEN4_EXACT_GU_FUSED=0` disables) are enabled by default for exact prefill. Keep `QWEN4_PREFILL_FAST_WMMA` off by default for reference comparisons.
 
 Use `"1"` to explicitly enable either path. Existing WMMA eligibility checks still apply. RDNA4 uses the non-WMMA path. To rebuild the changed modules run `python tools/build_hip_targets.py --rocm <ROCm> --ggml <ggml-src> --nvfp4 <nvfp4-src> --only qwen38 qwen4-forward qwen4-batch qwen4-mtp`, repeat with `--verify` and without `--only` or module names, then run `cargo build --release --locked`.
 
@@ -436,6 +440,10 @@ Set `$env:QWEN4_MTP="0"` in PowerShell before starting OmegaHIP to avoid the ext
 On the RX 7900 XTX, eight CLI workloads (452 output tokens, same executable, ABBA, two runs per condition) took 4.185 → 3.401 s for decode and 18.081 → 17.336 s including prefill. Observed peak dedicated memory was 16.17 → 16.93 GiB. Startup took an extra 0.83 s, excluded from the generation timings.
 
 Rebuild using `cargo build --release --locked`. If changing the MTP kernel, first run `python tools/build_hip_targets.py --rocm <ROCm> --ggml <ggml-src> --nvfp4 <nvfp4-src> --only qwen4-mtp`.
+
+### Qwen4 DFlash 2
+
+Place a Qwen4 DFlash 2 draft GGUF (`Q8_0`, `Q6_K`, or `Q4_K_M`, e.g. `Qwen4-35B-A3B-DFlash2-Q8_0.gguf`) in the model directory (or pass `--draft <path>` / `QWEN4_DFLASH_GGUF=<path>`) to replace built-in MTP with DFlash 2 (saving 120–337 MiB VRAM on RX 7900 XTX). Adaptive 3-tier width (`3 / 4 / 8`) is enabled by default for greedy decoding (100% M1 bit-exact) and for positive-temperature nucleus sampling (`temperature > 0, 0 < top_p <= 1`, 0-TVD exact). Set `QWEN4_DFLASH_SAMPLE=0` to disable DFlash 2 speculation at `temperature > 0`. Rebuild with `cargo build --release --locked` (or `--only dflash qwen4-mtp` → `--verify` if changing HIP kernels).
 
 
 We also verified loading and a first response with Qwen3.6-35B-A3B on the auto router.
@@ -454,7 +462,7 @@ Muse Glimmer 1.5, Qwen4-35B-A3B, Qwen3.8-27B, Qwen3.6-35B-A3B, Qwen3.5-9B and Qw
 {"model":"MODEL_ID","messages":[{"role":"user","content":"Get the weather in Tokyo."}],"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}],"tool_choice":"auto","parallel_tool_calls":false}
 ```
 
-- With `auto` (default), a text answer is valid. `none` hides definitions. Required and named choices return HTTP 400. Inkling 2 Mini returns 400 for active tools or tool history.
+- With `auto` (default), a text answer is valid. `none` hides definitions. Qwen4 accepts `required` and a named function declared in `tools`. Qwen3.x rejects these choices with HTTP 400. Inkling 2 Mini returns 400 for active tools or tool history.
 - On `finish_reason: "tool_calls"`, append the assistant message including its calls, nullable content and any `reasoning_content`. Parse each `function.arguments` string as JSON. Validate the name, arguments and permissions before running anything in your client. OmegaHIP and its UI never execute functions. `strict` is forwarded as a hint without constrained decoding.
 - Append one `{"role":"tool","tool_call_id":"CALL_ID","content":"23 C"}` per ID. Resend the same tools, options and extended messages for prefix reuse. Text parts are accepted. Multiple calls are allowed by default.
 - For SSE, concatenate `delta.tool_calls` arguments by index. Text and reasoning stream separately. Calls arrive after generation completes. Wait for the final reason and `[DONE]`. Truncated, malformed, undeclared or excess calls with parallelism disabled yield `length` without executable calls. Retry with a sufficient token limit.

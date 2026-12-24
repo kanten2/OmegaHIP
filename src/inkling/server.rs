@@ -56,15 +56,36 @@ struct Request {
     max_tokens: Option<usize>,
     temperature: Option<f64>,
     top_p: Option<f64>,
+    top_k: Option<usize>,
+    min_p: Option<f64>,
+    presence_penalty: Option<f64>,
+    frequency_penalty: Option<f64>,
+    repeat_penalty: Option<f64>,
     seed: Option<i64>,
     n: Option<usize>,
     stop: Option<Value>,
     tool_choice: Option<Value>,
+    response_format: Option<Value>,
     stream_options: Option<StreamOptions>,
     #[serde(default)]
     chat_template_kwargs: Option<Value>,
     #[serde(default)]
     reasoning_effort: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ToolChoice {
+    Auto,
+    None,
+    Required,
+    Named(String),
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum ResponseFormat {
+    Text,
+    JsonObject,
+    JsonSchema { name: String, schema: Value },
 }
 
 #[derive(Deserialize)]
@@ -75,6 +96,8 @@ struct StreamOptions {
 
 struct Job {
     plan: calls::Plan,
+    tool_choice: ToolChoice,
+    response_format: ResponseFormat,
     request: Request,
     ready: oneshot::Sender<std::result::Result<usize, String>>,
     parts: mpsc::Sender<Part>,
@@ -151,33 +174,119 @@ async fn chat(State(state): State<ServerState>, Json(mut request): Json<Request>
     let model_id = state.model_id.clone();
     if request.temperature.is_some_and(|v| !(0.0..=2.0).contains(&v))
         || request.top_p.is_some_and(|v| !(0.0..=1.0).contains(&v))
+        || request.min_p.is_some_and(|v| !(0.0..=1.0).contains(&v))
+        || request.presence_penalty.is_some_and(|v| !(-2.0..=2.0).contains(&v))
+        || request.frequency_penalty.is_some_and(|v| !(-2.0..=2.0).contains(&v))
+        || request.repeat_penalty.is_some_and(|v| !(v > 0.0 && v <= 10.0))
         || request.n.is_some_and(|v| v != 1)
     {
         return error(
             StatusCode::BAD_REQUEST,
-            "Expected temperature in [0, 2], top_p in [0, 1], and n=1",
+            "Invalid sampling parameter range (expected temperature in [0,2], top_p/min_p in [0,1], presence/frequency_penalty in [-2,2], repeat_penalty in (0,10], n=1)",
         );
     }
     if request.max_tokens == Some(0) {
         return error(StatusCode::BAD_REQUEST, "max_tokens must be positive");
     }
-    if request
-        .tool_choice
-        .as_ref()
-        .is_some_and(|choice| !matches!(choice.as_str(), Some("auto" | "none")))
-    {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "Required or named tool calls are unsupported",
-        );
-    }
-    let tools = if request.tool_choice.as_ref().and_then(Value::as_str)==Some("none") {
-        Vec::new()
-    } else { request.tools.take().unwrap_or_default() };
-    let plan = match calls::Plan::new(tools, request.parallel_tool_calls.unwrap_or(true), &request.messages) {
-        Ok(plan)=>plan,
-        Err(e)=>return error(StatusCode::BAD_REQUEST,e),
+    let tool_choice = match request.tool_choice.as_ref() {
+        None => ToolChoice::Auto,
+        Some(Value::String(s)) if s == "auto" => ToolChoice::Auto,
+        Some(Value::String(s)) if s == "none" => ToolChoice::None,
+        Some(Value::String(s)) if s == "required" => ToolChoice::Required,
+        Some(Value::Object(obj))
+            if obj.get("type").and_then(Value::as_str) == Some("function") =>
+        {
+            match obj
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                Some(name) => ToolChoice::Named(name.to_owned()),
+                None => {
+                    return error(
+                        StatusCode::BAD_REQUEST,
+                        "Named tool_choice requires function.name",
+                    );
+                }
+            }
+        }
+        Some(_) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "tool_choice must be auto, none, required, or {\"type\":\"function\",\"function\":{\"name\":\"...\"}}",
+            );
+        }
     };
+    let response_format = match request.response_format.as_ref() {
+        None => ResponseFormat::Text,
+        Some(Value::Object(obj)) => match obj.get("type").and_then(Value::as_str) {
+            Some("text") => ResponseFormat::Text,
+            Some("json_object") => ResponseFormat::JsonObject,
+            Some("json_schema") => {
+                let Some(js) = obj.get("json_schema").and_then(Value::as_object) else {
+                    return error(
+                        StatusCode::BAD_REQUEST,
+                        "response_format json_schema requires a json_schema object",
+                    );
+                };
+                let name = js
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("response")
+                    .to_owned();
+                let Some(schema) = js.get("schema").filter(|s| s.is_object()).cloned() else {
+                    return error(
+                        StatusCode::BAD_REQUEST,
+                        "response_format json_schema requires a schema object",
+                    );
+                };
+                ResponseFormat::JsonSchema { name, schema }
+            }
+            _ => {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    "Unsupported response_format type; expected text, json_object, or json_schema",
+                );
+            }
+        },
+        Some(_) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "response_format must be an object with a type field",
+            );
+        }
+    };
+    let tools = if tool_choice == ToolChoice::None {
+        Vec::new()
+    } else {
+        request.tools.take().unwrap_or_default()
+    };
+    let plan = match calls::Plan::new(tools, request.parallel_tool_calls.unwrap_or(true), &request.messages) {
+        Ok(plan) => plan,
+        Err(e) => return error(StatusCode::BAD_REQUEST, e),
+    };
+    match &tool_choice {
+        ToolChoice::Required if plan.tools.is_empty() => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "tool_choice 'required' requires at least one tool",
+            );
+        }
+        ToolChoice::Named(name)
+            if !plan
+                .tools
+                .iter()
+                .any(|t| t["function"]["name"].as_str() == Some(name.as_str())) =>
+        {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "Named tool_choice does not match any declared tool",
+            );
+        }
+        _ => {}
+    }
     let stops: Vec<String> = match &request.stop {
         None => Vec::new(),
         Some(Value::String(s)) => vec![s.clone()],
@@ -210,6 +319,8 @@ async fn chat(State(state): State<ServerState>, Json(mut request): Json<Request>
     if queue
         .try_send(Job {
             plan,
+            tool_choice,
+            response_format,
             request,
             ready,
             parts,
@@ -595,11 +706,16 @@ fn infer(
     let mut count = 0;
     let mut withheld = String::new();
     let mut matched = false;
-    let mut sampler = super::Sampler::new(
-        job.request.temperature.unwrap_or(0.),
-        job.request.top_p.unwrap_or(1.),
-        job.request.seed,
-    );
+    let mut sampler = super::Sampler::with_config(super::SamplingConfig {
+        temperature: job.request.temperature.unwrap_or(0.),
+        top_p: job.request.top_p.unwrap_or(1.),
+        top_k: job.request.top_k.unwrap_or(0),
+        min_p: job.request.min_p.unwrap_or(0.),
+        presence_penalty: job.request.presence_penalty.unwrap_or(0.),
+        frequency_penalty: job.request.frequency_penalty.unwrap_or(0.),
+        repeat_penalty: job.request.repeat_penalty.unwrap_or(1.),
+        seed: job.request.seed,
+    });
     let emit = |part| job.parts.blocking_send(part).is_ok();
     let mut timings = GenerationTimings::default();
     if job.request.benchmark {
@@ -867,7 +983,10 @@ async fn serve_with_options(
                         apply_inkling2_env_defaults(&profile, dev);
                     }
                 }
-                "qwen4exp" => { qwen_context=profile.context_length; }
+                "qwen4exp" => {
+                    qwen_context=profile.context_length;
+                    opts.draft_path=profile.draft_path;
+                }
                 "muse-glimmer" => {
                     if !hip {
                         return Err("Muse Glimmer requires a HIP GPU (--cpu is not supported)".into());
@@ -928,8 +1047,8 @@ async fn serve_with_options(
         return Err("Qwen Dense requires HIP and --ctx >= 2".into());
     }
     if architecture == "qwen4exp" {
-        if !hip || opts.draft_path.is_some() {
-            return Err("qwen4exp requires HIP and does not support a draft".into());
+        if !hip {
+            return Err("qwen4exp requires HIP (--cpu is not supported)".into());
         }
         if !(2..=131072).contains(&qwen_context) {
             return Err("Qwen4 currently supports --ctx 2..131072".into());
@@ -960,7 +1079,7 @@ async fn serve_with_options(
             .name("qwen-inference".into())
             .spawn(move || {
                 if architecture == "qwen4exp" {
-                    run_qwen4_worker(bin, model, qwen_context, receiver, ready)
+                    run_qwen4_worker(bin, model, opts.draft_path, qwen_context, receiver, ready)
                 } else {
                     run_qwen_worker(bin, model, opts.draft_path, qwen_context, vocab_size, architecture, chat_template, receiver, ready)
                 }
@@ -1134,40 +1253,120 @@ fn infer_qwen(
     engine: QwenWorker<'_, '_>,
     vocab: &Vocabulary,
     end_tokens: &[usize],
+    piece_table: &mut Option<Arc<super::json_constraint::PieceTable>>,
     job: Job,
 ) -> Result<()> {
     let (context, q4) = match &engine {
         QwenWorker::Q35(e) => (e.context, false),
         QwenWorker::Q4(_, limit) => (*limit, true),
     };
+    if !q4 && matches!(job.tool_choice, ToolChoice::Required | ToolChoice::Named(_)) {
+        let _ = job.ready.send(Err("Required or named tool calls are currently supported only on Qwen4".into()));
+        return Ok(());
+    }
     if q4 && job.request.chat_template_kwargs.as_ref().is_some_and(|v| {
         !v.is_object() || v.get("enable_thinking").is_some_and(|x| !x.is_boolean() && !x.is_null())
     }) {
         let _ = job.ready.send(Err("chat_template_kwargs.enable_thinking must be boolean or null".into()));
         return Ok(());
     }
-    let think_req = job
+    let effort_think = match job
+        .request
+        .reasoning_effort
+        .as_deref()
+        .or_else(|| {
+            job.request
+                .chat_template_kwargs
+                .as_ref()
+                .and_then(|v| v.get("reasoning_effort"))
+                .and_then(Value::as_str)
+        }) {
+        None => None,
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" | "disabled" => Some(false),
+            "minimal" | "low" | "medium" | "high" | "xhigh" => Some(true),
+            _ => {
+                let _ = job.ready.send(Err(
+                    "reasoning_effort must be none, low, medium, high, or xhigh".into(),
+                ));
+                return Ok(());
+            }
+        },
+    };
+    let forced_tool = q4 && matches!(job.tool_choice, ToolChoice::Required | ToolChoice::Named(_));
+    let explicit_think = job
         .request
         .chat_template_kwargs
         .as_ref()
         .and_then(|v| v.get("enable_thinking"))
-        .and_then(Value::as_bool);
-    let active=!job.plan.tools.is_empty();
+        .and_then(Value::as_bool)
+        .or(effort_think);
+    // Forced tool calls skip `<think>` so `<tool_call>` opens immediately at the assistant turn.
+    let think_req = if forced_tool {
+        Some(false)
+    } else {
+        explicit_think
+    };
+    let active = !job.plan.tools.is_empty();
+    let mut messages_wire = job.request.messages.clone();
+    if let ResponseFormat::JsonSchema { name, schema } = &job.response_format {
+        let note = format!(
+            "Respond ONLY with a valid JSON object strictly matching the '{name}' JSON Schema:\n{schema}"
+        );
+        messages_wire.insert(0, json!({"role": "system", "content": note}));
+    }
     let prompt_result = if active || job.plan.history {
-        job.plan.prepare(&job.request.messages,q4).map_err(Into::into).and_then(|(messages,system,indices,calls)| {
+        job.plan.prepare(&messages_wire, q4).map_err(Into::into).and_then(|(messages, system, indices, calls)| {
             if q4 {
-                let think=think_req.unwrap_or_else(||std::env::var("INKLING_DEFAULT_THINKING").as_deref()!=Ok("0"));
-                vocab.qwen4_tools(&messages,think,&system,&indices,&calls)
-            } else { vocab.chat_prompt_ex(&messages,think_req) }
+                let think = think_req.unwrap_or_else(|| std::env::var("INKLING_DEFAULT_THINKING").as_deref() != Ok("0"));
+                vocab.qwen4_tools(&messages, think, &system, &indices, &calls)
+            } else {
+                vocab.chat_prompt_ex(&messages, think_req)
+            }
         })
-    } else { ordinary(&job.request).and_then(|m|vocab.chat_prompt_ex(&m,think_req)) };
-    let (prompt, checkpoint) = match prompt_result {
+    } else {
+        let parsed: Result<Vec<Message>> = messages_wire
+            .iter()
+            .map(|v| Message::deserialize(v).map_err(Into::into))
+            .collect();
+        parsed.and_then(|m| vocab.chat_prompt_ex(&m, think_req))
+    };
+    let (mut prompt, checkpoint) = match prompt_result {
         Ok(p) => p,
         Err(e) => {
             let _ = job.ready.send(Err(e.to_string()));
             return Ok(());
         }
     };
+    // Phase 2-C: Forced tool-call prefix injection on Qwen4.
+    let mut forced_tool_echo: Option<String> = None;
+    let mut multi_tool_names: Option<Vec<String>> = None;
+    if forced_tool {
+        let single_name: Option<String> = match &job.tool_choice {
+            ToolChoice::Named(name) => Some(name.clone()),
+            ToolChoice::Required if job.plan.tools.len() == 1 => job.plan.tools[0]["function"]["name"]
+                .as_str()
+                .map(str::to_owned),
+            _ => None,
+        };
+        let prefix = if let Some(name) = single_name {
+            format!("<tool_call>\n<function={name}>\n")
+        } else {
+            let names: Vec<String> = job
+                .plan
+                .tools
+                .iter()
+                .filter_map(|t| t["function"]["name"].as_str().map(str::to_owned))
+                .collect();
+            multi_tool_names = Some(names);
+            "<tool_call>\n<function=".to_owned()
+        };
+        if let Err(e) = vocab.append(&mut prompt, &prefix, false, true) {
+            let _ = job.ready.send(Err(e.to_string()));
+            return Ok(());
+        }
+        forced_tool_echo = Some(prefix);
+    }
     let max = match generation_limit(context, prompt.len(), job.request.max_tokens, q4) {
         Ok(n) => n,
         Err(message) => {
@@ -1211,11 +1410,48 @@ fn infer_qwen(
             return Ok(());
         }
     }
-    let mut sampler = super::Sampler::new(
-        job.request.temperature.unwrap_or(0.),
-        job.request.top_p.unwrap_or(1.),
-        job.request.seed,
+    if let Some(prefix) = forced_tool_echo {
+        if !emit(Part::Text(prefix)) {
+            return Ok(());
+        }
+    }
+    let mut sampler = super::Sampler::with_config(super::SamplingConfig {
+        temperature: job.request.temperature.unwrap_or(0.),
+        top_p: job.request.top_p.unwrap_or(1.),
+        top_k: job.request.top_k.unwrap_or(0),
+        min_p: job.request.min_p.unwrap_or(0.),
+        presence_penalty: job.request.presence_penalty.unwrap_or(0.),
+        frequency_penalty: job.request.frequency_penalty.unwrap_or(0.),
+        repeat_penalty: job.request.repeat_penalty.unwrap_or(1.),
+        seed: job.request.seed,
+    });
+    let need_json = matches!(
+        job.response_format,
+        ResponseFormat::JsonObject | ResponseFormat::JsonSchema { .. }
     );
+    if need_json || multi_tool_names.is_some() {
+        let table = piece_table
+            .get_or_insert_with(|| {
+                super::json_constraint::PieceTable::build(
+                    vocab.vocab_size(),
+                    end_tokens.to_vec(),
+                    |id, buf| {
+                        let _ = vocab.piece_bytes(id, buf, false);
+                    },
+                )
+            })
+            .clone();
+        if let Some(names) = multi_tool_names {
+            sampler.set_constraint(super::json_constraint::TokenConstraint::tool_name(
+                table, &names,
+            ));
+        } else {
+            sampler.set_constraint(super::json_constraint::TokenConstraint::json_object(
+                table,
+                thinking_on,
+            ));
+        }
+    }
     let mut stats = crate::qwen35::GenStats {
         cache_n: 0,
         prompt: Duration::ZERO,
@@ -1240,7 +1476,7 @@ fn infer_qwen(
         )?,
         QwenWorker::Q4(generate, _) => {
             let ids = prompt.iter().map(|&v| u32::try_from(v)).collect::<std::result::Result<Vec<_>,_>>()?;
-            let result = generate(ids, max, &mut sampler, &mut |token| {
+            let result = generate(ids, checkpoint, max, &mut sampler, &mut |token| {
                 if job.parts.is_closed() { return Ok(false); }
                 if let Some(id) = token { emit_id(id) } else { Ok(true) }
             })?;
@@ -1335,12 +1571,13 @@ fn run_qwen_worker(
     if ready.send(Ok(())).is_err() {
         return;
     }
+    let mut piece_table = None;
     while let Some(job) = receiver.blocking_recv() {
         if job.parts.is_closed() {
             continue;
         }
         let parts = job.parts.clone();
-        if let Err(e) = infer_qwen(QwenWorker::Q35(&mut engine), &vocab, &end_tokens, job) {
+        if let Err(e) = infer_qwen(QwenWorker::Q35(&mut engine), &vocab, &end_tokens, &mut piece_table, job) {
             engine.invalidate_session();
             eprintln!("Qwen35 inference failed: {e}");
             let _ = parts.blocking_send(Part::Error(e.to_string()));
@@ -1352,6 +1589,7 @@ fn run_qwen_worker(
 fn run_qwen4_worker(
     bin: PathBuf,
     model: PathBuf,
+    draft: Option<PathBuf>,
     context: usize,
     mut receiver: mpsc::Receiver<Job>,
     ready: oneshot::Sender<std::result::Result<(), String>>,
@@ -1368,13 +1606,14 @@ fn run_qwen4_worker(
         let vocab = timed("vocab_ms",||Vocabulary::load(&bin, &model, context, first.vocab_size(),
             first.architecture().to_owned(), first.chat_template().map(str::to_owned)))?;
         drop(first);
-        crate::qwen4::forward::with_engine(bin, &[model, second], context, true, boot, |generate| {
+        crate::qwen4::forward::with_engine(bin, &[model, second], context, true, draft, boot, |generate| {
             eprintln!("STARTUP_QWEN4 ctx={context} total_ms={:.1}", boot.elapsed().as_secs_f64()*1000.);
             if ready.take().unwrap().send(Ok(())).is_err() { return Ok(()); }
+            let mut piece_table = None;
             while let Some(job) = receiver.blocking_recv() {
                 if job.parts.is_closed() { continue; }
                 let parts = job.parts.clone();
-                if let Err(e) = infer_qwen(QwenWorker::Q4(generate, context), &vocab, &ends, job) {
+                if let Err(e) = infer_qwen(QwenWorker::Q4(generate, context), &vocab, &ends, &mut piece_table, job) {
                     eprintln!("Qwen4 inference failed: {e}");
                     let _ = parts.blocking_send(Part::Error(e.to_string()));
                 }

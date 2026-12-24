@@ -1,81 +1,54 @@
-# OmegaHIP v0.1.4 for Windows x64
+# OmegaHIP v0.1.5 for Windows x64
 
-**Windows の Radeon で Muse Glimmer 1.5 30B を使えるようになりました。** テキストチャットは本体の GGUF 1 本で始められます。生成を速めたいときは、同じフォルダーに DFlash 2 のドラフトを追加してください。内蔵チャットと OpenAI 互換 API の両方で使えます。
+**Windows の Radeon で Qwen4-35B-A3B を大幅に高速化し、Open WebUI との実用互換を全面強化しました。** 無劣化の **DFlash 2** 投機生成（温度 0 で最大 **464.5 token/s**、正温度チャットでも最大 **381.0 token/s**）、**完全ビット一致の標準 Prefill +55% 高速化**と**高速モード最大 4,682 token/s**、Unsloth 4-bit 量子化（`UD-Q4_K_M` / `UD-Q4_K_S` / `UD-IQ4_NL`）対応、追加 GPU VRAM **0 B** の複数会話 Host RAM Prefix キャッシュを搭載しています。
 
-| 使いたい機能 | `models/` に置くファイル |
-|---|---|
-| テキストチャット | `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` |
-| DFlash 2 | 本体の隣に `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` を追加 |
+## Qwen4-35B-A3B の DFlash 2 投機生成
 
-モデルを再スキャンするか、ルーターを再起動します。`omega-hip.exe doctor --report` の Muse Glimmer 1.5 欄に `Q4_K / paired` と出れば、ドラフトを検出しています。実際に有効になるかは起動時の VRAM 予算で決まります。
+`models/` 内の Qwen4 本体の隣に任意の DFlash 2 ドラフト（`Qwen4-35B-A3B-DFlash2-Q8_0.gguf` 411 MiB・最速、または `Q4_K_M` / `Q6_K` 240〜340 MiB・省 VRAM）を置くと、ルーターが自動ペアリングし内蔵 MTP に代えて使用します（専用 VRAM も削減）。
 
-`/v1/chat/completions` で JSON・SSE、複数の関数呼び出しと結果を返す継続会話に対応します。関数の実行はクライアント側で行います。Muse の `reasoning_effort` は `low`、`medium`、`high`、`xhigh` から選べます。入力はテキストのみで、`mmproj` は不要です。
+| 課題（`UD-IQ4_XS`＋`DFlash2 Q8_0`、RX 7900 XTX） | 単独生成 (M1) | 内蔵 MTP | DFlash 2 | 検証 |
+|---|---:|---:|---:|---|
+| 数列（`temp=0`） | 147.7 tok/s | 293.6 tok/s | **464.5 tok/s** | M1 と SHA-256 100% 一致 |
+| コード編集（`temp=0`） | 146.3 tok/s | 275.0 tok/s | **403.9 tok/s** | M1 と SHA-256 100% 一致 |
+| コード編集（`temp=0.7, top_p=0.95`） | 136.5 tok/s | — | **381.0 tok/s** | 厳密 Speculative Sampling（0-TVD） |
+| コード生成（`temp=0.7, top_p=0.95`） | 137.2 tok/s | — | **214.2 tok/s** | 厳密 Speculative Sampling（0-TVD） |
+| 文章生成 512（`temp=0.7, top_p=0.95`） | 137.9 tok/s | — | **184.0 tok/s** | 厳密 Speculative Sampling（0-TVD） |
 
-## チャット画面で標準／高速を切り替え
+ドラフトなしでも、内蔵 MTP＋4-gram Prompt Lookup によりコード生成 **243.5 tok/s**、1,023 トークン連続生成 **201.7 tok/s**（指数バックオフ自動再プローブで速度低下を解消）を達成。128K 長文コンテキスト（`UD-IQ3_XXS`、118,865 入力トークン）の Decode も **161.1 tok/s** に到達しています。
 
-| 変更点 | 使い方 |
-|---|---|
-| 入力処理 | 対応環境で Muse または Qwen4 を選び、「思考モード」の右隣のボタンを押すと、標準（既定）と高速が切り替わり、モデルを再読み込みします。 |
-| モデル別の保存 | ブラウザーがモデル ID ごとに設定を保存します。Qwen4 の UD-IQ3_XXS と UD-IQ4_XS も別々に設定できます。 |
-| 実行中のモード | 高速時はボタンがミントグリーンになり、「高速入力」バッジが付きます。簡易ベンチマークにも実行時のモードを記録します。 |
-| モデル選択欄 | 「推奨」を省き、メモリの注意表示を残しました。「DFlash 2 認識済み」はドラフトの検出、「内蔵 MTP 対応」は Qwen4 の機能を示します。 |
+## Qwen4-35B-A3B の長文入力処理（外部 BLAS DLL 0）
 
-高速は長文の入力処理向けです。丸めの違いで回答が変わる場合があります。
+| モード・量子化（RX 7900 XTX 24 GiB） | 4K 入力処理 | 32K 入力処理 | 備考 |
+|---|---:|---:|---|
+| **標準（既定・完全ビット一致）**・`UD-IQ4_XS` | **1,870.1 tok/s** | **1,771.0 tok/s** | 全語彙 FP32 `max_abs = 0.0`（1,986,560 要素） |
+| **標準（既定・完全ビット一致）**・`UD-IQ3_XXS` | **2,089.2 tok/s** | **1,917.6 tok/s** | 100% 完全ビット一致 |
+| **高速（`QWEN4_PREFILL_FAST_WMMA=1`）**・`UD-IQ4_XS`（`w=512`） | **4,303.0 tok/s** | **4,195.7 tok/s** | 追加 VRAM 0 B・HTTP 32K Needle E2E **6.426 秒** |
+| **高速（`QWEN4_PREFILL_FAST_WMMA=1`）**・`UD-IQ4_XS`（`w=1024`） | **4,682.0 tok/s** | **4,572.9 tok/s** | VRAM 余裕時に自動選択・32K Needle E2E **5.784 秒** |
+| **高速（`QWEN4_PREFILL_FAST_WMMA=1`）**・`UD-IQ3_XXS`（`w=1024`） | — | **4,310.1 tok/s** | ピーク VRAM 18.60 GiB |
 
-## Muse の生成速度
+既定は完全一致の「標準」モードです。内蔵チャット画面の「思考モード」右隣のボタンからモデルごとに標準／高速を切り替えられます。
 
-| 課題 | 生成トークン | 生成速度（token/s） | 回答完了まで |
-|---|---:|---:|---:|
-| コード | 255 | **119.56** | 2.35 秒 |
-| 英語 | 255 | 61.75 | 4.24 秒 |
-| 日本語 | 255 | 48.82 | 5.34 秒 |
-| 数列 | 247 | 319.80 | 0.85 秒 |
+## Open WebUI・エージェント API 互換の強化
 
-Windows x64、RX 7900 XTX（24 GiB）、Muse Glimmer 1.5 30B INT4-Q4_K、DFlash 2 併用、標準設定。各課題は HTTP 2 走の平均です。数列は次のトークンを予測しやすく、投機生成の効果が大きい課題です。会話の目安には日本語・英語の行をご覧ください。
+- **複数会話 Host RAM Prefix キャッシュ**（既定 4 枠・RAM 予算 2 GiB・追加 GPU VRAM **0 B**）：Open WebUI の裏側のタイトル生成などが割り込んでも、会話の KV・再帰状態・DFlash 2 KV リングをシステム RAM へ退避・復元します。会話再開時の入力処理は **1,405.6 → 159.5 ms** に短縮しました。別の DFlash 2 試験では **362.8 tok/s** を記録し、本文は M1 と一致しました。
+- **追加サンプリング**：`top_k`、`min_p`、`presence_penalty`、`frequency_penalty`、`repeat_penalty`、決定的 `seed` に対応。
+- **構造化出力**：`response_format`（`json_object` / `json_schema`）に対応。
+- **Qwen4 Tool Calling・チャット API**：`tool_choice: "required"`・関数名固定、OpenAI マルチパートテキスト配列、Qwen4 `reasoning_effort`、ルーター `GET /health` に対応。
+- **Qwen4 4-bit 量子化の拡充**：`UD-Q4_K_M` / `UD-Q4_K_S` / `UD-IQ4_NL` に対応し、24 GiB 環境向けの `batch128` 段階 AutoConfig を追加（24 GiB Windows で `UD-Q4_K_M` を使う場合は他の GPU アプリを閉じて空き VRAM を確保してください）。
 
-## 長い文書を読み込むとき
+## 安定性・安全性の強化
 
-| Muse の長文入力処理 | 入力（token/s） | 生成（token/s） | 回答完了まで |
-|---|---:|---:|---:|
-| 標準 | 679.0 | 62.73 | 13.25 秒 |
-| 高速（FP16） · `MUSE_WMMA=1` | **898.2** | 61.81 | **10.45 秒** |
-
-7,733 入力・127 生成で、両設定とも文中の指定値を正しく取り出しました。FP16 では回答完了まで **2.80 秒短縮**しました。チャット画面で「高速」をもう一度押すと「標準」に戻ります。
-
-## 会話の切り替えと長文の確認
-
-Muse は会話の冒頭を最大 4 枠まで再利用します。保存用のシステム RAM 予算は標準で 2 GiB です。別の会話を挟んで元の会話に戻る試験では、次のようになりました。
-
-| Muse の履歴設定 | 再利用トークン | 入力処理 | 回答完了まで |
-|---|---:|---:|---:|
-| 1 枠 | 31 | 1.684 秒 | 2.586 秒 |
-| 標準の 4 枠 | 962 | 0.117 秒 | **1.078 秒** |
-
-同じ開発版 `B8484E1E` で Qwen4-35B-A3B UD-IQ4_XS の標準設定も再確認しました。32K 枠で 30,294 トークンを **1,128.2 token/s** で読み込み、指定値を正しく回答しました。専用 VRAM は 21.42 GiB でした。いずれも個別の動作確認です。
-
-## Qwen と Inkling の入力処理
-
-RX 7900 XTX で一部の行列演算を INT8 WMMA に切り替えました。表は **標準設定の入力速度（token/s）** です。遅くなった条件も含めています。
-
-| モデル | 入力トークン | 変更前 | 変更後 |
-|---|---:|---:|---:|
-| Qwen3.8-27B UD-Q4_K_M | 128 | 334.25 | **373.30** |
-| Qwen3.8-27B UD-Q4_K_M | 1,219 | 709.05 | 709.75 |
-| Qwen3.5-27B Q3_K_M | 128 | 242.35 | 236.40 |
-| Qwen3.5-27B Q3_K_M | 1,219 | 867.75 | 864.65 |
-| Qwen3.5-9B Q4_K_M | 1,219 | 1,357.75 | **1,432.95** |
-| Inkling 2 Mini UD-Q4_K_M ＋ DFlash 2 | 1,440 | 904.10 | **933.73** |
-
-27B の長文は引き続き大規模行列向けの処理が中心です。Q3_K_M の入力処理は 128 トークンで 13 ms、1,219 トークンで 5 ms 長くなりました。表中の Qwen は変更前後で回答のハッシュが一致しました。Inkling の長文回答は変更前と異なり、WMMA を切った参照結果と一致しました。
-
-いずれも同じ GPU での開発時の実測です。Muse の速度表は `4F77894A`、この表は `4F77894A` と `6AF84656` を変更前→後→後→前の順で各 2 走した平均です。公開版 ZIP 同士の比較ではありません。
+- 会話切替時に DFlash 2 の履歴を復元。チェックポイントに戻るときはドラフト位置をリセットします。
+- DFlash 2 全 81 テンソルの期待形状と量子化ブロック整合を GPU 転送前に事前検査。
+- 幅 1024 と DFlash 2 の VRAM 予算計算を統一し、非互換な `QWEN4_REPACK=1`＋DFlash 2 の併用を起動前に明示エラーで拒否。
+- 5 ISA 計 690/690 コードオブジェクト検査合格（RDNA4 WMMA 0 件・VGPR 退避 0 件）、Rust 単体・統合テスト合格、終了後 VRAM 解放 0 B を確認。
 
 ## 導入・更新手順
 
-1. 同じリリースから `omega-hip-v0.1.4-windows-x64.zip` とその `.sha256` を入手します。保存先で次の PowerShell コマンドを実行し、`True` の場合だけ先へ進みます。
+1. 同じリリースから `omega-hip-v0.1.5-windows-x64.zip` とその `.sha256` を入手します。保存先で次の PowerShell コマンドを実行し、`True` の場合だけ先へ進みます。
 
 ~~~powershell
-$z='omega-hip-v0.1.4-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
+$z='omega-hip-v0.1.5-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
 ~~~
 
 2. 新しいフォルダーへ展開し、動作確認まで旧版を残してください。実行ファイルは未署名です。SmartScreen が表示されたら入手元とファイル名を確認してから **詳細情報 → 実行** を選びます。脅威の検出時は中止してください。

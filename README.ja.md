@@ -1,4 +1,4 @@
-# OmegaHIP v0.1.4｜Radeon でローカルチャット
+# OmegaHIP v0.1.5｜Radeon でローカルチャット
 
 Windows x64 用の Rust / HIP 推論エンジンです。内蔵チャットと OpenAI 互換 API を使えます。配布版の起動に Rust・Python・環境変数の設定は不要です。
 
@@ -10,22 +10,22 @@ Windows x64 用の Rust / HIP 推論エンジンです。内蔵チャットと O
 
 | 目的 | おすすめのモデル | 用意するもの・設定 |
 |---|---|---|
-| 新対応のチャットとコード生成 | **Muse Glimmer 1.5 30B** INT4-Q4_K | 本体 1 本。DFlash 2 は任意 |
-| 長い文書の読解 | Qwen4-35B-A3B UD-IQ3_XXS または UD-IQ4_XS | 同じ量子化の分割ファイル 2 本 |
+| v0.1.5 主役・高速チャット／コード／長文 | **Qwen4-35B-A3B** UD-IQ4_XS（または UD-IQ3_XXS / UD-Q4_K_M） | 同じ量子化の分割ファイル 2 本。DFlash 2 は任意 |
+| 別系統 30B チャット・コード | **Muse Glimmer 1.5 30B** INT4-Q4_K | 本体 1 本。DFlash 2 は任意 |
 | VRAM を抑えて始める | Qwen3.5-9B Q4_K_M | コンテキスト 2,048、ドラフトなし |
 
-### Muse Glimmer 1.5 の生成速度
+### Qwen4-35B-A3B の生成・入力速度（v0.1.5）
 
-| 課題 | 生成トークン | 生成速度（token/s） | 回答完了まで |
-|---|---:|---:|---:|
-| コード | 255 | **119.56** | 2.35 秒 |
-| 英語 | 255 | 61.75 | 4.24 秒 |
-| 日本語 | 255 | 48.82 | 5.34 秒 |
-| 数列 | 247 | 319.80 | 0.85 秒 |
+| 課題・モード（UD-IQ4_XS、RX 7900 XTX 24 GiB） | 速度 | 備考 |
+|---|---:|---|
+| DFlash 2（`Q8_0`）・数列 / コード編集（`temp=0`） | **464.5 / 403.9 tok/s** | 単独生成（M1）と SHA-256 100% 完全一致 |
+| DFlash 2（`Q8_0`）・コード編集 / コード生成（`temp=0.7, top_p=0.95`） | **381.0 / 214.2 tok/s** | 厳密 Speculative Sampling（0-TVD） |
+| 内蔵 MTP（ドラフトなし）・コード / 数列（`temp=0`） | **243.5 / 293.6 tok/s** | 完全一致の既定経路 |
+| 128K 長文生成（`UD-IQ3_XXS`、118,865 入力トークン） | **161.1 tok/s** | 128K FP16 KV・指定値検索正答 |
+| 入力処理 4K / 32K・標準（既定・完全ビット一致） | **1,870 / 1,771 tok/s** | `UD-IQ3_XXS` 4K は **2,089 tok/s** |
+| 入力処理 4K / 32K・高速（`QWEN4_PREFILL_FAST_WMMA=1`） | **4,303〜4,682 / 4,196〜4,573 tok/s** | 32K Needle E2E **5.78〜6.43 秒**（`w=512` / `w=1024`） |
 
-Windows x64、RX 7900 XTX（24 GiB）、Muse Glimmer 1.5 30B INT4-Q4_K、DFlash 2 併用、標準設定。各課題は HTTP 2 走の平均です。数列は次のトークンを予測しやすく、投機生成の効果が大きい課題です。会話の目安には日本語・英語の行をご覧ください。
-
-**長文を読み込む場合**　7,733 トークンの文書を使った Muse の試験では、回答完了まで標準設定で **13.25 秒**、高速設定（FP16）で **10.45 秒** でした。設定によって回答が変わる場合があります。
+Windows x64、RX 7900 XTX（24 GiB）、Qwen4-35B-A3B、外部 BLAS DLL 0。数列やコード編集は投機生成の効果が大きい課題です。**Muse Glimmer 1.5 30B** も引き続き DFlash 2 併用でコード **119.56 tok/s**・数列 **319.80 tok/s** で動作します。
 
 ## 動作環境
 
@@ -41,22 +41,22 @@ Windows x64、RX 7900 XTX（24 GiB）、Muse Glimmer 1.5 30B INT4-Q4_K、DFlash 
 
 ## 1. 内蔵 Web UI で始める
 
-[公式リリース](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.4) から Windows ZIP と同名の .zip.sha256 を保存します。展開前に両方を置いたフォルダーで PowerShell を開き、次の 1 行を実行してください。ハッシュだけでは発行元を証明できません。入手元を信頼でき、**True** と表示された場合だけ進みます。
+[公式リリース](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.5) から Windows ZIP と同名の .zip.sha256 を保存します。展開前に両方を置いたフォルダーで PowerShell を開き、次の 1 行を実行してください。ハッシュだけでは発行元を証明できません。入手元を信頼でき、**True** と表示された場合だけ進みます。
 
 ~~~powershell
-$z='omega-hip-v0.1.4-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
+$z='omega-hip-v0.1.5-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
 ~~~
 
 実行ファイルは未署名です。SmartScreen が未認識のアプリと表示した場合はファイル名と入手元を再確認してから **詳細情報 → 実行** を選びます。エラー、管理ポリシーによる禁止、脅威の検出時は中止してください。保護機能は無効にしません。
 
-1. **ZIP を展開します。** GitHub Releases の `omega-hip-v0.1.4-windows-x64.zip` と同名の `.sha256` を取得し、SHA-256 を照合してから新しい書き込み可能なフォルダーに全展開します。ソース ZIP に実行ファイルはありません。対応する AMD ドライバーと Microsoft Visual C++ x64 ランタイムを用意します。
+1. **ZIP を展開します。** GitHub Releases の `omega-hip-v0.1.5-windows-x64.zip` と同名の `.sha256` を取得し、SHA-256 を照合してから新しい書き込み可能なフォルダーに全展開します。ソース ZIP に実行ファイルはありません。対応する AMD ドライバーと Microsoft Visual C++ x64 ランタイムを用意します。
 2. **DLL を準備します。** 下記の `omega-hip.exe setup --dry-run` と `omega-hip.exe setup --apply`、または第3節の手動配置を使います。
 3. **本体 GGUF を `models/` に置きます。** 最初は1機種で十分です。Qwen4 は2分割の両方が必要です。任意のドラフトは対応する本体と同じ場所に置きます。 配置後に `omega-hip.exe doctor` を実行します。
 4. **`start-webui.bat` をダブルクリックします。** [内蔵チャット](http://127.0.0.1:19488/) でモデルを選び、「GPU へのロード完了」が表示されたら質問します。ブラウザーが開かない場合はコンソールの Web UI URL を開いてください。生成だけを中断するには画面の「停止」、サーバーの終了はコンソールで Ctrl+C を押します。確認が出たら Y を入力します。
 
 ### モデル選択と入力処理の切り替え
 
-フォルダー版ルーターの内蔵チャットで **Muse Glimmer 1.5 30B** または **Qwen4-35B-A3B（UD-IQ3_XXS／UD-IQ4_XS）** を選びます。対応環境では、入力欄の **「思考モード」の右隣** に現在の入力処理モードが表示されます。
+フォルダー版ルーターの内蔵チャットで **Muse Glimmer 1.5 30B** または **Qwen4-35B-A3B**（`UD-IQ3_XXS` / `UD-IQ4_XS` / `UD-IQ4_NL` / `UD-Q4_K_S` / `UD-Q4_K_M`）を選びます。24 GiB の Windows 環境では、内蔵 MTP や DFlash 2 と併用する常用枠として `UD-IQ4_XS`（18.55 GiB）を推奨します。`UD-Q4_K_M`（21.48 GiB）を使う場合は、共有 RAM への退避を避けるため他の GPU アプリを閉じて空き VRAM を確保してください（または 32 GiB 以上の GPU 向け）。また、任意の `Qwen4-35B-A3B-DFlash2-Q8_0.gguf`（411 MiB・最速）または `Q4_K_M` / `Q6_K`（240〜340 MiB・省 VRAM）を `models/` 内の Qwen4 本体と同じ場所に置く（または `--draft <パス>` / `QWEN4_DFLASH_GGUF=<パス>` を指定する）と、内蔵 MTP に代えて無劣化の DFlash 2 投機生成へ自動切替します（調整用：`QWEN4_DFLASH_ADAPTIVE=0` / `QWEN4_DFLASH_GRAPH=0` / `QWEN4_DFLASH_PL=1`）。対応環境では、入力欄の **「思考モード」の右隣** に現在の入力処理モードが表示されます。
 
 | ボタン | 使いどころ |
 |---|---|
@@ -247,7 +247,7 @@ Qwen と Inkling は [Unsloth](https://huggingface.co/unsloth) の量子化版�
 .\omega-hip.exe inspect-dflash .\models\Inkling-2-Mini-UD-Q4_K_M.gguf .\models\Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf
 ~~~
 
-ヘルプの先頭は `OmegaHIP v0.1.4`。検査成功時は終了コード0で `layers=`、`width=`、`block=`、`window=`、`mask=`、`tensors=`、`taps=` が表示されます。Qwen4・Qwen3.6 でこの検査は不要です。
+ヘルプの先頭は `OmegaHIP v0.1.5`。検査成功時は終了コード0で `layers=`、`width=`、`block=`、`window=`、`mask=`、`tensors=`、`taps=` が表示されます。Qwen4・Qwen3.6 でこの検査は不要です。
 
 **起動**　BAT 起動中なら次の2行は飛ばします。1行目はブラウザーを開かない自動ルーター、2行目は Qwen3.8 ペアの単体起動例です。どちらか1行だけ実行します。切り替えるときは自分で起動したサーバーを先に終了します。
 
@@ -449,6 +449,7 @@ RX 7900 XTX で開発段階の実装を比較した記録です。図ごとに�
 - RX 7900 XTX の Qwen4 は 64 行以上の入力バッチで expert の整数重みを最大 8 行で共有します。`QWEN4_MOE_GROUPED=0` で従来のペア、`1` で 8 行、`4` で診断用の 4 行です。Rust ビルド前の再生成対象は `--only qwen4-batch qwen4-mtp` です。
 - gfx1100 の FP16 密行列 GEMM は実験用です。`QWEN4_GEMM_PREFILL=1` は生成差やツール回答の重複を生じる場合があります。診断用に `hc`、`delta`、`attn` またはこの順で 2 種を `+` で結合した指定が使えます。補助モジュールのビルド対象は `--only qwen4-gemm` です。
 - `QWEN4_EXPERT_TRACE=1` は診断用の読み戻しを伴うので速度比較では無効にします。 再ビルドと検査 `python -B tools/build_hip_targets.py --only qwen4-score` → `python -B tools/build_hip_targets.py --verify` → `cargo build --release --locked`
+- `QWEN4_PREFILL_FAST_WMMA=1`（既定オフ）は gfx1100 向けの高速 Prefill 経路を有効化します（Split-KV QSA FlashAttention-2 `QWEN4_QSA_FLASH_V2=0`・Chunk-wise WY DeltaNet `QWEN4_GDN_WY=0`・二重バッファ 64×128 INT8 WMMA＋Shared Gate+Up 融合 `QWEN4_FULL128=0`・VRAM 余裕時の自動 `width=1024` `QWEN4_AUTO_W1024=0` で個別無効化可能）。`down_scatter` を省く直接合算（`QWEN4_DIRECT_MERGE=0`）および標準モードの順序保存 Gate+Up 融合（`QWEN4_EXACT_GU_FUSED=0`）は既定オンです。再ビルドは `--only qwen4-forward qwen4-batch qwen4-mtp qwen4-int8` → `--verify` → `cargo build --release --locked`。
 - `$env:QWEN4_PREFILL_FAST="0"` で従来の幅 64 と V 読込に戻します。高速経路は expert のペア数に応じて起動範囲を制限し、時系列に隣り合う V をまとめて読みます。`QWEN4_PREFILL_BATCH=32` または `64` を指定すると拡幅を無効にします。KV の保存形式と MTP 検証幅は維持します。
 
 明示的に有効化する場合は各変数を `"1"` にします。WMMA の適用条件は従来どおりで、RDNA4 は非 WMMA 経路を使います。再ビルドは `python tools/build_hip_targets.py --rocm <ROCm> --ggml <ggml-src> --nvfp4 <nvfp4-src> --only qwen38 qwen4-forward qwen4-batch qwen4-mtp` を実行し、続けて `--only` 以降を `--verify` に置き換えて全体を検査し、`cargo build --release --locked` を実行します。
@@ -462,6 +463,10 @@ RX 7900 XTX で開発段階の実装を比較した記録です。図ごとに�
 RX 7900 XTX の CLI 8 課題（452 生成、同一実行ファイル ABBA、各条件 2 回）の合計は Decode 4.185 → 3.401 秒、Prefill 込み 18.081 → 17.336 秒でした。専用 VRAM の観測ピークは 16.17 → 16.93 GiB。別途、起動時間が 0.83 秒増えました。
 
 再ビルドは `cargo build --release --locked`。MTP カーネルを変更した場合は先に `python tools/build_hip_targets.py --rocm <ROCm> --ggml <ggml-src> --nvfp4 <nvfp4-src> --only qwen4-mtp` を実行します。
+
+### Qwen4 DFlash 2
+
+Qwen4 向け DFlash 2 ドラフト GGUF（`Q8_0` / `Q6_K` / `Q4_K_M`、例：`Qwen4-35B-A3B-DFlash2-Q8_0.gguf`）をモデルフォルダへ配置する（または `--draft <path>` / `QWEN4_DFLASH_GGUF=<path>` を指定する）と、内蔵 MTP に代えて DFlash 2 が有効になります（RX 7900 XTX で内蔵 MTP 比 120〜337 MiB の VRAM 削減）。温度 0（M1 と 100% ビット一致）および正温度の nucleus サンプリング（`temperature > 0, 0 < top_p <= 1`、0-TVD 厳密検証）の両方で 3 段動的幅（`3 / 4 / 8`）が既定で動作します。正温度の DFlash 2 投機を無効化する場合は `QWEN4_DFLASH_SAMPLE=0` を指定します。再ビルドは `cargo build --release --locked`（HIP カーネル変更時は `--only dflash qwen4-mtp` → `--verify` を先に実行）。
 
 
 配布物の権利表示は NOTICE.ja.txt と licenses/ にあります。本体は MIT OR Apache-2.0（[LICENSE-MIT](LICENSE-MIT) または [LICENSE-APACHE](LICENSE-APACHE)）です。モデルと外部 DLL には各提供元の条件が適用されます。
@@ -478,7 +483,7 @@ Muse Glimmer 1.5、Qwen4-35B-A3B、Qwen3.8-27B、Qwen3.6-35B-A3B、Qwen3.5-9B、
 {"model":"MODEL_ID","messages":[{"role":"user","content":"Get the weather in Tokyo."}],"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}],"tool_choice":"auto","parallel_tool_calls":false}
 ```
 
-- 既定の `auto` では通常回答も可能です。`none` は定義を渡しません。`required` と関数名指定、Inkling 2 Mini でのツール有効化・ツール履歴は HTTP 400 になります。
+- 既定の `auto` では通常回答も可能です。`none` は定義を渡しません。Qwen4 は `required` と `tools` にある関数の名前指定に対応します。Qwen3 系での強制指定、Inkling 2 Mini でのツール有効化・ツール履歴は HTTP 400 になります。
 - `finish_reason: "tool_calls"` のとき、`content: null` や `reasoning_content` を含めて assistant メッセージを履歴に追加します。`function.arguments` の JSON 文字列を解析し、関数名・引数・実行権限をクライアントで検証してください。OmegaHIP と内蔵 UI は関数を実行しません。`strict` はモデルへの指示で、文法強制はありません。
 - 各 ID に対して `{"role":"tool","tool_call_id":"CALL_ID","content":"23 C"}` を追加します。テキスト配列も使えます。プレフィックス再利用のため、同じ定義と設定で履歴を再送します。既定では複数呼び出しを許可します。
 - SSE は `delta.tool_calls` の index ごとに引数を連結します。本文と思考は別々に流れ、呼び出しは生成完了後に届きます。終了理由と `[DONE]` を確認してください。途中打ち切り、記法不正、未定義関数、並列禁止時の複数呼び出しでは `length` となり、呼び出しを返しません。必要に応じて生成上限を増やしてください。

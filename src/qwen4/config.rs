@@ -8,28 +8,67 @@ pub(super) const BW_DENSE: u8 = 4;
 pub(super) const BW_SMALL: u8 = 8;
 pub(super) const BW_ALL: u8 = BW_MOE | BW_HC | BW_DENSE | BW_SMALL;
 pub(super) const BW_WINNERS: u8 = BW_MOE | BW_DENSE | BW_SMALL;
-pub(super) const BW_SYMBOLS: [&str; 21] = [
+pub(super) const BW_SYMBOLS: [&str; 39] = [
     "q4_bw_moe_down_sub16",
     "q4_bw_moe_down_q4k",
+    "q4_bw_moe_down_q5k",
+    "q4_bw_moe_down_q6k",
     "q4_bw_moe_gu_fused",
+    "q4_bw_moe_gu_fused_k",
     "q4_bw_hc_down_split4",
     "q4_bw_hc_down_reduce",
     "q4_bw_q8_wave1",
     "q4_bw_q6_wave1",
     "q4_bw_q5k_wave1",
+    "q4_bw_q4k_wave1",
     "q4_bw_q8_pair_cta256",
     "q4_bw_q8_m2",
     "q4_bw_q8_m3",
     "q4_bw_q8_m4",
+    "q4_bw_q8_m8",
     "q4_bw_q6_m2",
     "q4_bw_q6_m3",
     "q4_bw_q6_m4",
+    "q4_bw_q6_m7",
+    "q4_bw_q6_m8",
     "q4_bw_q5k_m2",
     "q4_bw_q5k_m3",
     "q4_bw_q5k_m4",
+    "q4_bw_q5k_m8",
     "q4_bw_hc_down_m2",
     "q4_bw_hc_down_m3",
     "q4_bw_hc_down_m4",
+    "q4_bw_hc_down_m8",
+    "q4_bw_hc_up_mix_q6_m1",
+    "q4_bw_hc_up_mix_q6_m2",
+    "q4_bw_hc_up_mix_q6_m3",
+    "q4_bw_hc_up_mix_q6_m4",
+    "q4_bw_hc_up_mix_q6_m8",
+    "q4_bw_hc_up_mix_q8_m1",
+    "q4_bw_hc_up_mix_q8_m2",
+    "q4_bw_hc_up_mix_q8_m3",
+    "q4_bw_hc_up_mix_q8_m4",
+];
+pub(super) const BW_MTP_SYMBOLS: [&str; 19] = [
+    "q4_bw_q8_pair_m2",
+    "q4_bw_q8_pair_m3",
+    "q4_bw_q8_pair_m4",
+    "q4_bw_q8_pair_m8",
+    "q4_bw_router_m2",
+    "q4_bw_router_m3",
+    "q4_bw_router_m4",
+    "q4_bw_router_m8",
+    "q4_bw_bf16_m2",
+    "q4_bw_bf16_m3",
+    "q4_bw_bf16_m4",
+    "q4_bw_moe_dedup_small",
+    "q4_bw_moe_dedup_64",
+    "q4_bw_moe_gu_dedup_iq3xxs",
+    "q4_bw_moe_gu_dedup_iq4xs",
+    "q4_bw_moe_gu_dedup_iq3s",
+    "q4_bw_moe_down_sub16_dedup_iq4xs",
+    "q4_bw_moe_down_sub16_dedup_iq3s",
+    "q4_bw_moe_down_q4k_dedup",
 ];
 
 pub(super) fn bw_mask(eligible: bool, setting: Option<&str>) -> Result<u8> {
@@ -87,6 +126,7 @@ pub(super) struct Qwen4Config {
     pub fast: bool,
     pub use_wide: bool,
     pub wide_auto: bool,
+    pub auto_w1024: bool,
     pub batch_override: Option<String>,
     pub use_mtp: bool,
     pub reserve: usize,
@@ -116,11 +156,13 @@ impl Qwen4Config {
         server: bool,
         max_pos: usize,
         total: usize,
+        dflash_bytes: Option<usize>,
         extra_mtp: impl FnOnce() -> Result<usize>,
     ) -> Result<Self> {
         let xtx = crate::autoconfig::verified_xtx(caps);
         let setting = std::env::var_os("QWEN4_MTP");
         let auto = setting.is_none()
+            && dflash_bytes.is_none()
             && server
             && crate::autoconfig::autoconfig_enabled()
             && crate::autoconfig::qwen4_mtp_default(caps)
@@ -134,26 +176,36 @@ impl Qwen4Config {
             |v| v == "1",
         );
         // Extra prompt scratch and transposed V. No change to the verification journal.
-        let wide = batch_override.as_deref() == Some("128") || (batch_override.is_none() && fast);
+        let wide = matches!(batch_override.as_deref(), Some("128" | "256" | "512" | "1024"))
+            || (batch_override.is_none() && fast);
         let use_wide = wide && fast && caps.gcn_arch_name.split(':').next() == Some("gfx1100");
         let wide_auto = use_wide && crate::autoconfig::q4_wide_auto(xtx);
-        let total_budget = total
+        let base_width = match batch_override.as_deref() {
+            Some("1024") => 1024,
+            Some("512") => 512,
+            Some("256") => 256,
+            Some("128") => 128,
+            _ => if wide_auto { 512 } else { crate::autoconfig::q4_gemm_rows(false) },
+        };
+        let mut total_budget = total
             + if wide {
-                (160 << 20)
-                    + if use_wide {
-                        crate::autoconfig::q4_gemm_extra(wide_auto)
-                    } else {
-                        0
-                    }
+                if use_wide {
+                    crate::autoconfig::q4_gemm_extra_for_width(base_width)
+                } else {
+                    0
+                }
             } else if fast {
                 8 << 20
             } else {
                 0
             };
-        let reserve = if setting.as_deref() == Some(std::ffi::OsStr::new("1")) {
-            extra_mtp()?
+        let (reserve, use_mtp) = if let Some(df_bytes) = dflash_bytes {
+            (df_bytes, false)
+        } else if setting.as_deref() == Some(std::ffi::OsStr::new("1")) {
+            let r = extra_mtp()?;
+            (r, r != 0)
         } else if auto {
-            extra_mtp()
+            let r = extra_mtp()
                 .ok()
                 .filter(|n| {
                     crate::autoconfig::budget(
@@ -166,11 +218,20 @@ impl Qwen4Config {
                     )
                     .is_ok()
                 })
-                .unwrap_or(0)
+                .unwrap_or(0);
+            (r, r != 0)
         } else {
-            0
+            (0, false)
         };
-        let use_mtp = reserve != 0;
+        let auto_w1024 = use_wide && crate::autoconfig::q4_auto_1024_requested()
+            && crate::autoconfig::q4_upgrade_budget(
+                crate::autoconfig::required_bytes("qwen4exp", total_budget.saturating_add(reserve), max_pos, false),
+                base_width,
+                caps.vram_free_bytes,
+            ).is_some();
+        if auto_w1024 {
+            total_budget = total + crate::autoconfig::q4_gemm_extra_for_width(1024);
+        }
 
         let switch = |name: &str| mtp_switch(xtx, name, std::env::var(name).ok().as_deref());
         let fused = switch("QWEN4_DECODE_FUSED")?;
@@ -203,6 +264,7 @@ impl Qwen4Config {
             fast,
             use_wide,
             wide_auto,
+            auto_w1024,
             batch_override,
             use_mtp,
             reserve,
@@ -237,6 +299,9 @@ impl Qwen4Config {
             Some("32") => 32,
             Some("64") => 64,
             Some("128") => 128,
+            Some("256") => 256,
+            Some("512") => 512,
+            Some("1024") => 1024,
             None if self.fast && self.hc_fused && self.moe_wave => 128,
             None if server
                 && crate::autoconfig::autoconfig_enabled()
@@ -248,10 +313,14 @@ impl Qwen4Config {
                 64
             }
             Some("0" | "1") | None => 1,
-            _ => return Err("expected QWEN4_PREFILL_BATCH=0|1|32|64|128".into()),
+            _ => return Err("expected QWEN4_PREFILL_BATCH=0|1|32|64|128|256|512|1024".into()),
         };
-        Ok(if self.use_wide && width == 128 {
-            crate::autoconfig::q4_gemm_rows(self.wide_auto)
+        Ok(if self.use_wide && width == 128 && self.batch_override.is_none() {
+            if self.auto_w1024 {
+                1024
+            } else {
+                crate::autoconfig::q4_gemm_rows(self.wide_auto)
+            }
         } else {
             width
         })

@@ -348,7 +348,7 @@ mod tests {
             "model":"q","messages":[{"role":"user","content":"question"}],"tools":plan().tools,
             "tool_choice":choice,"stream":stream,"stream_options":{"include_usage":true}
         })).send();
-        for choice in [json!("required"),json!({"type":"function","function":{"name":"test"}})] {
+        for choice in [json!("bogus"), json!({"type":"function","function":{"name":"missing"}})] {
             assert_eq!(post(choice,false).await.unwrap().status(),StatusCode::BAD_REQUEST);
         }
         let worker=tokio::task::spawn_blocking(move||{

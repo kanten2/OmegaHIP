@@ -4,10 +4,10 @@ Given a repository URL, aim for one working local conversation. Use the [English
 
 The built-in UI defaults to Japanese for Japanese browser locales and English otherwise. A manual selection at the top right overrides this for the same origin when storage is available. Look for “GPU load complete” or “GPU へのロード完了”. Changing the interface language does not set the response language.
 
-Download the Windows ZIP and its .zip.sha256 from the [official release](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.4). Before extraction, run this line in PowerShell in the download folder. Continue only if it prints **True** and you trust the source. A checksum alone cannot identify the publisher.
+Download the Windows ZIP and its .zip.sha256 from the [official release](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.5). Before extraction, run this line in PowerShell in the download folder. Continue only if it prints **True** and you trust the source. A checksum alone cannot identify the publisher.
 
 ~~~powershell
-$z='omega-hip-v0.1.4-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
+$z='omega-hip-v0.1.5-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
 ~~~
 
 The executable is unsigned. If SmartScreen warns about an unrecognized app, check the filename and source before choosing **More info → Run anyway**. Stop on errors, a policy block or a malware alert. Keep protection enabled.
@@ -39,7 +39,7 @@ The RX 7900 XTX (24 GiB) is the tested configuration. Other cards are experiment
 
 ### Qwen4
 
-Qwen4 requires both shards of the same quantization (UD-IQ3_XXS or UD-IQ4_XS). On the RX 7900 XTX, leave standard prefill and Adaptive MTP enabled for first use. Keep temperature at zero for deterministic comparisons. Set QWEN4_MTP_ADAPTIVE=0 to fix the verification width or QWEN4_MTP_SAMPLE=0 to disable non-greedy speculation. Sampling with `top_p=1` uses ordinary decoding. With `0 < top_p < 1`, a width-2 draft can be verified against the target distribution. QWEN4_PREFILL_FAST_WMMA=1 is optional and can change long-prompt answers. Direct serve accepts --ctx 2..131072 subject to the memory budget.
+Qwen4 requires both shards of the same quantization (UD-IQ3_XXS, UD-IQ4_XS, UD-IQ4_NL, UD-Q4_K_S or UD-Q4_K_M). A compatible Qwen4 DFlash 2 draft replaces built-in MTP when paired and within budget. To use MTP, omit the draft. On the RX 7900 XTX, leave standard prefill and Adaptive MTP enabled for first use. Keep temperature at zero for deterministic comparisons. Set QWEN4_MTP_ADAPTIVE=0 to fix the verification width or QWEN4_MTP_SAMPLE=0 to disable non-greedy speculation. Sampling with `top_p=1` uses ordinary decoding. With `0 < top_p < 1`, a width-2 draft can be verified against the target distribution. QWEN4_PREFILL_FAST_WMMA=1 is optional and can change long-prompt answers. Direct serve accepts --ctx 2..131072 subject to the memory budget.
 
 Qwen4 maps PLE in system memory. Prefer 64 GiB or more and check available RAM before switching. At 32 GiB or less, or below 8 GiB free, expect a warning. For testing only, `OMEGA_VRAM_LIMIT_GIB` and `OMEGA_RAM_LIMIT_GIB` cap reported capacities at positive whole GiB. Unset both to use physical values. These caps do not emulate slower hardware or constrain OS allocations. Rebuild with `cargo build --release --locked`.
 
@@ -63,7 +63,7 @@ On the RX 7900 XTX, 16/16 two-turn checks reused the prefix across four Qwen mod
 
 ## Before downloading
 
-1. Confirm the repository, tag and destination. Prefer its Windows x64 release over a source build. For v0.1.4 look for `omega-hip-v0.1.4-windows-x64.zip` and `omega-hip-v0.1.4-windows-x64.zip.sha256`. Compare the ZIP hash with the first field of the sidecar. Stop on mismatch. If assets are missing, check for a user-provided local copy and report what is missing. Do not substitute an unrelated binary.
+1. Confirm the repository, tag and destination. Prefer its Windows x64 release over a source build. For v0.1.5 look for `omega-hip-v0.1.5-windows-x64.zip` and `omega-hip-v0.1.5-windows-x64.zip.sha256`. Compare the ZIP hash with the first field of the sidecar. Stop on mismatch. If assets are missing, check for a user-provided local copy and report what is missing. Do not substitute an unrelated binary.
 2. Check the Radeon model, dedicated VRAM, RAM, Windows driver and free space. First locate the user's existing weights. Before large downloads confirm model, quantization, source, license, destination and total size including all shards, optional drafts and temporary copies. Do not silently download every model or overwrite existing files.
 3. Inspect and extract the archive into a new directory. Look for trusted HIP installations via HIP_PATH, AMD ROCm version folders under Program Files and PATH. Setup checks these sources and ROCM_PATH. Serving uses the runtime search order in the README. Use a matched set from the README. The file-drop launcher requires runtime/bin next to the executable.
 4. Never stop another inference process, reclaim a busy GPU, change firewall rules or enable Docker features without authorization. Follow applicable GPU coordination rules. If GPU availability cannot be verified, perform only offline checks and report what remains. If 19488 is occupied, use a verified free loopback port with `--listen`. Do not mistake another listener for your server.
@@ -119,7 +119,7 @@ Muse Glimmer 1.5, Qwen4-35B-A3B, Qwen3.8-27B, Qwen3.6-35B-A3B, Qwen3.5-9B and Qw
 {"model":"MODEL_ID","messages":[{"role":"user","content":"Get the weather in Tokyo."}],"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}],"tool_choice":"auto","parallel_tool_calls":false}
 ```
 
-- With `auto` (default), a text answer is valid. `none` hides definitions. Required and named choices return HTTP 400. Inkling 2 Mini returns 400 for active tools or tool history.
+- With `auto` (default), a text answer is valid. `none` hides definitions. Qwen4 accepts `required` and a named function declared in `tools`. Qwen3.x rejects these choices with HTTP 400. Inkling 2 Mini returns 400 for active tools or tool history.
 - On `finish_reason: "tool_calls"`, append the assistant message including its calls, nullable content and any `reasoning_content`. Parse each `function.arguments` string as JSON. Validate the name, arguments and permissions before running anything in your client. OmegaHIP and its UI never execute functions. `strict` is forwarded as a hint without constrained decoding.
 - Append one `{"role":"tool","tool_call_id":"CALL_ID","content":"23 C"}` per ID. Resend the same tools, options and extended messages for prefix reuse. Text parts are accepted. Multiple calls are allowed by default.
 - For SSE, concatenate `delta.tool_calls` arguments by index. Text and reasoning stream separately. Calls arrive after generation completes. Wait for the final reason and `[DONE]`. Truncated, malformed, undeclared or excess calls with parallelism disabled yield `length` without executable calls. Retry with a sufficient token limit.

@@ -147,6 +147,7 @@ extern "C" __global__ void routed_projection(const uint8_t* w,int fmt,const Q8Ac
     y+=slot*rows;
     if(fmt==12) dense_batch<1,12>(w,x,y,cols,rows,nullptr,0,1);
     else if(fmt==13) dense_batch<1,13>(w,x,y,cols,rows,nullptr,0,1);
+    else if(fmt==14) dense_batch<1,14>(w,x,y,cols,rows,nullptr,0,1);
     else dense_ordered<1>(w,fmt,x,y,cols,rows,nullptr,0);
 }
 extern "C" __global__ void moe_product(float* gate,const float* up,int n){
@@ -237,11 +238,10 @@ extern "C" __global__ void hc_norm_pack(const float* x,const float* w,float* out
     if(!lane) tmp[i/32]=s;
     __syncthreads();
     const float inv=rsqrtf(wave_reduce_sum(lane<dim/128?tmp[lane]:0.f)/dim+eps);
-    #pragma unroll
-    for(int k=0;k<4;k++){
-        int j=4*i+k;
-        row[j]=out[base+j]=x[base+j]*inv*w[base+j];
-    }
+    const float4 wv=reinterpret_cast<const float4*>(w+base)[i];
+    const float4 ov={v.x*inv*wv.x,v.y*inv*wv.y,v.z*inv*wv.z,v.w*inv*wv.w};
+    reinterpret_cast<float4*>(out+base)[i]=ov;
+    reinterpret_cast<float4*>(row)[i]=ov;
     __syncthreads();
     pack_gqa_head(row,packed,blockIdx.x,i,dim);
 }
@@ -435,6 +435,75 @@ extern "C" __global__ void mtp_groups(const float* logits,Choice* out,int vocab)
         }
     }
     if(!tid)out[blockIdx.x]=best;
+}
+
+// Phase 7-B2: Single-pass Top-2 extraction from Draft::step(root) logits (0.0 ms extra draft cost).
+__device__ static __forceinline__ void top2_insert(Choice& b1, Choice& b2, Choice c) {
+    if (c.id < 0) return;
+    if (c.id == b1.id || c.id == b2.id) return;
+    if (b1.id < 0 || c.value > b1.value || (c.value == b1.value && c.id < b1.id)) {
+        b2 = b1; b1 = c;
+    } else if (b2.id < 0 || c.value > b2.value || (c.value == b2.value && c.id < b2.id)) {
+        b2 = c;
+    }
+}
+extern "C" __global__ __launch_bounds__(256) void mtp_top2_groups(
+        const float* __restrict__ logits, Choice* __restrict__ out, int vocab) {
+    __shared__ Choice p1[8], p2[8];
+    int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    Choice b1{-INFINITY, -1}, b2{-INFINITY, -1};
+    for (int i = blockIdx.x * 256 + tid; i < vocab; i += gridDim.x * 256) {
+        float v = logits[i];
+        if (!isfinite(v)) { b1 = {INFINITY, vocab}; b2 = {INFINITY, vocab}; break; }
+        top2_insert(b1, b2, Choice{v, i});
+    }
+    for (int stage = 0; stage < 2; ++stage) {
+        if (stage) {
+            if (tid >= 32) return;
+            b1 = lane < 8 ? p1[lane] : Choice{-INFINITY, -1};
+            b2 = lane < 8 ? p2[lane] : Choice{-INFINITY, -1};
+        }
+        #pragma unroll
+        for (int d = 16; d; d >>= 1) {
+            Choice o1{__shfl_xor(b1.value, d, 32), __shfl_xor(b1.id, d, 32)};
+            Choice o2{__shfl_xor(b2.value, d, 32), __shfl_xor(b2.id, d, 32)};
+            top2_insert(b1, b2, o1);
+            top2_insert(b1, b2, o2);
+        }
+        if (stage == 0) {
+            if (!lane) { p1[warp] = b1; p2[warp] = b2; }
+            __syncthreads();
+        }
+    }
+    if (!tid) { out[2 * blockIdx.x] = b1; out[2 * blockIdx.x + 1] = b2; }
+}
+extern "C" __global__ __launch_bounds__(256) void qwen_vocab_top2(
+        const Choice* __restrict__ groups, int group_count, int* __restrict__ out_ids) {
+    __shared__ Choice p1[8], p2[8];
+    int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    Choice b1{-INFINITY, -1}, b2{-INFINITY, -1};
+    for (int i = tid; i < 2 * group_count; i += 256) {
+        top2_insert(b1, b2, groups[i]);
+    }
+    for (int stage = 0; stage < 2; ++stage) {
+        if (stage) {
+            if (tid >= 32) return;
+            b1 = lane < 8 ? p1[lane] : Choice{-INFINITY, -1};
+            b2 = lane < 8 ? p2[lane] : Choice{-INFINITY, -1};
+        }
+        #pragma unroll
+        for (int d = 16; d; d >>= 1) {
+            Choice o1{__shfl_xor(b1.value, d, 32), __shfl_xor(b1.id, d, 32)};
+            Choice o2{__shfl_xor(b2.value, d, 32), __shfl_xor(b2.id, d, 32)};
+            top2_insert(b1, b2, o1);
+            top2_insert(b1, b2, o2);
+        }
+        if (stage == 0) {
+            if (!lane) { p1[warp] = b1; p2[warp] = b2; }
+            __syncthreads();
+        }
+    }
+    if (!tid) { out_ids[0] = b1.id; out_ids[1] = b2.id; }
 }
 #endif
 

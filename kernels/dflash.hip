@@ -921,3 +921,233 @@ extern "C" __global__ void draft_attention_fast2(const float* __restrict__ q,
             make_float2((p0.x + p1.x) + (p2.x + p3.x), (p0.y + p1.y) + (p2.y + p3.y));
     }
 }
+
+// Phase 8-B: Q4_K (fmt=12) and Q6_K (fmt=14) draft GEMM + lattice kernels for 240 MB Q4_K_M / Q6_K DFlash 2 drafters.
+__device__ static __forceinline__ float df_load_f16_u8(const unsigned char* p) {
+    unsigned short h = (unsigned short)p[0] | ((unsigned short)p[1] << 8);
+    return __half2float(*reinterpret_cast<const __half*>(&h));
+}
+
+__device__ static __forceinline__ void df_q4k_scale_min(const unsigned char* sc, int g, int& scale, int& mn) {
+    if (g < 4) {
+        scale = sc[g] & 63;
+        mn = sc[g + 4] & 63;
+    } else {
+        scale = (sc[g + 4] & 0x0f) | ((sc[g - 4] >> 6) << 4);
+        mn = (sc[g + 4] >> 4) | ((sc[g] >> 6) << 4);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128) void draft_q4k_fast(
+        const unsigned char* __restrict__ weights, const float* __restrict__ input,
+        float* __restrict__ out, int k, int n, int m) {
+    const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (row >= n) return;
+    const int t0 = blockIdx.y * 8;
+    const int cnt = min(8, m - t0);
+    if (cnt <= 0) return;
+    const int lane = threadIdx.x & 31;
+    const int pair = lane >> 3;  // 0..3 (each pair = 64 elements: 32 low + 32 high)
+    const int sub = lane & 7;    // 0..7 (4 elements per sub)
+    const int blocks = k >> 8;
+    const unsigned char* wr = weights + (size_t)row * blocks * 144;
+    float acc[8];
+    #pragma unroll
+    for (int t = 0; t < 8; ++t) acc[t] = 0.f;
+    for (int b = 0; b < blocks; ++b) {
+        const unsigned char* blk = wr + (size_t)b * 144;
+        const float d = df_load_f16_u8(blk);
+        const float dmin = df_load_f16_u8(blk + 2);
+        const unsigned char* sc = blk + 4;
+        int sc0, m0, sc1, m1;
+        df_q4k_scale_min(sc, 2 * pair, sc0, m0);
+        df_q4k_scale_min(sc, 2 * pair + 1, sc1, m1);
+        const float ds0 = d * (float)sc0, dm0 = dmin * (float)m0;
+        const float ds1 = d * (float)sc1, dm1 = dmin * (float)m1;
+        const unsigned char* qp = blk + 16 + pair * 32 + sub * 4;
+        const unsigned char q0 = qp[0], q1 = qp[1], q2 = qp[2], q3 = qp[3];
+        const float lo0 = (float)(q0 & 15), lo1 = (float)(q1 & 15), lo2 = (float)(q2 & 15), lo3 = (float)(q3 & 15);
+        const float hi0 = (float)(q0 >> 4), hi1 = (float)(q1 >> 4), hi2 = (float)(q2 >> 4), hi3 = (float)(q3 >> 4);
+        const int base0 = b * 256 + pair * 64 + sub * 4;
+        const int base1 = base0 + 32;
+        for (int t = 0; t < cnt; ++t) {
+            const float* xt = input + (size_t)(t0 + t) * k;
+            const float4 x0 = *reinterpret_cast<const float4*>(xt + base0);
+            const float4 x1 = *reinterpret_cast<const float4*>(xt + base1);
+            const float dot0 = lo0 * x0.x + lo1 * x0.y + lo2 * x0.z + lo3 * x0.w;
+            const float sum0 = x0.x + x0.y + x0.z + x0.w;
+            const float dot1 = hi0 * x1.x + hi1 * x1.y + hi2 * x1.z + hi3 * x1.w;
+            const float sum1 = x1.x + x1.y + x1.z + x1.w;
+            acc[t] += (ds0 * dot0 - dm0 * sum0) + (ds1 * dot1 - dm1 * sum1);
+        }
+    }
+    for (int t = 0; t < cnt; ++t) {
+        float v = acc[t];
+        #pragma unroll
+        for (int s = 16; s; s >>= 1) v += __shfl_down(v, s, 32);
+        if (lane == 0) out[(size_t)(t0 + t) * n + row] = v;
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128) void draft_q6k_fast(
+        const unsigned char* __restrict__ weights, const float* __restrict__ input,
+        float* __restrict__ out, int k, int n, int m) {
+    const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (row >= n) return;
+    const int t0 = blockIdx.y * 8;
+    const int cnt = min(8, m - t0);
+    if (cnt <= 0) return;
+    const int l = threadIdx.x & 31;
+    const int is = l >> 4;
+    const int blocks = k >> 8;
+    const unsigned char* wr = weights + (size_t)row * blocks * 210;
+    float acc[8];
+    #pragma unroll
+    for (int t = 0; t < 8; ++t) acc[t] = 0.f;
+    for (int b = 0; b < blocks; ++b) {
+        const unsigned char* blk = wr + (size_t)b * 210;
+        const float d = df_load_f16_u8(blk + 208);
+        #pragma unroll
+        for (int nh = 0; nh < 2; ++nh) {
+            const unsigned char* ql = blk + 64 * nh;
+            const unsigned char* qh = blk + 128 + 32 * nh;
+            const signed char* sc = reinterpret_cast<const signed char*>(blk + 192 + 8 * nh);
+            const unsigned char ql0 = ql[l], ql1 = ql[l + 32], qhv = qh[l];
+            const float w1 = d * (float)sc[is + 0] * (float)((int)((ql0 & 15) | (((qhv >> 0) & 3) << 4)) - 32);
+            const float w2 = d * (float)sc[is + 2] * (float)((int)((ql1 & 15) | (((qhv >> 2) & 3) << 4)) - 32);
+            const float w3 = d * (float)sc[is + 4] * (float)((int)((ql0 >> 4) | (((qhv >> 4) & 3) << 4)) - 32);
+            const float w4 = d * (float)sc[is + 6] * (float)((int)((ql1 >> 4) | (((qhv >> 6) & 3) << 4)) - 32);
+            const int base = b * 256 + nh * 128 + l;
+            for (int t = 0; t < cnt; ++t) {
+                const float* xt = input + (size_t)(t0 + t) * k + base;
+                acc[t] = fmaf(w1, xt[0], fmaf(w2, xt[32], fmaf(w3, xt[64], fmaf(w4, xt[96], acc[t]))));
+            }
+        }
+    }
+    for (int t = 0; t < cnt; ++t) {
+        float v = acc[t];
+        #pragma unroll
+        for (int s = 16; s; s >>= 1) v += __shfl_down(v, s, 32);
+        if (l == 0) out[(size_t)(t0 + t) * n + row] = v;
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128) void draft_gate_up_silu_q4k_m8(
+        const unsigned char* __restrict__ w_gate, const unsigned char* __restrict__ w_up,
+        const float* __restrict__ input, float* __restrict__ out, int k, int n) {
+    const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (row >= n) return;
+    const int lane = threadIdx.x & 31;
+    const int pair = lane >> 3;
+    const int sub = lane & 7;
+    const int blocks = k >> 8;
+    const unsigned char* wg = w_gate + (size_t)row * blocks * 144;
+    const unsigned char* wu = w_up + (size_t)row * blocks * 144;
+    float ag[8], au[8];
+    #pragma unroll
+    for (int t = 0; t < 8; ++t) { ag[t] = 0.f; au[t] = 0.f; }
+    for (int b = 0; b < blocks; ++b) {
+        const unsigned char* bg = wg + (size_t)b * 144;
+        const unsigned char* bu = wu + (size_t)b * 144;
+        const float dg = df_load_f16_u8(bg), dming = df_load_f16_u8(bg + 2);
+        const float du = df_load_f16_u8(bu), dminu = df_load_f16_u8(bu + 2);
+        int gsc0, gm0, gsc1, gm1, usc0, um0, usc1, um1;
+        df_q4k_scale_min(bg + 4, 2 * pair, gsc0, gm0);
+        df_q4k_scale_min(bg + 4, 2 * pair + 1, gsc1, gm1);
+        df_q4k_scale_min(bu + 4, 2 * pair, usc0, um0);
+        df_q4k_scale_min(bu + 4, 2 * pair + 1, usc1, um1);
+        const float gds0 = dg * (float)gsc0, gdm0 = dming * (float)gm0;
+        const float gds1 = dg * (float)gsc1, gdm1 = dming * (float)gm1;
+        const float uds0 = du * (float)usc0, udm0 = dminu * (float)um0;
+        const float uds1 = du * (float)usc1, udm1 = dminu * (float)um1;
+        const unsigned char* qgp = bg + 16 + pair * 32 + sub * 4;
+        const unsigned char* qup = bu + 16 + pair * 32 + sub * 4;
+        const float glo0 = (float)(qgp[0] & 15), glo1 = (float)(qgp[1] & 15), glo2 = (float)(qgp[2] & 15), glo3 = (float)(qgp[3] & 15);
+        const float ghi0 = (float)(qgp[0] >> 4), ghi1 = (float)(qgp[1] >> 4), ghi2 = (float)(qgp[2] >> 4), ghi3 = (float)(qgp[3] >> 4);
+        const float ulo0 = (float)(qup[0] & 15), ulo1 = (float)(qup[1] & 15), ulo2 = (float)(qup[2] & 15), ulo3 = (float)(qup[3] & 15);
+        const float uhi0 = (float)(qup[0] >> 4), uhi1 = (float)(qup[1] >> 4), uhi2 = (float)(qup[2] >> 4), uhi3 = (float)(qup[3] >> 4);
+        const int base0 = b * 256 + pair * 64 + sub * 4;
+        const int base1 = base0 + 32;
+        #pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            const float* xt = input + (size_t)t * k;
+            const float4 x0 = *reinterpret_cast<const float4*>(xt + base0);
+            const float4 x1 = *reinterpret_cast<const float4*>(xt + base1);
+            const float s0 = x0.x + x0.y + x0.z + x0.w;
+            const float s1 = x1.x + x1.y + x1.z + x1.w;
+            ag[t] += (gds0 * (glo0 * x0.x + glo1 * x0.y + glo2 * x0.z + glo3 * x0.w) - gdm0 * s0)
+                   + (gds1 * (ghi0 * x1.x + ghi1 * x1.y + ghi2 * x1.z + ghi3 * x1.w) - gdm1 * s1);
+            au[t] += (uds0 * (ulo0 * x0.x + ulo1 * x0.y + ulo2 * x0.z + ulo3 * x0.w) - udm0 * s0)
+                   + (uds1 * (uhi0 * x1.x + uhi1 * x1.y + uhi2 * x1.z + uhi3 * x1.w) - udm1 * s1);
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < 8; ++t) {
+        float vg = ag[t], vu = au[t];
+        #pragma unroll
+        for (int s = 16; s; s >>= 1) {
+            vg += __shfl_down(vg, s, 32);
+            vu += __shfl_down(vu, s, 32);
+        }
+        if (lane == 0) out[(size_t)t * n + row] = (vg / (1.f + expf(-vg))) * vu;
+    }
+}
+
+__device__ static __forceinline__ float df_q4k_value(const unsigned char* w, int rank, int row, int r) {
+    const int blk_idx = r >> 8;
+    const int in_blk = r & 255;
+    const unsigned char* blk = w + ((size_t)row * (rank >> 8) + blk_idx) * 144;
+    const float d = df_load_f16_u8(blk);
+    const float dmin = df_load_f16_u8(blk + 2);
+    const int pair = in_blk >> 6;
+    const int half_in = (in_blk >> 5) & 1;
+    const int idx = in_blk & 31;
+    int sc, mn;
+    df_q4k_scale_min(blk + 4, 2 * pair + half_in, sc, mn);
+    const unsigned char qb = blk[16 + pair * 32 + idx];
+    const int q = half_in ? (qb >> 4) : (qb & 15);
+    return d * (float)sc * (float)q - dmin * (float)mn;
+}
+
+__device__ static __forceinline__ float df_q6k_value(const unsigned char* w, int rank, int row, int r) {
+    const int blk_idx = r >> 8;
+    const int in_blk = r & 255;
+    const unsigned char* blk = w + ((size_t)row * (rank >> 8) + blk_idx) * 210;
+    const float d = df_load_f16_u8(blk + 208);
+    const int nh = in_blk >> 7;
+    const int rem = in_blk & 127;
+    const int quad = rem >> 5;
+    const int l = rem & 31;
+    const int is = l >> 4;
+    const unsigned char* ql = blk + 64 * nh;
+    const unsigned char* qh = blk + 128 + 32 * nh;
+    const signed char* sc = reinterpret_cast<const signed char*>(blk + 192 + 8 * nh);
+    const unsigned char qlv = ql[l + ((quad & 1) ? 32 : 0)];
+    const int lo = (quad >= 2) ? (qlv >> 4) : (qlv & 15);
+    const int hi = (qh[l] >> (2 * quad)) & 3;
+    return d * (float)sc[is + 2 * quad] * (float)((lo | (hi << 4)) - 32);
+}
+
+extern "C" __global__ void draft_lattice_param_fmt(
+        const float* logits, const int* ids, const float* gate,
+        const unsigned char* prev, const unsigned char* next, float* lattice,
+        int vocab, int rank, int k, const int* d_params, float cap, int prev_fmt, int next_fmt) {
+    int t = blockIdx.y + 1, pair = blockIdx.x * blockDim.x + threadIdx.x;
+    if (pair >= k * k) return;
+    int i = pair / k, j = pair % k;
+    int anchor = d_params[0];
+    int prior = t == 1 ? anchor : ids[(t - 1) * k + i];
+    int id = ids[t * k + j];
+    float sum = 0.f;
+    for (int r = 0; r < rank; ++r) {
+        float pv = (prev_fmt == 12) ? df_q4k_value(prev, rank, prior, r)
+                 : (prev_fmt == 14) ? df_q6k_value(prev, rank, prior, r)
+                 : q8_value(prev, rank, prior, r);
+        float nv = (next_fmt == 12) ? df_q4k_value(next, rank, id, r)
+                 : (next_fmt == 14) ? df_q6k_value(next, rank, id, r)
+                 : q8_value(next, rank, id, r);
+        sum = fmaf(nv, gate[t * rank + r] * pv, sum);
+    }
+    float score = sum + logits[t * vocab + id];
+    lattice[(t - 1) * k * k + pair] = cap > 0.f ? cap * tanhf(score / cap) : score;
+}

@@ -1,81 +1,54 @@
-# OmegaHIP v0.1.4 for Windows x64
+# OmegaHIP v0.1.5 for Windows x64
 
-**Muse Glimmer 1.5 30B now runs locally on Windows Radeon.** Start with one text model. Add its DFlash 2 draft when you want faster generation. The built-in chat and the OpenAI-compatible API use the same model files.
+**Major Qwen4-35B-A3B acceleration and full Open WebUI compatibility on Windows Radeon.** This release brings lossless **DFlash 2** block-diffusion speculative decoding (up to **464.5 token/s** greedy and **381.0 token/s** at positive temperature), **+55% faster bit-exact Standard prefill** and up to **4,682 token/s Fast prefill**, Unsloth 4-bit quantization support (`UD-Q4_K_M`, `UD-Q4_K_S`, `UD-IQ4_NL`), and multi-conversation Host RAM prefix caching with zero extra GPU VRAM.
 
-| To use | Place in `models/` |
-|---|---|
-| Text chat | `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` |
-| DFlash 2 | Add `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` next to the base |
+## Qwen4-35B-A3B · DFlash 2 speculative decoding
 
-Rescan models or restart the router. The server pairs the draft when the memory budget allows. Check `omega-hip.exe doctor --report` for `Muse Glimmer 1.5` and `Q4_K / paired`. Pairing shows file discovery. The active setting depends on available VRAM.
+Place an optional DFlash 2 draft (`Qwen4-35B-A3B-DFlash2-Q8_0.gguf`, 411 MiB, fastest; or `Q4_K_M` / `Q6_K`, 240–340 MiB, saves more VRAM) beside the Qwen4 shards in `models/`. The router pairs it automatically and replaces built-in MTP (reducing dedicated VRAM).
 
-Use `/v1/chat/completions` for JSON or SSE, parallel function calls and follow-up turns. The client executes the functions. Muse accepts `reasoning_effort` values `low`, `medium`, `high` and `xhigh`. Text input only. No `mmproj` file is needed.
+| Task (`UD-IQ4_XS` + `DFlash2 Q8_0`, RX 7900 XTX) | Single-token (M1) | Built-in MTP | DFlash 2 | Verification |
+|---|---:|---:|---:|---|
+| Number sequence (`temp=0`) | 147.7 tok/s | 293.6 tok/s | **464.5 tok/s** | 100% SHA-256 match vs M1 |
+| Code edit (`temp=0`) | 146.3 tok/s | 275.0 tok/s | **403.9 tok/s** | 100% SHA-256 match vs M1 |
+| Code edit (`temp=0.7, top_p=0.95`) | 136.5 tok/s | — | **381.0 tok/s** | Exact speculative sampling (0-TVD) |
+| Code generation (`temp=0.7, top_p=0.95`) | 137.2 tok/s | — | **214.2 tok/s** | Exact speculative sampling (0-TVD) |
+| General prose 512 (`temp=0.7, top_p=0.95`) | 137.9 tok/s | — | **184.0 tok/s** | Exact speculative sampling (0-TVD) |
 
-## Switch between Standard and Fast in chat
+Without a draft file, Qwen4's built-in MTP + 4-gram Prompt Lookup reaches **243.5 tok/s** on code generation and **201.7 tok/s** on 1,023-token continuous generation (with automatic backoff re-probe), while 128K-context decode (`UD-IQ3_XXS`, 118,865 prompt tokens) reaches **161.1 tok/s**.
 
-| Change | How it works |
-|---|---|
-| Prompt processing | Select Muse or Qwen4 on supported hardware. Click the button next to **Thinking** to switch between **Standard** (default) and **Fast**. The model reloads automatically. |
-| Per-model settings | The browser saves the choice by model ID, including separate settings for Qwen4 UD-IQ3_XXS and UD-IQ4_XS. |
-| Active mode | Fast turns the button mint green and adds a **Fast prefill** badge. The built-in benchmark records the mode used for the run. |
-| Model picker | Memory warnings remain visible without a Recommended label. **DFlash 2 paired** indicates draft detection. **Built-in MTP supported** shows Qwen4’s capability. |
+## Qwen4-35B-A3B · Long-context Prefill (0 external BLAS DLLs)
 
-Fast targets long prompts. Rounding differences can change the answer.
+| Mode & Model (RX 7900 XTX 24 GiB) | 4K Prefill | 32K Prefill | Notes |
+|---|---:|---:|---|
+| **Standard (default, bit-exact)** · `UD-IQ4_XS` | **1,870.1 tok/s** | **1,771.0 tok/s** | Full-vocab FP32 `max_abs = 0.0` (1,986,560 elems) |
+| **Standard (default, bit-exact)** · `UD-IQ3_XXS` | **2,089.2 tok/s** | **1,917.6 tok/s** | 100% bit-exact |
+| **Fast (`QWEN4_PREFILL_FAST_WMMA=1`)** · `UD-IQ4_XS` (`w=512`) | **4,303.0 tok/s** | **4,195.7 tok/s** | 0 B extra VRAM; HTTP 32K Needle E2E **6.426 s** |
+| **Fast (`QWEN4_PREFILL_FAST_WMMA=1`)** · `UD-IQ4_XS` (`w=1024`) | **4,682.0 tok/s** | **4,572.9 tok/s** | Auto-enabled when VRAM allows; 32K Needle E2E **5.784 s** |
+| **Fast (`QWEN4_PREFILL_FAST_WMMA=1`)** · `UD-IQ3_XXS` (`w=1024`) | — | **4,310.1 tok/s** | 18.60 GiB peak VRAM |
 
-## Muse generation speed
+Standard precision remains the default. Switch between Standard and Fast per model directly from the chat UI button next to **Thinking**.
 
-| Task | Generated tokens | Decode (token/s) | Time to finish |
-|---|---:|---:|---:|
-| Code | 255 | **119.56** | 2.35 s |
-| English | 255 | 61.75 | 4.24 s |
-| Japanese | 255 | 48.82 | 5.34 s |
-| Number sequence | 247 | 319.80 | 0.85 s |
+## Open WebUI & Agent API compatibility
 
-Windows x64 · RX 7900 XTX (24 GiB) · Muse Glimmer 1.5 30B INT4-Q4_K · DFlash 2 · default settings. Two HTTP runs averaged per task. Predictable sequences benefit most from speculative decoding. Use the language rows to gauge chat speed.
+- **Multi-conversation Host RAM Prefix Pool** (`QWEN4_PREFIX_SLOTS=4`, 2 GiB RAM budget, **0 B extra GPU VRAM**): Parks live KV, recurrent states, and DFlash 2 KV ring to system RAM during background requests (such as Open WebUI title generation). In one test, resuming the conversation cut prompt processing from **1,405.6 to 159.5 ms**. A separate DFlash 2 test reached **362.8 tok/s** with the same reply as M1.
+- **Extended sampling**: `top_k`, `min_p`, `presence_penalty`, `frequency_penalty`, `repeat_penalty`, and reproducible `seed`.
+- **Structured output**: `response_format` (`json_object` and `json_schema`).
+- **Qwen4 Tool Calling & Chat API**: `tool_choice: "required"` and named function forcing, OpenAI multi-part text `content` arrays, Qwen4 `reasoning_effort`, and router `GET /health`.
+- **Additional Qwen4 4-bit quantizations**: `UD-Q4_K_M`, `UD-Q4_K_S`, and `UD-IQ4_NL` with automatic `batch128` VRAM fallback on 24 GiB cards (close other GPU apps when using `UD-Q4_K_M` on 24 GiB Windows).
 
-## Reading a long document
+## Stability & Safety Hardening
 
-| Muse prefill mode | Prefill (token/s) | Decode (token/s) | Time to finish |
-|---|---:|---:|---:|
-| Standard | 679.0 | 62.73 | 13.25 s |
-| Fast (FP16) · `MUSE_WMMA=1` | **898.2** | 61.81 | **10.45 s** |
-
-For 7,733 input and 127 generated tokens, both modes retrieved the requested value. FP16 reduced end-to-end time by **2.80 s** in this task. Click **Fast** again in chat to return to **Standard**.
-
-## Returning to a conversation
-
-Muse keeps up to four conversation prefixes by default, with a 2 GiB system RAM budget. We switched to a different conversation, then returned to the first one.
-
-| Muse history | Reused tokens | Prompt processing | Time to finish |
-|---|---:|---:|---:|
-| One slot | 31 | 1.684 s | 2.586 s |
-| Four slots (default) | 962 | 0.117 s | **1.078 s** |
-
-We also rechecked Qwen4-35B-A3B UD-IQ4_XS on the same development build `B8484E1E`. With standard precision and a 32K context, it read 30,294 tokens at **1,128.2 token/s** and retrieved the requested value using 21.42 GiB of dedicated VRAM. These were individual checks.
-
-## Qwen and Inkling input processing
-
-Selected projections now use INT8 WMMA on the RX 7900 XTX. The table shows **prefill in token/s at default settings**, including the cases that slowed down.
-
-| Model | Input tokens | Before | After |
-|---|---:|---:|---:|
-| Qwen3.8-27B UD-Q4_K_M | 128 | 334.25 | **373.30** |
-| Qwen3.8-27B UD-Q4_K_M | 1,219 | 709.05 | 709.75 |
-| Qwen3.5-27B Q3_K_M | 128 | 242.35 | 236.40 |
-| Qwen3.5-27B Q3_K_M | 1,219 | 867.75 | 864.65 |
-| Qwen3.5-9B Q4_K_M | 1,219 | 1,357.75 | **1,432.95** |
-| Inkling 2 Mini UD-Q4_K_M + DFlash 2 | 1,440 | 904.10 | **933.73** |
-
-On 27B models the large-matrix path still handles most long inputs. Q3_K_M took 13 ms longer at 128 tokens and 5 ms longer at 1,219. Qwen output hashes matched across the rows above. The Inkling long answer changed and matched the reference with WMMA off.
-
-These are development measurements on the same GPU. The Muse speed tables used build `4F77894A`. The other rows compare `4F77894A` and `6AF84656` in ABBA order, with two runs per build. They are not a comparison between published ZIPs.
+- Restored DFlash 2 history when switching conversations and reset the draft position on checkpoint rewind.
+- Added pre-load tensor shape and quantization block alignment validation across all 81 DFlash 2 tensors.
+- Unified VRAM budget calculations for `width=1024` and DFlash 2, and blocked incompatible `QWEN4_REPACK=1` + DFlash 2 combinations before GPU execution.
+- Verified 5-ISA 690/690 prebuilt code objects (0 RDNA4 WMMA instructions, 0 VGPR spills), Rust unit and integration tests passed, and 0 B residual GPU VRAM after exit.
 
 ## Install or upgrade
 
-1. Download `omega-hip-v0.1.4-windows-x64.zip` and its `.sha256` file from the same release. In that folder, run the following PowerShell command. Continue only if it returns `True`.
+1. Download `omega-hip-v0.1.5-windows-x64.zip` and its `.sha256` file from the same release. In that folder, run the following PowerShell command. Continue only if it returns `True`.
 
 ~~~powershell
-$z='omega-hip-v0.1.4-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
+$z='omega-hip-v0.1.5-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
 ~~~
 
 2. Extract to a new folder. Keep the previous installation until the new one works. The unsigned app may trigger SmartScreen. Check the source and filename before choosing **More info → Run anyway**. Stop on a threat warning.

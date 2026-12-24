@@ -1,0 +1,717 @@
+//! Qwen4-35B-A3B DFlash 2 block-diffusion drafter (`block_size=8`, 5 layers).
+//! Zero-copy shares target `token_embd.weight` (`Q5_K`/`IQ4_NL`) and `output.weight` (`Q6_K`),
+//! reuses the compiled `dflash` HIP module (`draft_qkv_tiled_m8`, `draft_gate_up_silu_tiled_m8`,
+//! `draft_attention_fast2`, `draft_lattice_param`, `draft_walk`) and target verifier `qwen4-mtp` ops.
+
+use super::{batch, mtp, DeviceBuffer, LoadedModule, Matrix, Ptr, QwenHip, Result};
+use crate::gguf::Model;
+use crate::qwen35::hip_ctx::CapturedGraph;
+use std::{
+    collections::BTreeMap,
+    ffi::{c_void, CString},
+    path::Path,
+};
+
+macro_rules! launch {
+    ($hip:expr, $func:expr, $grid:expr, $block:expr, $shared:expr; $($arg:expr),* $(,)?) => {{
+        let mut args: [*mut c_void; _] = [$(&mut { $arg } as *mut _ as *mut c_void),*];
+        unsafe { $hip.launch($func, $grid, ($block, 1, 1), $shared, $hip.stream, &mut args)?; }
+    }};
+}
+
+macro_rules! launch_on {
+    ($hip:expr, $stream:expr, $func:expr, $grid:expr, $block:expr, $shared:expr; $($arg:expr),* $(,)?) => {{
+        let mut args: [*mut c_void; _] = [$(&mut { $arg } as *mut _ as *mut c_void),*];
+        unsafe { $hip.launch($func, $grid, ($block, 1, 1), $shared, $stream, &mut args)?; }
+    }};
+}
+
+/// Lightweight GPU feature tap sink passed into Qwen4 prefill/verify/scalar forward passes.
+pub(super) struct TapSink<'a> {
+    pub taps: &'a [usize],
+    pub features: Ptr,
+    pub d: usize,
+    pub skip_rows: usize,
+    pub max_rows: usize,
+}
+
+impl TapSink<'_> {
+    #[inline]
+    pub(super) fn record_scalar(&self, hip: &QwenHip, layer_idx: usize, mixed: Ptr) -> Result<()> {
+        if let Some(slot) = self.taps.iter().position(|&t| t == layer_idx) {
+            let bytes = self.d * 4;
+            mtp::copy(hip, self.features.wrapping_byte_add(slot * bytes), mixed, bytes)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(super) fn record_batch(&self, hip: &QwenHip, layer_idx: usize, mixed: Ptr, m: usize) -> Result<()> {
+        if let Some(slot) = self.taps.iter().position(|&t| t == layer_idx) {
+            let bytes = self.d * 4;
+            let row_stride = self.taps.len() * bytes;
+            let start = self.skip_rows.min(m);
+            let count = (m - start).min(self.max_rows);
+            for r in 0..count {
+                let src = mixed.wrapping_byte_add((start + r) * bytes);
+                let dst = self.features.wrapping_byte_add(r * row_stride + slot * bytes);
+                mtp::copy(hip, dst, src, bytes)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct QuantMat {
+    ptr: Ptr,
+    fmt: u32,
+}
+
+struct DraftLayer {
+    attn_norm: Ptr,
+    attn_conv_base: Ptr,
+    attn_conv_proj: QuantMat,
+    attn_q: QuantMat,
+    attn_k: QuantMat,
+    attn_v: QuantMat,
+    attn_q_norm: Ptr,
+    attn_k_norm: Ptr,
+    attn_output: QuantMat,
+    ffn_norm: Ptr,
+    ffn_conv_base: Ptr,
+    ffn_conv_proj: QuantMat,
+    ffn_gate: QuantMat,
+    ffn_up: QuantMat,
+    ffn_down: QuantMat,
+}
+
+pub(super) struct Qwen4Draft {
+    _dflash_mod: LoadedModule,
+    ops: BTreeMap<&'static str, Ptr>,
+    _weights: DeviceBuffer,
+    fc: QuantMat,
+    enc_norm: Ptr,
+    output_norm: Ptr,
+    sel_hidden: QuantMat,
+    sel_prev: QuantMat,
+    sel_next: QuantMat,
+    layers: Vec<DraftLayer>,
+    pub taps: Vec<usize>,
+    pub features: DeviceBuffer,
+    pub features_cap: usize,
+    ring: DeviceBuffer,
+    params_buf: DeviceBuffer,
+    tokens_dev: DeviceBuffer,
+    x: DeviceBuffer,
+    norm: DeviceBuffer,
+    coeff: DeviceBuffer,
+    conv: DeviceBuffer,
+    q: DeviceBuffer,
+    k: DeviceBuffer,
+    v: DeviceBuffer,
+    ctx: DeviceBuffer,
+    tmp: DeviceBuffer,
+    ffn_act: DeviceBuffer,
+    packed: DeviceBuffer,
+    scores: DeviceBuffer,
+    tiles: DeviceBuffer,
+    best: DeviceBuffer,
+    lattice: DeviceBuffer,
+    out_ids: DeviceBuffer,
+    pub block: usize,
+    pub window: usize,
+    pub mask: u32,
+    pub len: usize,
+    width: usize,
+    ff: usize,
+    heads: usize,
+    kv: usize,
+    head_dim: usize,
+    rank: usize,
+    top_k: usize,
+    group: usize,
+    kernel: usize,
+    vocab: usize,
+    eps: f32,
+    rope_base: f32,
+    cap: f32,
+    use_graph: bool,
+    propose_graph: Option<CapturedGraph>,
+}
+
+impl Qwen4Draft {
+    pub(super) fn load(hip: &QwenHip, target: &Model, draft_path: &Path, target_layers: usize, prefill_cap: usize) -> Result<Self> {
+        let m = Model::open_architecture(draft_path, "dflash")?;
+        let get_u = |k: &str| -> Result<usize> {
+            let v = m.meta.get(k).and_then(|x| x.as_u64()).ok_or_else(|| format!("missing {k}"))?;
+            Ok(usize::try_from(v)?)
+        };
+        let get_f = |k: &str, default: f32| -> f32 {
+            m.meta.get(k).and_then(|x| x.as_f64()).map_or(default, |v| v as f32)
+        };
+        let width = get_u("dflash.embedding_length")?;
+        let layers_n = get_u("dflash.block_count")?;
+        let block = get_u("dflash.block_size")?;
+        let window = get_u("dflash.attention.sliding_window")?;
+        let group = get_u("dflash.conv_group_size")?;
+        let kernel = get_u("dflash.conv_kernel_size")?;
+        let rank = get_u("dflash.selector_rank")?;
+        let top_k = get_u("dflash.selector_top_k")?;
+        let mask = u32::try_from(get_u("tokenizer.ggml.mask_token_id")?)?;
+        let heads = get_u("dflash.attention.head_count")?;
+        let kv = get_u("dflash.attention.head_count_kv")?;
+        let head_dim = get_u("dflash.attention.key_length")?;
+        let ff = get_u("dflash.feed_forward_length")?;
+        let eps = get_f("dflash.attention.layer_norm_rms_epsilon", 1e-6);
+        let rope_base = get_f("dflash.rope.freq_base", 10_000_000.0);
+        let cap = get_f("dflash.final_logit_softcapping", 0.0);
+        let vocab = m.vocab_size();
+
+        if vocab == 0 || vocab != target.vocab_size() {
+            return Err(format!("Qwen4 DFlash2 vocab mismatch: draft={vocab} target={}", target.vocab_size()).into());
+        }
+        if block != 8
+            || head_dim != 128
+            || kernel != 2
+            || group == 0
+            || width == 0
+            || width % 128 != 0
+            || width % group != 0
+            || heads == 0
+            || kv == 0
+            || heads % kv != 0
+            || (heads * head_dim) % 128 != 0
+            || ff == 0
+            || ff % 128 != 0
+            || rank == 0
+            || rank % 32 != 0
+            || top_k == 0
+            || top_k > 64
+            || !window.is_power_of_two()
+        {
+            return Err("unsupported Qwen4 DFlash2 geometry (expected block=8, head_dim=128, kernel=2)".into());
+        }
+
+        let tap_shift: i32 = std::env::var("QWEN4_DFLASH_TAP_SHIFT")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let raw_taps = m
+            .meta
+            .get("dflash.target_layers")
+            .and_then(|v| v.as_array())
+            .ok_or("missing dflash.target_layers")?;
+        if raw_taps.is_empty() {
+            return Err("Qwen4 DFlash2 dflash.target_layers is empty".into());
+        }
+        let mut taps = Vec::with_capacity(raw_taps.len());
+        for v in raw_taps {
+            let raw = i32::try_from(v.as_u64().ok_or("invalid target layer")?)?;
+            let shifted = raw + tap_shift;
+            if shifted < 0 || (shifted as usize) >= target_layers {
+                return Err(format!("dflash target layer {shifted} outside 0..{target_layers}").into());
+            }
+            taps.push(shifted as usize);
+        }
+
+        let feat_cols = width * taps.len();
+        let q_dim = heads * head_dim;
+        let kv_dim = kv * head_dim;
+        let nc = 2 * kernel * (width / group);
+
+        // Validate all tensor formats, exact shapes, and quant block alignment BEFORE GPU upload.
+        let check_f32 = |name: &str, expected: &[usize]| -> Result<u64> {
+            let t = m.info(name)?;
+            validate_f32_tensor(name, t.format, &t.dims, expected)?;
+            Ok(t.offset)
+        };
+        let check_qmat = |name: &str, k: usize, n: usize| -> Result<(u64, u32)> {
+            let t = m.info(name)?;
+            validate_quant_matrix(name, t.format, &t.dims, k, n)?;
+            Ok((t.offset, t.format))
+        };
+
+        let fc_meta = check_qmat("fc.weight", feat_cols, width)?;
+        let enc_norm_off = check_f32("enc.output_norm.weight", &[width])?;
+        let output_norm_off = check_f32("output_norm.weight", &[width])?;
+        let sel_hidden_meta = check_qmat("selector_hidden.weight", width, rank)?;
+        let sel_prev_meta = check_qmat("selector_predecessor.weight", rank, vocab)?;
+        let sel_next_meta = check_qmat("selector_successor.weight", rank, vocab)?;
+
+        let mut layer_metas = Vec::with_capacity(layers_n);
+        for i in 0..layers_n {
+            layer_metas.push((
+                check_f32(&format!("blk.{i}.attn_norm.weight"), &[width])?,
+                check_f32(&format!("blk.{i}.attn_conv_base"), &[width, kernel, 2])?,
+                check_qmat(&format!("blk.{i}.attn_conv_proj.weight"), width, nc)?,
+                check_qmat(&format!("blk.{i}.attn_q.weight"), width, q_dim)?,
+                check_qmat(&format!("blk.{i}.attn_k.weight"), width, kv_dim)?,
+                check_qmat(&format!("blk.{i}.attn_v.weight"), width, kv_dim)?,
+                check_f32(&format!("blk.{i}.attn_q_norm.weight"), &[head_dim])?,
+                check_f32(&format!("blk.{i}.attn_k_norm.weight"), &[head_dim])?,
+                check_qmat(&format!("blk.{i}.attn_output.weight"), q_dim, width)?,
+                check_f32(&format!("blk.{i}.ffn_norm.weight"), &[width])?,
+                check_f32(&format!("blk.{i}.ffn_conv_base"), &[width, kernel, 2])?,
+                check_qmat(&format!("blk.{i}.ffn_conv_proj.weight"), width, nc)?,
+                check_qmat(&format!("blk.{i}.ffn_gate.weight"), width, ff)?,
+                check_qmat(&format!("blk.{i}.ffn_up.weight"), width, ff)?,
+                check_qmat(&format!("blk.{i}.ffn_down.weight"), ff, width)?,
+            ));
+        }
+
+        let (file, base_off, region) = m.tensor_region_source()?;
+        let weights = hip.upload_file_region(file, base_off, region.len())?;
+
+        let to_ptr = |off: u64| -> Result<Ptr> {
+            let rel = usize::try_from(off.checked_sub(base_off).ok_or("DFlash2 tensor offset before base")?)?;
+            Ok(weights.offset(rel))
+        };
+        let to_qmat = |(off, fmt): (u64, u32)| -> Result<QuantMat> {
+            Ok(QuantMat { ptr: to_ptr(off)?, fmt })
+        };
+
+        let fc = to_qmat(fc_meta)?;
+        let enc_norm = to_ptr(enc_norm_off)?;
+        let output_norm = to_ptr(output_norm_off)?;
+        let sel_hidden = to_qmat(sel_hidden_meta)?;
+        let sel_prev = to_qmat(sel_prev_meta)?;
+        let sel_next = to_qmat(sel_next_meta)?;
+
+        let mut layers = Vec::with_capacity(layers_n);
+        for lm in layer_metas {
+            layers.push(DraftLayer {
+                attn_norm: to_ptr(lm.0)?,
+                attn_conv_base: to_ptr(lm.1)?,
+                attn_conv_proj: to_qmat(lm.2)?,
+                attn_q: to_qmat(lm.3)?,
+                attn_k: to_qmat(lm.4)?,
+                attn_v: to_qmat(lm.5)?,
+                attn_q_norm: to_ptr(lm.6)?,
+                attn_k_norm: to_ptr(lm.7)?,
+                attn_output: to_qmat(lm.8)?,
+                ffn_norm: to_ptr(lm.9)?,
+                ffn_conv_base: to_ptr(lm.10)?,
+                ffn_conv_proj: to_qmat(lm.11)?,
+                ffn_gate: to_qmat(lm.12)?,
+                ffn_up: to_qmat(lm.13)?,
+                ffn_down: to_qmat(lm.14)?,
+            });
+        }
+
+        let dflash_mod = LoadedModule::from_image(&hip.api, crate::hip_core::hip_images!("dflash"))?;
+        let mut ops = BTreeMap::new();
+        for name in [
+            "draft_q8_fast",
+            "draft_q4k_fast",
+            "draft_q6k_fast",
+            "draft_q8_tiled_m8_r1",
+            "draft_q8_tiled_m8_r2",
+            "draft_q8_tiled_m7_r1",
+            "draft_q8_tiled_m7_r2",
+            "draft_qkv_tiled_m8",
+            "draft_gate_up_silu_tiled_m8",
+            "draft_gate_up_silu_q4k_m8",
+            "draft_rms_copy",
+            "draft_conv_residual",
+            "draft_rms_rope",
+            "draft_rope",
+            "draft_store_kv",
+            "draft_attention_fast2",
+            "draft_tile_sort",
+            "draft_merge_parallel",
+            "draft_lattice_param",
+            "draft_lattice_param_fmt",
+            "draft_walk",
+        ] {
+            ops.insert(name, dflash_mod.func(&CString::new(name)?)?);
+        }
+
+        let features_cap = prefill_cap.max(64);
+        let groups = vocab.div_ceil(256);
+        let inject_chunk = 64usize;
+
+        eprintln!(
+            "Qwen4 DFlash2 loaded: layers={layers_n} width={width} block={block} window={window} taps={taps:?} (shift={tap_shift}) weights={:.1} MiB",
+            region.len() as f64 / (1024.0 * 1024.0)
+        );
+
+        Ok(Self {
+            _dflash_mod: dflash_mod,
+            ops,
+            _weights: weights,
+            fc,
+            enc_norm,
+            output_norm,
+            sel_hidden,
+            sel_prev,
+            sel_next,
+            layers,
+            taps,
+            features: hip.alloc(features_cap * feat_cols * 4)?,
+            features_cap,
+            ring: hip.alloc(layers_n * 2 * window * kv_dim * 2)?,
+            params_buf: hip.alloc(8)?,
+            tokens_dev: hip.alloc(block * 4)?,
+            x: hip.alloc(inject_chunk.max(block) * width * 4)?,
+            norm: hip.alloc(block * width * 4)?,
+            coeff: hip.alloc(block * nc * 4)?,
+            conv: hip.alloc(block * width * 4)?,
+            q: hip.alloc(block * q_dim.max(rank) * 4)?,
+            k: hip.alloc(inject_chunk.max(block) * kv_dim * 4)?,
+            v: hip.alloc(inject_chunk.max(block) * kv_dim * 4)?,
+            ctx: hip.alloc(block * q_dim * 4)?,
+            tmp: hip.alloc(block * width * 4)?,
+            ffn_act: hip.alloc(block * ff * 4)?,
+            packed: hip.alloc(block * (width / 32) * 40)?,
+            scores: hip.alloc(block * vocab * 4)?,
+            tiles: hip.alloc(block * groups * top_k * 4)?,
+            best: hip.alloc(block * top_k * 4)?,
+            lattice: hip.alloc((block - 1) * top_k * top_k * 4)?,
+            out_ids: hip.alloc(block * 4)?,
+            block,
+            window,
+            mask,
+            len: 0,
+            width,
+            ff,
+            heads,
+            kv,
+            head_dim,
+            rank,
+            top_k,
+            group,
+            kernel,
+            vocab,
+            eps,
+            rope_base,
+            cap,
+            use_graph: std::env::var("QWEN4_DFLASH_GRAPH").as_deref() != Ok("0"),
+            propose_graph: None,
+        })
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.len = 0;
+    }
+
+    pub(super) fn ring_state(&mut self) -> (&DeviceBuffer, &mut usize) {
+        (&self.ring, &mut self.len)
+    }
+
+    pub(super) fn tap_sink(&self, skip_rows: usize, max_rows: usize) -> TapSink<'_> {
+        TapSink {
+            taps: &self.taps,
+            features: self.features.ptr(),
+            d: self.width,
+            skip_rows,
+            max_rows: max_rows.min(self.features_cap),
+        }
+    }
+
+    fn rings(&self, l: usize) -> [Ptr; 2] {
+        let bytes = self.window * self.kv * self.head_dim * 2;
+        [self.ring.offset(2 * l * bytes), self.ring.offset((2 * l + 1) * bytes)]
+    }
+
+    fn mm_fast(&self, hip: &QwenHip, w: QuantMat, x: Ptr, y: Ptr, k: usize, n: usize, m: usize) -> Result<()> {
+        let op = match w.fmt {
+            12 => "draft_q4k_fast",
+            14 => "draft_q6k_fast",
+            _ => "draft_q8_fast",
+        };
+        launch!(hip, self.ops[op], (n.div_ceil(4) as u32, m.div_ceil(8) as u32, 1), 128, 0;
+            w.ptr, x, y, k as i32, n as i32, m as i32);
+        Ok(())
+    }
+
+    fn mm_tiled_on(&self, hip: &QwenHip, stream: Ptr, w: QuantMat, x: Ptr, y: Ptr, k: usize, n: usize, m: usize) -> Result<()> {
+        if w.fmt != 8 {
+            let op = if w.fmt == 12 { "draft_q4k_fast" } else { "draft_q6k_fast" };
+            launch_on!(hip, stream, self.ops[op], (n.div_ceil(4) as u32, m.div_ceil(8) as u32, 1), 128, 0;
+                w.ptr, x, y, k as i32, n as i32, m as i32);
+            return Ok(());
+        }
+        let (op, rows_per_block) = match (m, n >= 4096) {
+            (8, true) => ("draft_q8_tiled_m8_r2", 16usize),
+            (8, false) => ("draft_q8_tiled_m8_r1", 8usize),
+            (7, true) => ("draft_q8_tiled_m7_r2", 16usize),
+            (7, false) => ("draft_q8_tiled_m7_r1", 8usize),
+            _ => {
+                launch_on!(hip, stream, self.ops["draft_q8_fast"], (n.div_ceil(4) as u32, m.div_ceil(8) as u32, 1), 128, 0;
+                    w.ptr, x, y, k as i32, n as i32, m as i32);
+                return Ok(());
+            }
+        };
+        launch_on!(hip, stream, self.ops[op], (n.div_ceil(rows_per_block) as u32, 1, 1), 256, 0;
+            w.ptr, x, y, k as i32, n as i32);
+        Ok(())
+    }
+
+    /// Injects `count` consecutive tapped rows from `self.features[0..count]` into the draft KV ring.
+    pub(super) fn inject(&mut self, hip: &QwenHip, count: usize) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let w = self.width;
+        let cols = w * self.taps.len();
+        let kv_dim = self.kv * self.head_dim;
+        let f_rms = self.ops["draft_rms_copy"];
+        let f_rope = self.ops["draft_rope"];
+        let f_store = self.ops["draft_store_kv"];
+
+        let mut offset = 0usize;
+        while offset < count {
+            let m = (count - offset).min(64);
+            let src = self.features.offset(offset * cols * 4);
+            self.mm_fast(hip, self.fc, src, self.x.ptr(), cols, w, m)?;
+            launch!(hip, f_rms, (m as u32, 1, 1), 256, 0;
+                self.x.ptr(), self.x.ptr(), self.enc_norm, w as i32, self.eps);
+            for (l, layer) in self.layers.iter().enumerate() {
+                self.mm_fast(hip, layer.attn_k, self.x.ptr(), self.k.ptr(), w, kv_dim, m)?;
+                self.mm_fast(hip, layer.attn_v, self.x.ptr(), self.v.ptr(), w, kv_dim, m)?;
+                launch!(hip, f_rms, ((m * self.kv) as u32, 1, 1), 256, 0;
+                    self.k.ptr(), self.k.ptr(), layer.attn_k_norm, self.head_dim as i32, self.eps);
+                launch!(hip, f_rope, ((m * self.kv) as u32, 1, 1), 128, 0;
+                    self.k.ptr(), self.kv as i32, self.head_dim as i32, (self.len + offset) as i32, self.rope_base);
+                let [hk, hv] = self.rings(l);
+                launch!(hip, f_store, (m as u32, 1, 1), 256, 0;
+                    self.k.ptr(), self.v.ptr(), hk, hv, kv_dim as i32, (self.len + offset) as i32, self.window as i32);
+            }
+            offset += m;
+        }
+        self.len += count;
+        Ok(())
+    }
+
+    fn record_propose(
+        &self,
+        hip: &QwenHip,
+        stream: Ptr,
+        v_batch: &batch::Batch<'_>,
+        embed: Ptr,
+        embed_fmt: u32,
+        output: Matrix,
+    ) -> Result<()> {
+        let m = self.block;
+        let w = self.width;
+        let q_dim = self.heads * self.head_dim;
+        let kv_dim = self.kv * self.head_dim;
+        let nc = 2 * self.kernel * (w / self.group);
+        let qkv_total = q_dim + 2 * kv_dim;
+
+        // 1. Zero-copy target embedding lookup (Q5_K or IQ4_NL)
+        v_batch.dflash_embed_on(stream, embed, embed_fmt, self.tokens_dev.ptr(), self.x.ptr(), w, m)?;
+
+        let f_rms = self.ops["draft_rms_copy"];
+        let f_conv = self.ops["draft_conv_residual"];
+        let f_qkv = self.ops["draft_qkv_tiled_m8"];
+        let f_rms_rope = self.ops["draft_rms_rope"];
+        let f_attn = self.ops["draft_attention_fast2"];
+        let f_gu = self.ops["draft_gate_up_silu_tiled_m8"];
+        let conv_gx = w.div_ceil(256) as u32;
+        let d_params = self.params_buf.ptr();
+
+        // 2. 5-layer DFlash 2 backbone (M=8 LDS-tiled Q8_0)
+        for (l, layer) in self.layers.iter().enumerate() {
+            launch_on!(hip, stream, f_rms, (m as u32, 1, 1), 256, 0;
+                self.x.ptr(), self.norm.ptr(), layer.attn_norm, w as i32, self.eps);
+            self.mm_tiled_on(hip, stream, layer.attn_conv_proj, self.norm.ptr(), self.coeff.ptr(), w, nc, m)?;
+            launch_on!(hip, stream, f_conv, (conv_gx, m as u32, 1), 256, 0;
+                self.norm.ptr(), self.coeff.ptr(), layer.attn_conv_base, self.conv.ptr(),
+                w as i32, self.group as i32, self.kernel as i32, 0i32, 0i32);
+
+            if layer.attn_q.fmt == 8 && layer.attn_k.fmt == 8 && layer.attn_v.fmt == 8 {
+                launch_on!(hip, stream, f_qkv, (qkv_total.div_ceil(16) as u32, 1, 1), 256, 0;
+                    layer.attn_q.ptr, layer.attn_k.ptr, layer.attn_v.ptr, self.conv.ptr(),
+                    self.q.ptr(), self.k.ptr(), self.v.ptr(), w as i32, q_dim as i32, kv_dim as i32);
+            } else {
+                self.mm_tiled_on(hip, stream, layer.attn_q, self.conv.ptr(), self.q.ptr(), w, q_dim, m)?;
+                self.mm_tiled_on(hip, stream, layer.attn_k, self.conv.ptr(), self.k.ptr(), w, kv_dim, m)?;
+                self.mm_tiled_on(hip, stream, layer.attn_v, self.conv.ptr(), self.v.ptr(), w, kv_dim, m)?;
+            }
+            launch_on!(hip, stream, f_rms_rope, ((m * self.heads) as u32, 1, 1), 64, 0;
+                self.q.ptr(), layer.attn_q_norm, self.heads as i32, d_params, self.rope_base, self.eps);
+            launch_on!(hip, stream, f_rms_rope, ((m * self.kv) as u32, 1, 1), 64, 0;
+                self.k.ptr(), layer.attn_k_norm, self.kv as i32, d_params, self.rope_base, self.eps);
+
+            let [hk, hv] = self.rings(l);
+            launch_on!(hip, stream, f_attn, (self.heads as u32, m as u32, 1), 256, ((self.window + m) * 4) as u32;
+                self.q.ptr(), hk, hv, self.k.ptr(), self.v.ptr(), self.ctx.ptr(),
+                self.heads as i32, self.kv as i32, d_params, m as i32, self.window as i32);
+
+            self.mm_tiled_on(hip, stream, layer.attn_output, self.ctx.ptr(), self.tmp.ptr(), q_dim, w, m)?;
+            launch_on!(hip, stream, f_conv, (conv_gx, m as u32, 1), 256, 0;
+                self.tmp.ptr(), self.coeff.ptr(), layer.attn_conv_base, self.x.ptr(),
+                w as i32, self.group as i32, self.kernel as i32, 1i32, 1i32);
+
+            launch_on!(hip, stream, f_rms, (m as u32, 1, 1), 256, 0;
+                self.x.ptr(), self.norm.ptr(), layer.ffn_norm, w as i32, self.eps);
+            self.mm_tiled_on(hip, stream, layer.ffn_conv_proj, self.norm.ptr(), self.coeff.ptr(), w, nc, m)?;
+            launch_on!(hip, stream, f_conv, (conv_gx, m as u32, 1), 256, 0;
+                self.norm.ptr(), self.coeff.ptr(), layer.ffn_conv_base, self.conv.ptr(),
+                w as i32, self.group as i32, self.kernel as i32, 0i32, 0i32);
+            if layer.ffn_gate.fmt == 8 && layer.ffn_up.fmt == 8 {
+                launch_on!(hip, stream, f_gu, (self.ff.div_ceil(8) as u32, 1, 1), 256, 0;
+                    layer.ffn_gate.ptr, layer.ffn_up.ptr, self.conv.ptr(), self.ffn_act.ptr(), w as i32, self.ff as i32);
+            } else if layer.ffn_gate.fmt == 12 && layer.ffn_up.fmt == 12 {
+                launch_on!(hip, stream, self.ops["draft_gate_up_silu_q4k_m8"], (self.ff.div_ceil(4) as u32, 1, 1), 128, 0;
+                    layer.ffn_gate.ptr, layer.ffn_up.ptr, self.conv.ptr(), self.ffn_act.ptr(), w as i32, self.ff as i32);
+            } else {
+                return Err(format!("unsupported DFlash2 FFN gate/up formats ({}, {})", layer.ffn_gate.fmt, layer.ffn_up.fmt).into());
+            }
+            self.mm_tiled_on(hip, stream, layer.ffn_down, self.ffn_act.ptr(), self.tmp.ptr(), self.ff, w, m)?;
+            launch_on!(hip, stream, f_conv, (conv_gx, m as u32, 1), 256, 0;
+                self.tmp.ptr(), self.coeff.ptr(), layer.ffn_conv_base, self.x.ptr(),
+                w as i32, self.group as i32, self.kernel as i32, 1i32, 1i32);
+        }
+
+        // 3. Output norm + shared target lm_head (Q6_K m=7) + low-rank lattice selector
+        let active = m - 1;
+        let groups = self.vocab.div_ceil(256);
+        let x_sub = self.x.offset(w * 4);
+        let scores_sub = self.scores.offset(self.vocab * 4);
+        let q_sub = self.q.offset(self.rank * 4);
+        let tiles_sub = self.tiles.offset(groups * self.top_k * 4);
+        let best_sub = self.best.offset(self.top_k * 4);
+
+        launch_on!(hip, stream, f_rms, (active as u32, 1, 1), 256, 0;
+            x_sub, x_sub, self.output_norm, w as i32, self.eps);
+        v_batch.dflash_vocab_proj_on(stream, output, x_sub, self.packed.ptr(), scores_sub, w, active)?;
+        self.mm_tiled_on(hip, stream, self.sel_hidden, x_sub, q_sub, w, self.rank, active)?;
+
+        launch_on!(hip, stream, self.ops["draft_tile_sort"], (groups as u32, active as u32, 1), 256, 2048;
+            scores_sub, tiles_sub, self.vocab as i32, self.top_k as i32, groups as i32);
+        launch_on!(hip, stream, self.ops["draft_merge_parallel"], (active as u32, 1, 1), 256, (4 * groups) as u32;
+            scores_sub, tiles_sub, best_sub, self.vocab as i32, self.top_k as i32, groups as i32);
+        if self.sel_prev.fmt == 8 && self.sel_next.fmt == 8 {
+            launch_on!(hip, stream, self.ops["draft_lattice_param"], ((self.top_k * self.top_k).div_ceil(128) as u32, active as u32, 1), 128, 0;
+                self.scores.ptr(), self.best.ptr(), self.q.ptr(), self.sel_prev.ptr, self.sel_next.ptr,
+                self.lattice.ptr(), self.vocab as i32, self.rank as i32, self.top_k as i32, d_params, self.cap);
+        } else {
+            launch_on!(hip, stream, self.ops["draft_lattice_param_fmt"], ((self.top_k * self.top_k).div_ceil(128) as u32, active as u32, 1), 128, 0;
+                self.scores.ptr(), self.best.ptr(), self.q.ptr(), self.sel_prev.ptr, self.sel_next.ptr,
+                self.lattice.ptr(), self.vocab as i32, self.rank as i32, self.top_k as i32, d_params, self.cap,
+                self.sel_prev.fmt as i32, self.sel_next.fmt as i32);
+        }
+        launch_on!(hip, stream, self.ops["draft_walk"], (1, 1, 1), 1, 0;
+            self.best.ptr(), self.lattice.ptr(), self.out_ids.ptr(), self.top_k as i32, m as i32);
+        Ok(())
+    }
+
+    /// Proposes `block - 1` (7) speculative tokens starting from `anchor` at `self.len`.
+    pub(super) fn propose(
+        &mut self,
+        hip: &QwenHip,
+        v_batch: &batch::Batch<'_>,
+        embed: Ptr,
+        embed_fmt: u32,
+        output: Matrix,
+        anchor: u32,
+    ) -> Result<Vec<u32>> {
+        let m = self.block;
+        let active = m - 1;
+
+        let mut host_ids = [self.mask; 8];
+        host_ids[0] = anchor;
+        let id_bytes: Vec<u8> = host_ids[..m].iter().flat_map(|t| t.to_le_bytes()).collect();
+        hip.copy_h2d_sync(self.tokens_dev.ptr(), &id_bytes)?;
+
+        let host_params = [anchor as i32, self.len as i32];
+        let param_bytes: Vec<u8> = host_params.iter().flat_map(|v| v.to_le_bytes()).collect();
+        hip.copy_h2d_sync(self.params_buf.ptr(), &param_bytes)?;
+
+        if self.use_graph {
+            if self.propose_graph.is_none() {
+                let g = CapturedGraph::capture(&hip.api, hip.stream, |stream| {
+                    self.record_propose(hip, stream, v_batch, embed, embed_fmt, output)
+                })?;
+                self.propose_graph = Some(g);
+            }
+            self.propose_graph.as_ref().unwrap().launch(hip.stream)?;
+        } else {
+            self.record_propose(hip, hip.stream, v_batch, embed, embed_fmt, output)?;
+        }
+
+        let mut raw = vec![0u8; active * 4];
+        hip.sync()?;
+        hip.copy_d2h_sync(&mut raw, self.out_ids.ptr())?;
+        let mut proposals = Vec::with_capacity(active);
+        for chunk in raw.chunks_exact(4) {
+            let id = i32::from_le_bytes(chunk.try_into().unwrap());
+            if id < 0 || (id as usize) >= self.vocab {
+                return Err(format!("invalid Qwen4 DFlash2 proposal ID {id}").into());
+            }
+            proposals.push(id as u32);
+        }
+        Ok(proposals)
+    }
+}
+
+fn trimmed_dims(dims: &[usize]) -> &[usize] {
+    let mut end = dims.len();
+    while end > 1 && dims[end - 1] == 1 {
+        end -= 1;
+    }
+    &dims[..end]
+}
+
+fn validate_f32_tensor(name: &str, fmt: u32, dims: &[usize], expected: &[usize]) -> Result<()> {
+    if fmt != 0 {
+        return Err(format!("Qwen4 DFlash2 tensor {name} fmt={fmt} (expected F32)").into());
+    }
+    if trimmed_dims(dims) != expected {
+        return Err(format!("Qwen4 DFlash2 tensor {name} dims={dims:?} (expected {expected:?})").into());
+    }
+    Ok(())
+}
+
+fn validate_quant_matrix(name: &str, fmt: u32, dims: &[usize], k: usize, n: usize) -> Result<()> {
+    let block_align = match fmt {
+        8 => 32usize,
+        12 | 14 => 256usize,
+        _ => {
+            return Err(format!(
+                "Qwen4 DFlash2 tensor {name} fmt={fmt} (expected Q8_0/Q4_K/Q6_K)"
+            )
+            .into());
+        }
+    };
+    if trimmed_dims(dims) != [k, n] {
+        return Err(format!(
+            "Qwen4 DFlash2 tensor {name} dims={dims:?} (expected [{k}, {n}])"
+        )
+        .into());
+    }
+    if k == 0 || k % block_align != 0 {
+        return Err(format!(
+            "Qwen4 DFlash2 tensor {name} k={k} not divisible by block size {block_align} for fmt={fmt}"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dflash_tensor_shape_and_block_validation() {
+        assert!(validate_f32_tensor("enc.output_norm.weight", 0, &[2048, 1, 1, 1], &[2048]).is_ok());
+        assert!(validate_f32_tensor("blk.0.attn_conv_base", 0, &[2048, 2, 2, 1], &[2048, 2, 2]).is_ok());
+        assert!(validate_f32_tensor("enc.output_norm.weight", 1, &[2048], &[2048]).is_err());
+        assert!(validate_f32_tensor("enc.output_norm.weight", 0, &[1024], &[2048]).is_err());
+
+        assert!(validate_quant_matrix("fc.weight", 8, &[10240, 2048, 1, 1], 10240, 2048).is_ok());
+        assert!(validate_quant_matrix("fc.weight", 12, &[10240, 2048], 10240, 2048).is_ok());
+        assert!(validate_quant_matrix("selector_predecessor.weight", 14, &[256, 248320], 256, 248320).is_ok());
+        // Reject unsupported format
+        assert!(validate_quant_matrix("fc.weight", 13, &[10240, 2048], 10240, 2048).is_err());
+        // Reject wrong dims
+        assert!(validate_quant_matrix("fc.weight", 8, &[2048, 10240], 10240, 2048).is_err());
+        // Reject unaligned k for Q4_K (requires k % 256 == 0) while Q8_0 allows k % 32 == 0
+        assert!(validate_quant_matrix("selector_predecessor.weight", 8, &[128, 248320], 128, 248320).is_ok());
+        assert!(validate_quant_matrix("selector_predecessor.weight", 12, &[128, 248320], 128, 248320).is_err());
+    }
+}

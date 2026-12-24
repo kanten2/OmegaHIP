@@ -95,9 +95,52 @@ impl Role {
     }
 }
 
+fn deserialize_text_content<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(deserializer)?;
+    if let Some(s) = v.as_str() {
+        return Ok(s.to_owned());
+    }
+    if v.is_null() {
+        return Ok(String::new());
+    }
+    if let Some(parts) = v.as_array() {
+        let mut out = String::new();
+        for part in parts {
+            if let Some(s) = part.as_str() {
+                out.push_str(s);
+            } else if matches!(
+                part.get("type").and_then(serde_json::Value::as_str),
+                Some("text" | "input_text" | "output_text")
+            ) {
+                let text = part
+                    .get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| serde::de::Error::custom("text content part requires a string 'text' field"))?;
+                out.push_str(text);
+            } else {
+                let kind = part
+                    .get("type")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("unknown");
+                return Err(serde::de::Error::custom(format!(
+                    "unsupported content part type '{kind}'; only text content is supported"
+                )));
+            }
+        }
+        return Ok(out);
+    }
+    Err(serde::de::Error::custom(
+        "message content must be a string, null, or array of text parts",
+    ))
+}
+
 #[derive(Deserialize)]
 pub(crate) struct Message {
     pub role: Role,
+    #[serde(default, deserialize_with = "deserialize_text_content")]
     pub content: String,
     #[serde(default)]
     pub reasoning_content: Option<String>,
@@ -287,7 +330,11 @@ impl Vocabulary {
         }
     }
 
-    fn append(
+    pub(super) fn vocab_size(&self) -> usize {
+        self.vocab_size
+    }
+
+    pub(super) fn append(
         &self,
         prompt: &mut Vec<usize>,
         text: &str,
@@ -570,5 +617,38 @@ mod tests {
         );
         // Turn 2 starts with Turn 1's pre-think prefix!
         assert!(s_t2.starts_with(&s_nothink[..split2.unwrap()]));
+    }
+
+    #[test]
+    fn message_deserializes_string_null_and_multipart_text_arrays() {
+        let plain: Message = serde_json::from_value(serde_json::json!({
+            "role": "user",
+            "content": "hello"
+        }))
+        .unwrap();
+        assert_eq!(plain.content, "hello");
+
+        let null_msg: Message = serde_json::from_value(serde_json::json!({
+            "role": "assistant",
+            "content": null
+        }))
+        .unwrap();
+        assert_eq!(null_msg.content, "");
+
+        let multi: Message = serde_json::from_value(serde_json::json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Part 1. "},
+                {"type": "input_text", "text": "Part 2."}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(multi.content, "Part 1. Part 2.");
+
+        let err = serde_json::from_value::<Message>(serde_json::json!({
+            "role": "user",
+            "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]
+        }));
+        assert!(err.is_err());
     }
 }

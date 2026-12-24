@@ -99,25 +99,21 @@ extern "C" __global__ void hc_add_norm_pack(float* x,const float* branch,const f
     __shared__ float tmp[32];
     extern __shared__ float row[];
     const int i=threadIdx.x, lane=i&31, base=blockIdx.x*dim;
-    float4 v;
-    #pragma unroll
-    for(int k=0;k<4;k++){
-        int j=4*i+k;
-        float a=x[base+j]+branch[blockIdx.z*dim+j]*inject[blockIdx.z*gridDim.x+blockIdx.x];
-        x[base+j]=a;
-        reinterpret_cast<float*>(&v)[k]=a;
-    }
+    const float inj=inject[blockIdx.z*gridDim.x+blockIdx.x];
+    const float4 xv=reinterpret_cast<const float4*>(x+base)[i];
+    const float4 bv=reinterpret_cast<const float4*>(branch+blockIdx.z*dim)[i];
+    const float4 v={xv.x+bv.x*inj,xv.y+bv.y*inj,xv.z+bv.z*inj,xv.w+bv.w*inj};
+    reinterpret_cast<float4*>(x+base)[i]=v;
     float s=fmaf(v.x,v.x,v.y*v.y);
     s=fmaf(v.z,v.z,s);
     s=wave_reduce_sum(fmaf(v.w,v.w,s));
     if(!lane) tmp[i/32]=s;
     __syncthreads();
     const float inv=rsqrtf(wave_reduce_sum(lane<dim/128?tmp[lane]:0.f)/dim+eps);
-    #pragma unroll
-    for(int k=0;k<4;k++){
-        int j=4*i+k;
-        row[j]=out[base+j]=x[base+j]*inv*w[base+j];
-    }
+    const float4 wv=reinterpret_cast<const float4*>(w+base)[i];
+    const float4 ov={v.x*inv*wv.x,v.y*inv*wv.y,v.z*inv*wv.z,v.w*inv*wv.w};
+    reinterpret_cast<float4*>(out+base)[i]=ov;
+    reinterpret_cast<float4*>(row)[i]=ov;
     __syncthreads();
     pack_gqa_head(row,packed,blockIdx.x,i,dim);
 }
