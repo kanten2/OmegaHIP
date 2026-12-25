@@ -1,43 +1,111 @@
-# OmegaHIP v0.1.6 · Local chat on AMD Radeon
+**English** · [日本語](README.ja.md) · [简体中文](README.zh-Hans.md) · [繁體中文](README.zh-Hant.md) · [한국어](README.ko.md)<br>
+[Español](README.es.md) · [Português (Brasil)](README.pt-BR.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [English (Australia)](README.en-AU.md)
 
-A Windows x64 Rust/HIP engine with a built-in chat page and an OpenAI-compatible chat API. You can start with one model. No Rust toolchain, Python or environment variables are needed for the packaged app.
+# OmegaHIP
 
-## v0.1.6
+**Chat with local AI models, images and documents on AMD Radeon for Windows.**
 
-Faster Qwen4 DFlash 2, persistent NVMe conversation cache, image and document input, and Open WebUI integration.
+OmegaHIP runs GGUF models on your GPU using native HIP. The built-in chat supports 10 languages. The Windows package needs no Python or ROCm SDK installation.
+
+> **Code generation 276.84 tok/s**　·　**General writing 160.10 tok/s**<br>
+> RX 7900 XTX · Qwen4-35B-A3B UD-IQ4_XS · DFlash 2 Q8_0 · T = 0
+>
+> In a Qwen4 restart test, restoring 25,203 tokens from NVMe let OmegaHIP finish a follow-up answer in **0.416 seconds**.
+
+![Qwen4 reads an uploaded bar chart and identifies the fastest and slowest tasks with their values.](docs/images/v016-chat-en.png)
+
+Actual chat with **Qwen4-35B-A3B UD-IQ3_XXS**. The chat speed indicator measures this reply. The uploaded chart shows a separate text benchmark.
+
+**[Download for Windows x64](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.6)** · [What's new in v0.1.6](release/v1/RELEASE_NOTES.md) · [Agent setup guide](docs/AGENT_SETUP.md) · [Release history](#release-history)
+
+| I want to… | What OmegaHIP offers |
+|---|---|
+| Ask about an image or document | Read screenshots and scanned PDFs, or extract text from Word, Excel and PowerPoint files |
+| Resume a long conversation | Restore cached computations from NVMe to reduce prompt processing when a conversation matches |
+| Write code | Speed up Qwen4 generation with built-in MTP or an optional DFlash 2 draft |
+| Use a familiar client | Connect Open WebUI or an app that uses the OpenAI-compatible chat API |
+
+## Start chatting
+
+You'll need Windows x64, a compatible AMD driver and the Microsoft Visual C++ x64 runtime.
+
+1. **Extract the Windows build.** Download `omega-hip-v0.1.6-windows-x64.zip` and its `.zip.sha256` file above. Verify the checksum below, then extract the ZIP into a new folder.
+2. **Set up the runtime.** In PowerShell in the extracted folder, run `.\omega-hip.exe setup --dry-run`. Review the plan, then run `.\omega-hip.exe setup --apply`.
+3. **Add a model.** Put the base GGUF in `models/`. Qwen4 needs both shards of the same quantization. Add the matching `mmproj` for images and scanned PDFs.
+4. **Open chat.** Double-click `start-webui.bat` and select a model in [local chat](http://127.0.0.1:19488/). If you have no models yet, the page shows where to get one.
+
+<details>
+<summary>Verify the ZIP in PowerShell and check SmartScreen warnings</summary>
+
+## Quick Start (Built-in Web UI)
+
+Download the Windows ZIP and its .zip.sha256 from the [official release](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.6). Before extraction, run this line in PowerShell in the download folder. Continue only if it prints **True** and you trust the source. A checksum alone cannot identify the publisher.
+
+~~~powershell
+$z='omega-hip-v0.1.6-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
+~~~
+
+The executable is unsigned. If SmartScreen warns about an unrecognized app, check the filename and source before choosing **More info → Run anyway**. Stop on errors, a policy block or a malware alert. Keep protection enabled.
+
+</details>
+
+## Choose a model
+
+Start with **Qwen3.5-9B** for lower memory use, or **Qwen4** for code and long conversations. All seven support images with the matching projector. A draft is optional.
+
+| Model | Tested GGUF | Draft options | Vision peak |
+|---|---|---|---:|
+| Qwen3.5-9B | Q4_K_M | — | 5.92 GiB |
+| Qwen3.5-27B | Q3_K_M | — | 13.89 GiB |
+| Muse Glimmer 1.5 30B | INT4-Q4_K | DFlash 2 | 15.65 GiB |
+| Qwen3.8-27B | UD-Q4_K_M | DFlash 2 | 16.42 GiB |
+| Qwen4-35B-A3B | UD-IQ3_XXS | MTP / DFlash 2 | 17.23 GiB |
+| Inkling 2 Mini | UD-Q4_K_M | DFlash 2 | 21.40 GiB |
+| Qwen3.6-35B-A3B | UD-Q4_K_XL | — | 21.42 GiB |
+
+These are **observed VRAM peaks**, not minimum requirements. Vision Bench used a 4,096-token context with speculation off. Longer contexts, other quantizations and drafts can use more. Only the **RX 7900 XTX (24 GiB)** has been tested on hardware. Smaller cards and RDNA4 remain unverified.
+
+## Performance on RX 7900 XTX
+
+![Qwen4 UD-IQ4_XS generates prose at 160.10 and code at 276.84 tok/s. Fast mode processes a 32,768-token prompt at 4,195.74 tok/s.](docs/images/v016-speed-en.png)
+
+| Workload | Result | Conditions |
+|---|---:|---|
+| General writing | **160.10 tok/s** | 511 generated tokens |
+| Code generation | **276.84 tok/s** | 255 generated tokens |
+| Resume a long conversation | **0.358 s** | Qwen4 prompt processing after restart, 25,203 tokens restored from NVMe |
+| Vision Bench 1 | **1,644 / 1,750** | 200 images and 50 documents per model |
+| Model switching | **4.96 s** | v0.1.5 median across 110 directions, 11 configurations |
+
+The first two rows use Qwen4-35B-A3B **UD-IQ4_XS** with DFlash 2 Q8_0 at temperature 0. They measure generation, not prompt processing. The vision check used the v0.1.6 ZIP. Muse ran in 25 groups of 10. The score applies to this fixed set.
 
 Images require a matching projector (`mmproj`). FP16 WMMA on RDNA3 can change OCR and answers. Set `OMEGA_VISION_WMMA=0` before starting to revert the vision path. Text hash comparisons do not cover images.
 
-Selected Ollama endpoints only. Model downloads, creation and deletion are unsupported.
+<details>
+<summary>View model switching times (v0.1.5 · 11 configurations · 110 directions)</summary>
 
-GET `/api/version`, `/api/tags`, `/api/ps` · POST `/api/show`, `/api/chat`, `/api/generate`, `/api/embed`, `/api/embeddings`
+![Range and median load time by destination. Medians span 2.38 to 8.74 seconds.](docs/images/v016-switch-en.png)
 
-Embedding checks cover BGE-small-en-v1.5 F16 in English. Other models and languages need separate validation. `POST /v1/embeddings`
+Each destination was loaded once from each of the other ten configurations. Lines show the range and dots mark the median.
 
-[Verify the ZIP and start chatting](#quick-start-built-in-web-ui) · [Release notes and prefill tables](release/v1/RELEASE_NOTES.md) · [Model switching across 11 configurations (4.96 s median)](#model-switching-in-v015)
+</details>
 
-[日本語](README.ja.md) · [Agent setup checklist](docs/AGENT_SETUP.md) · [Open WebUI](#using-with-open-webui) · [Verify your setup](#verification-commands)
+## Release history
 
-## Choosing a model
+| Version | What changed |
+|---|---|
+| **[v0.1.6](release/v1/RELEASE_NOTES.md)** | Image and document input, persistent NVMe cache and a 10-language chat UI |
+| [v0.1.5](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.5)<br>2026-12-24 | Qwen4 DFlash 2, more 4-bit formats and Open WebUI integration |
+| [v0.1.4](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.4)<br>2026-12-22 | Muse Glimmer 1.5 and a choice of Standard or Fast prompt processing |
+| [v0.1.3](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.3)<br>2026-12-21 | Adaptive MTP and faster long prompts for Qwen4 |
+| [v0.1.2](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.2)<br>2026-12-18 | VRAM checks, setup guidance and tool calling for four Qwen models |
+| [v0.1.1](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.1)<br>2026-12-16 | Separate controls for stopping generation, unloading a model and shutting down |
+| [v0.1.0](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.0)<br>2026-12-15 | Local GGUF chat, automatic model routing and an OpenAI-compatible API |
 
-| What you want | Start with | Setup |
-|---|---|---|
-| New in v0.1.5 · flagship chat, code & long context | **Qwen4-35B-A3B** UD-IQ4_XS (or UD-IQ3_XXS / UD-Q4_K_M) | Both shards of one quantization; optional DFlash 2 |
-| Alternative 30B chat & code | **Muse Glimmer 1.5 30B** INT4-Q4_K | One GGUF, optional DFlash 2 |
-| A smaller memory footprint | Qwen3.5-9B Q4_K_M | 2,048 context, no draft |
+## Guides and technical details
 
-### Qwen4-35B-A3B · Generation & Prefill speed (v0.1.5)
-
-| Task / Mode (UD-IQ4_XS, RX 7900 XTX 24 GiB) | Throughput | Notes |
-|---|---:|---|
-| DFlash 2 (`Q8_0`) · Number sequence / Code edit (`temp=0`) | **464.5 / 403.9 tok/s** | Bit-exact match with single-token baseline |
-| DFlash 2 (`Q8_0`) · Code edit / Code gen (`temp=0.7, top_p=0.95`) | **381.0 / 214.2 tok/s** | Exact speculative sampling (0-TVD) |
-| Built-in MTP (no draft file) · Code / Number sequence (`temp=0`) | **243.5 / 293.6 tok/s** | Bit-exact default path |
-| Long-context 128K decode (`UD-IQ3_XXS`, 118,865 prompt tokens) | **161.1 tok/s** | 128K FP16 KV, exact needle retrieval |
-| Prefill 4K / 32K · Standard (default, bit-exact) | **1,870 / 1,771 tok/s** | `UD-IQ3_XXS` 4K: **2,089 tok/s** |
-| Prefill 4K / 32K · Fast (`QWEN4_PREFILL_FAST_WMMA=1`) | **4,303–4,682 / 4,196–4,573 tok/s** | 32K Needle E2E **5.78–6.43 s** (`w=512` / `w=1024`) |
-
-Windows x64 · RX 7900 XTX (24 GiB) · Qwen4-35B-A3B · 0 external BLAS DLLs. Predictable sequences and edits benefit most from speculative decoding. **Muse Glimmer 1.5 30B** continues to run at **119.56 tok/s** (code) / **319.80 tok/s** (number sequence) with DFlash 2.
+<details>
+<summary>Hardware, memory and model downloads</summary>
 
 ## GPU and memory requirements
 
@@ -50,21 +118,6 @@ Windows x64 · RX 7900 XTX (24 GiB) · Qwen4-35B-A3B · 0 external BLAS DLLs. Pr
 The larger models and benchmarks assume **24 GiB of VRAM**. On cards with **16 GiB or less**, the base model, optional draft and working buffers may exceed available VRAM. For Qwen4, we recommend **64 GiB of system RAM**. Testing used 128 GiB. Treat 32 GiB as a possible minimum only. We have not tested memory pressure at 32 or 64 GiB.
 
 On another GPU or with less than 24 GiB of VRAM, check available memory and DLL compatibility first. Start with the base alone, a short prompt and a small output limit (e.g. 32 tokens). Check the answer and memory use before increasing the limit or adding a draft.
-
-## Quick Start (Built-in Web UI)
-
-Download the Windows ZIP and its .zip.sha256 from the [official release](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.6). Before extraction, run this line in PowerShell in the download folder. Continue only if it prints **True** and you trust the source. A checksum alone cannot identify the publisher.
-
-~~~powershell
-$z='omega-hip-v0.1.6-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
-~~~
-
-The executable is unsigned. If SmartScreen warns about an unrecognized app, check the filename and source before choosing **More info → Run anyway**. Stop on errors, a policy block or a malware alert. Keep protection enabled.
-
-1. **Extract the release.** From the repository’s Releases page, get `omega-hip-v0.1.6-windows-x64.zip` and its `.sha256` sidecar. Compare the ZIP’s SHA-256 before extracting the entire archive into a new writable folder. GitHub’s source archive has no ready-to-run executable. Install a compatible AMD driver and the Microsoft Visual C++ x64 runtime.
-2. **Prepare the DLLs.** Use `omega-hip.exe setup --dry-run` and `omega-hip.exe setup --apply` as described below or follow the manual DLL table.
-3. **Add the base GGUF** to `models/`. For Qwen4, put both shards together. Drafts are optional and go beside the base file. Run `omega-hip.exe doctor` afterwards.
-4. **Double-click `start-webui.bat`.** Select a model at [the local chat page](http://127.0.0.1:19488/), wait for **GPU load complete**, and send a message. If the browser does not open, use the printed Web UI URL. Stop generation in the page. To stop the server, press Ctrl+C in its console and answer Y if prompted.
 
 ### Choose a model and switch prompt processing modes
 
@@ -132,6 +185,11 @@ Set variables before launch and restart after changes. Use `MUSE_DRAFT_GGUF` for
 
 - **Rebuild**: `python -X utf8 tools/build_hip_targets.py --rocm <ROCm> --ggml <ggml-src> --nvfp4 <nvfp4-src> --only muse-glimmer muse-glimmer-wmma` → `--verify` → `cargo build --release --locked`.
 
+</details>
+
+<details>
+<summary>Runtime DLLs, offline setup and diagnostics</summary>
+
 ## Portable runtime setup
 
 From the extracted folder run `omega-hip.exe setup --dry-run`. Check the listed files, then run `omega-hip.exe setup --apply` and type `yes` to approve. Use a trusted local folder. Run `omega-hip.exe doctor` after adding your models. A port warning is normal if that server is already running.
@@ -168,6 +226,54 @@ Start a server, select an ID from its list and click **Run benchmark**. Alternat
 
 Protocol count-v1 uses a four-token warm-up limit and a fixed temperature-zero request capped at 64–128 tokens. Startup describes the resident worker. TTFT ends at the first nonempty text delta. E2E covers the measured stream inside the server and excludes loading and warm-up. Compare cache_n, generated and decode_tokens separately. Peak VRAM samples worker dedicated memory about every 100 ms. Unavailable values show n/a.
 
+</details>
+
+<details>
+<summary>Open WebUI, Ollama endpoints, embeddings and function calls</summary>
+
+Selected Ollama endpoints only. Model downloads, creation and deletion are unsupported.
+
+GET `/api/version`, `/api/tags`, `/api/ps` · POST `/api/show`, `/api/chat`, `/api/generate`, `/api/embed`, `/api/embeddings`
+
+Embedding checks cover BGE-small-en-v1.5 F16 in English. Other models and languages need separate validation. `POST /v1/embeddings`
+
+## Using with Open WebUI
+
+|Client|Auto-router load trigger|Best for|
+|---|---|---|
+|Built-in OmegaHIP page|Selecting a model calls `POST /api/models/load`|Quick local chats, preloading and stopping generation|
+|Open WebUI via OpenAI-compatible connection|First completion request for the model, usually the first send. Listing models alone does not load one.|Managed conversation history, document retrieval (RAG) and other client features|
+
+On the same Windows host, create an OpenAI-compatible connection using **`http://127.0.0.1:19488/v1`** for the BAT. With plain CLI router defaults use `http://127.0.0.1:19486/v1`. Use the model ID from the list. OmegaHIP does not check API keys. If a client requires a value, use a non-secret placeholder. Direct mode already has its model loaded.
+
+**Avoid repeated GPU swaps.** For automatic titles, follow-up suggestions and similar [background tasks](https://docs.openwebui.com/reference/env-configuration/), use the current chat model or turn the tasks off. A different model on the same router can trigger a swap after each answer and another on the next send. Check the external task model for OpenAI-compatible connections.
+
+**Docker Desktop.** The Open WebUI backend must reach Windows. Both `serve` and auto `router` reject `--listen 0.0.0.0:19488`. Keep the loopback bind. In a bridge container, try `http://host.docker.internal:19488/v1` and verify the model list from Open WebUI. [The host alias](https://docs.docker.com/desktop/features/networking/networking-how-tos/) alone does not guarantee access to loopback. If unreachable, run the client on Windows, or use a Linux container with [Docker Desktop host networking](https://docs.docker.com/engine/network/drivers/host/) enabled (4.34+, `--network host`) and the localhost URL above. Host mode ignores published port mappings and changes network isolation. Do not expose this unauthenticated API to a LAN.
+
+## Function calls over the chat API
+
+On the RX 7900 XTX, 16/16 two-turn checks reused the prefix across four Qwen models, thinking on/off and JSON/SSE. A tool-only reply has null JSON content and no SSE text, even after thinking. Auto selection can still guess missing arguments.
+
+Qwen4 uses the GGUF control IDs for the example and for previous function calls, including when thinking is disabled. Keep the assistant's structured calls in history. Do not insert XML into user messages. With parallel calls disabled, OmegaHIP rejects multiple calls in the response without adding an extra instruction to the Qwen4 template. In auto mode the model can still choose text.
+
+Muse Glimmer 1.5, Qwen4-35B-A3B, Qwen3.8-27B, Qwen3.6-35B-A3B, Qwen3.5-9B and Qwen3.5-27B Q3_K_M accept OpenAI function tools at `POST /v1/chat/completions` through the router or a direct server. Use the model ID from `/v1/models`.
+
+```json
+{"model":"MODEL_ID","messages":[{"role":"user","content":"Get the weather in Tokyo."}],"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}],"tool_choice":"auto","parallel_tool_calls":false}
+```
+
+- With `auto` (default), a text answer is valid. `none` hides definitions. Qwen4 accepts `required` and a named function declared in `tools`. Qwen3.x rejects these choices with HTTP 400. Inkling 2 Mini returns 400 for active tools or tool history.
+- On `finish_reason: "tool_calls"`, append the assistant message including its calls, nullable content and any `reasoning_content`. Parse each `function.arguments` string as JSON. Validate the name, arguments and permissions before running anything in your client. OmegaHIP and its UI never execute functions. `strict` is forwarded as a hint without constrained decoding.
+- Append one `{"role":"tool","tool_call_id":"CALL_ID","content":"23 C"}` per ID. Resend the same tools, options and extended messages for prefix reuse. Text parts are accepted. Multiple calls are allowed by default.
+- For SSE, concatenate `delta.tool_calls` arguments by index. Text and reasoning stream separately. Calls arrive after generation completes. Wait for the final reason and `[DONE]`. Truncated, malformed, undeclared or excess calls with parallelism disabled yield `length` without executable calls. Retry with a sufficient token limit.
+
+From a source checkout, run `node tools/check_tool_selection.cjs http://127.0.0.1:19488 MODEL_ID` (Node 20+) against an idle local Qwen server. The probe can switch the active model. It sends 24 requests covering six prompts, thinking on/off and JSON/SSE. It checks the selected function and city, arithmetic without calls, and a missing location. Inspect clarification text manually. The probe never runs tools. Add `--city-guidance` to repeat the two Japanese temperature prompts (8 requests) with instructions against guessing the city in both function descriptions. An assistant can ask for clarification and still emit a call. Check arguments against the user’s request before execution. Exit codes are 0 for a match, 1 for a difference or review, and 2 for a request or protocol error.
+
+</details>
+
+<details>
+<summary>Stop, unload and shut down</summary>
+
 ## Process controls
 
 On an RX 7900 XTX, stopping a streamed reply kept Inkling 2 Mini loaded. Unloading freed all dedicated memory attributed to OmegaHIP. We then switched from Qwen3.8 to Inkling and back. Web UI exit, Ctrl+C and CLI shutdown each released the listening port.
@@ -190,18 +296,10 @@ Use Ctrl+C or `omega-hip.exe stop --port 19488` for IPv4 localhost (CLI router d
 
 New children emit a JSON record on router stderr after health and model checks. `stop_prev_ms` covers stopping and waiting for the previous process, `spawn_to_ready_ms` ends at the first successful health check, and `total_switch_ms` includes preparation and ID verification after queue acquisition. Driver memory accounting can lag. Rust panics write a location and backtrace to `logs/crash-<unix_ms>-<pid>.log` under the process working directory when writable.
 
-## Using with Open WebUI
+</details>
 
-|Client|Auto-router load trigger|Best for|
-|---|---|---|
-|Built-in OmegaHIP page|Selecting a model calls `POST /api/models/load`|Quick local chats, preloading and stopping generation|
-|Open WebUI via OpenAI-compatible connection|First completion request for the model, usually the first send. Listing models alone does not load one.|Managed conversation history, document retrieval (RAG) and other client features|
-
-On the same Windows host, create an OpenAI-compatible connection using **`http://127.0.0.1:19488/v1`** for the BAT. With plain CLI router defaults use `http://127.0.0.1:19486/v1`. Use the model ID from the list. OmegaHIP does not check API keys. If a client requires a value, use a non-secret placeholder. Direct mode already has its model loaded.
-
-**Avoid repeated GPU swaps.** For automatic titles, follow-up suggestions and similar [background tasks](https://docs.openwebui.com/reference/env-configuration/), use the current chat model or turn the tasks off. A different model on the same router can trigger a swap after each answer and another on the next send. Check the external task model for OpenAI-compatible connections.
-
-**Docker Desktop.** The Open WebUI backend must reach Windows. Both `serve` and auto `router` reject `--listen 0.0.0.0:19488`. Keep the loopback bind. In a bridge container, try `http://host.docker.internal:19488/v1` and verify the model list from Open WebUI. [The host alias](https://docs.docker.com/desktop/features/networking/networking-how-tos/) alone does not guarantee access to loopback. If unreachable, run the client on Windows, or use a Linux container with [Docker Desktop host networking](https://docs.docker.com/engine/network/drivers/host/) enabled (4.34+, `--network host`) and the localhost URL above. Host mode ignores published port mappings and changes network isolation. Do not expose this unauthenticated API to a LAN.
+<details>
+<summary>Folder layout, verification commands and agent setup</summary>
 
 ## Directory Layout, Runtime DLLs & Model Rules
 
@@ -300,11 +398,27 @@ Give the agent the repository URL and [this checklist](docs/AGENT_SETUP.md). Con
 
 > Set up OmegaHIP from this repository’s Windows release. Reuse my existing models and runtime, check before large downloads, verify a short response, and tell me how to reopen and stop the app.
 
+</details>
+
+<details>
+<summary>Earlier benchmarks, switching charts and precision settings</summary>
+
+### Qwen4-35B-A3B · Generation & Prefill speed (v0.1.5)
+
+| Task / Mode (UD-IQ4_XS, RX 7900 XTX 24 GiB) | Throughput | Notes |
+|---|---:|---|
+| DFlash 2 (`Q8_0`) · Number sequence / Code edit (`temp=0`) | **464.5 / 403.9 tok/s** | Bit-exact match with single-token baseline |
+| DFlash 2 (`Q8_0`) · Code edit / Code gen (`temp=0.7, top_p=0.95`) | **381.0 / 214.2 tok/s** | Exact speculative sampling (0-TVD) |
+| Built-in MTP (no draft file) · Code / Number sequence (`temp=0`) | **243.5 / 293.6 tok/s** | Bit-exact default path |
+| Long-context 128K decode (`UD-IQ3_XXS`, 118,865 prompt tokens) | **161.1 tok/s** | 128K FP16 KV, exact needle retrieval |
+| Prefill 4K / 32K · Standard (default, bit-exact) | **1,870 / 1,771 tok/s** | `UD-IQ3_XXS` 4K: **2,089 tok/s** |
+| Prefill 4K / 32K · Fast (`QWEN4_PREFILL_FAST_WMMA=1`) | **4,303–4,682 / 4,196–4,573 tok/s** | 32K Needle E2E **5.78–6.43 s** (`w=512` / `w=1024`) |
+
+Windows x64 · RX 7900 XTX (24 GiB) · Qwen4-35B-A3B · 0 external BLAS DLLs. Predictable sequences and edits benefit most from speculative decoding. **Muse Glimmer 1.5 30B** continues to run at **119.56 tok/s** (code) / **319.80 tok/s** (number sequence) with DFlash 2.
+
 ## Model switching in v0.1.5
 
 **Median switch time was 4.96 s** across 110 switches (range 1.38–9.24 s) on Windows x64 with a Radeon RX 7900 XTX (24 GiB). We tested each pair of the 11 configurations once in each direction, including changes to the draft model for the same base weights.
-
-![Median switch times by destination across 11 configurations. The overall median was 4.96 seconds.](docs/images/v015-launch-switch-en.png)
 
 Each row summarizes the 10 switches into that configuration, one from each of the other configurations.
 
@@ -488,24 +602,7 @@ We also verified loading and a first response with Qwen3.6-35B-A3B on the auto r
 
 OmegaHIP is licensed under MIT OR Apache-2.0. See [LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE). See `NOTICE.ja.txt` and `licenses/` in the ZIP. Models and external runtimes have separate terms.
 
-## Function calls over the chat API
-
-On the RX 7900 XTX, 16/16 two-turn checks reused the prefix across four Qwen models, thinking on/off and JSON/SSE. A tool-only reply has null JSON content and no SSE text, even after thinking. Auto selection can still guess missing arguments.
-
-Qwen4 uses the GGUF control IDs for the example and for previous function calls, including when thinking is disabled. Keep the assistant's structured calls in history. Do not insert XML into user messages. With parallel calls disabled, OmegaHIP rejects multiple calls in the response without adding an extra instruction to the Qwen4 template. In auto mode the model can still choose text.
-
-Muse Glimmer 1.5, Qwen4-35B-A3B, Qwen3.8-27B, Qwen3.6-35B-A3B, Qwen3.5-9B and Qwen3.5-27B Q3_K_M accept OpenAI function tools at `POST /v1/chat/completions` through the router or a direct server. Use the model ID from `/v1/models`.
-
-```json
-{"model":"MODEL_ID","messages":[{"role":"user","content":"Get the weather in Tokyo."}],"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}],"tool_choice":"auto","parallel_tool_calls":false}
-```
-
-- With `auto` (default), a text answer is valid. `none` hides definitions. Qwen4 accepts `required` and a named function declared in `tools`. Qwen3.x rejects these choices with HTTP 400. Inkling 2 Mini returns 400 for active tools or tool history.
-- On `finish_reason: "tool_calls"`, append the assistant message including its calls, nullable content and any `reasoning_content`. Parse each `function.arguments` string as JSON. Validate the name, arguments and permissions before running anything in your client. OmegaHIP and its UI never execute functions. `strict` is forwarded as a hint without constrained decoding.
-- Append one `{"role":"tool","tool_call_id":"CALL_ID","content":"23 C"}` per ID. Resend the same tools, options and extended messages for prefix reuse. Text parts are accepted. Multiple calls are allowed by default.
-- For SSE, concatenate `delta.tool_calls` arguments by index. Text and reasoning stream separately. Calls arrive after generation completes. Wait for the final reason and `[DONE]`. Truncated, malformed, undeclared or excess calls with parallelism disabled yield `length` without executable calls. Retry with a sufficient token limit.
-
-From a source checkout, run `node tools/check_tool_selection.cjs http://127.0.0.1:19488 MODEL_ID` (Node 20+) against an idle local Qwen server. The probe can switch the active model. It sends 24 requests covering six prompts, thinking on/off and JSON/SSE. It checks the selected function and city, arithmetic without calls, and a missing location. Inspect clarification text manually. The probe never runs tools. Add `--city-guidance` to repeat the two Japanese temperature prompts (8 requests) with instructions against guessing the city in both function descriptions. An assistant can ask for clarification and still emit a call. Check arguments against the user’s request before execution. Exit codes are 0 for a match, 1 for a difference or review, and 2 for a request or protocol error.
+</details>
 
 <!-- github-banner -->
 <details>

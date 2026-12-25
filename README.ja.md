@@ -1,43 +1,111 @@
-# OmegaHIP v0.1.6｜Radeon でローカルチャット
+[English](README.md) · **日本語** · [简体中文](README.zh-Hans.md) · [繁體中文](README.zh-Hant.md) · [한국어](README.ko.md)<br>
+[Español](README.es.md) · [Português (Brasil)](README.pt-BR.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [English (Australia)](README.en-AU.md)
 
-Windows x64 用の Rust / HIP 推論エンジンです。内蔵チャットと OpenAI 互換 API を使えます。配布版の起動に Rust・Python・環境変数の設定は不要です。
+# OmegaHIP
 
-## v0.1.6
+**Windows の Radeon で、画像も書類も読めるローカル AI チャット。**
 
-Qwen4 の DFlash 2 を高速化し、再起動後の会話キャッシュ復元、画像・書類入力、Open WebUI 連携を追加しました。
+GGUF モデルを自分の PC で動かせる、ネイティブ HIP 推論エンジンです。内蔵チャットは 10 言語に対応。配布版なら Python や ROCm SDK のインストールは不要です。
+
+> **コード生成 276.84 tok/s**　·　**一般文章の生成 160.10 tok/s**<br>
+> RX 7900 XTX · Qwen4-35B-A3B UD-IQ4_XS · DFlash 2 Q8_0 · T = 0
+>
+> 長い会話の続きもすぐに。Qwen4 の再起動後、NVMe から 25,203 トークンを再利用した試験では、追加の質問から回答完了まで **0.416 秒**。
+
+![Qwen4 が添付した棒グラフを読み取り、数列が最速、一般文章が最も遅いと数値付きで回答した画面](docs/images/v016-chat-ja.png)
+
+内蔵チャットで **Qwen4-35B-A3B UD-IQ3_XXS** にグラフを添付した実例です。画面の生成速度はこの回答の実測値で、グラフ内の数値は別のテキスト生成試験の結果です。
+
+**[Windows x64 版を入手](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.6)** · [v0.1.6 の変更点](release/v1/RELEASE_NOTES.ja.md) · [セットアップをエージェントに任せる](docs/AGENT_SETUP.md) · [バージョン別の歩み](#バージョン別の歩み)
+
+| やりたいこと | OmegaHIP でできること |
+|---|---|
+| 画像や書類について質問する | スクリーンショットやスキャン PDF を読み取り、Word・Excel・PowerPoint からテキストを抽出 |
+| 長い会話を再開する | 対応する会話の計算結果を NVMe に保存し、再開時の入力処理を短縮 |
+| コードを書く | Qwen4 の内蔵 MTP や別途用意した DFlash 2 で生成を高速化 |
+| いつものアプリから使う | Open WebUI や OpenAI 互換のチャット API から接続 |
+
+## 最初のチャットまで
+
+Windows x64、対応する AMD ドライバー、Microsoft Visual C++ x64 ランタイムを用意してください。
+
+1. **配布版を展開**　上のリンクから `omega-hip-v0.1.6-windows-x64.zip` と `.zip.sha256` を取得し、下の手順で照合してから新しいフォルダーに展開します。
+2. **ランタイムを準備**　展開先の PowerShell で `.\omega-hip.exe setup --dry-run` を実行し、内容を確認して `.\omega-hip.exe setup --apply` を実行します。
+3. **モデルを追加**　本体 GGUF を `models/` に置きます。Qwen4 は同じ量子化の 2 ファイルが必要です。画像・スキャン PDF には対応する `mmproj` も置きます。
+4. **チャットを開始**　`start-webui.bat` をダブルクリックし、[内蔵チャット](http://127.0.0.1:19488/) でモデルを選びます。まだモデルがなければ、画面の入手ガイドを利用できます。
+
+<details>
+<summary>PowerShell での SHA-256 照合と SmartScreen の確認</summary>
+
+## 1. 内蔵 Web UI で始める
+
+[公式リリース](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.6) から Windows ZIP と同名の .zip.sha256 を保存します。展開前に両方を置いたフォルダーで PowerShell を開き、次の 1 行を実行してください。ハッシュだけでは発行元を証明できません。入手元を信頼でき、**True** と表示された場合だけ進みます。
+
+~~~powershell
+$z='omega-hip-v0.1.6-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
+~~~
+
+実行ファイルは未署名です。SmartScreen が未認識のアプリと表示した場合はファイル名と入手元を再確認してから **詳細情報 → 実行** を選びます。エラー、管理ポリシーによる禁止、脅威の検出時は中止してください。保護機能は無効にしません。
+
+</details>
+
+## モデルを選ぶ
+
+メモリを抑えるなら **Qwen3.5-9B**、コードや長文なら **Qwen4** が出発点です。7 モデルとも対応するプロジェクターで画像を扱えます。投機生成用のドラフトは任意です。
+
+| モデル | 検証した GGUF | 投機生成 | 画像試験時のピーク |
+|---|---|---|---:|
+| Qwen3.5-9B | Q4_K_M | — | 5.92 GiB |
+| Qwen3.5-27B | Q3_K_M | — | 13.89 GiB |
+| Muse Glimmer 1.5 30B | INT4-Q4_K | DFlash 2 | 15.65 GiB |
+| Qwen3.8-27B | UD-Q4_K_M | DFlash 2 | 16.42 GiB |
+| Qwen4-35B-A3B | UD-IQ3_XXS | MTP / DFlash 2 | 17.23 GiB |
+| Inkling 2 Mini | UD-Q4_K_M | DFlash 2 | 21.40 GiB |
+| Qwen3.6-35B-A3B | UD-Q4_K_XL | — | 21.42 GiB |
+
+表は **専用 VRAM の実測ピーク**です。必要最低容量ではありません。Vision Bench はコンテキスト 4,096、投機生成なしで測定しました。長い入力、別の量子化、ドラフトの追加で使用量は変わります。実機検証は **RX 7900 XTX（24 GiB）** のみ。物理 8〜16 GiB カードと RDNA4 は未検証です。
+
+## RX 7900 XTX での実測
+
+![Qwen4 UD-IQ4_XS の生成速度は一般文章 160.10、コード生成 276.84 tok/s。高速モードでの 32,768 トークン入力は 4,195.74 tok/s。](docs/images/v016-speed-ja.png)
+
+| 課題 | 結果 | 測定条件 |
+|---|---:|---|
+| 一般文章の生成 | **160.10 tok/s** | 511 トークン生成 |
+| コード生成 | **276.84 tok/s** | 255 トークン生成 |
+| 長文会話の再開 | **0.358 秒** | Qwen4・再起動後の入力処理のみ（NVMe・25,203 トークン再利用） |
+| Vision Bench 1 | **1,644 / 1,750 正答** | 各モデルで画像 200 問と書類 50 問 |
+| モデル切り替え | **4.96 秒** | v0.1.5 の 11 構成・110 方向の中央値 |
+
+上の 2 行は Qwen4-35B-A3B **UD-IQ4_XS** と DFlash 2 Q8_0 を温度 0 で使った生成速度です。入力処理時間は含みません。画像・書類は v0.1.6 配布候補で確認し、Muse のみ 10 問ずつ 25 回に分けました。正答数はこの固定問題での結果です。
 
 対応する画像プロジェクター（`mmproj`）が必要です。RDNA3 の画像認識では FP16 WMMA によって OCR や回答が変わることがあります。起動前に `OMEGA_VISION_WMMA=0` を設定すると従来の画像処理に戻せます。テキスト課題のハッシュ一致は画像には適用されません。
 
-Ollama 互換は次の API に限定されます。モデルの取得・作成・削除は対象外です。
+<details>
+<summary>モデル切り替えの実測図を見る（v0.1.5・11 構成・110 方向）</summary>
 
-GET `/api/version`, `/api/tags`, `/api/ps` · POST `/api/show`, `/api/chat`, `/api/generate`, `/api/embed`, `/api/embeddings`
+![各構成への切り替え時間の最短・中央値・最長。切り替え先ごとの中央値は 2.38〜8.74 秒。](docs/images/v016-switch-ja.png)
 
-埋め込みの実測範囲は BGE-small-en-v1.5 F16 の英語課題です。他モデルや他言語の精度は未確認です。 `POST /v1/embeddings`
+各構成へほかの 10 構成から 1 回ずつ切り替えました。横線は最短から最長、丸印は中央値です。
 
-[ZIP の確認と初回起動](#1-内蔵-web-ui-で始める) · [リリースノートと入力速度の比較表](release/v1/RELEASE_NOTES.ja.md) · [11 構成のモデル切り替え実測（中央値 4.96 秒）](#v015-のモデル切り替え時間)
+</details>
 
-[English](README.md) · [エージェント向け手順](docs/AGENT_SETUP.md)
+## バージョン別の歩み
 
-## 目的別のモデル選び
+| バージョン | できるようになったこと |
+|---|---|
+| **[v0.1.6](release/v1/RELEASE_NOTES.ja.md)** | 画像や書類への質問、NVMe からの会話キャッシュ復元、10 言語のチャット画面に対応 |
+| [v0.1.5](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.5)<br>2026-12-24 | Qwen4 で DFlash 2 と追加の 4 ビット量子化に対応。Open WebUI との連携を強化 |
+| [v0.1.4](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.4)<br>2026-12-22 | Muse Glimmer 1.5 に対応。入力処理を「標準／高速」から選択可能に |
+| [v0.1.3](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.3)<br>2026-12-21 | Qwen4 に Adaptive MTP を導入し、長文の読み込みも高速化 |
+| [v0.1.2](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.2)<br>2026-12-18 | VRAM の自動判定と導入ガイドを追加。Qwen 4 機種で関数呼び出しに対応 |
+| [v0.1.1](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.1)<br>2026-12-16 | 生成だけを止める、モデルを解放する、サーバーを終了する操作を分離 |
+| [v0.1.0](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.0)<br>2026-12-15 | GGUF を使ったローカルチャット、自動ルーター、OpenAI 互換 API を初公開 |
 
-| 目的 | おすすめのモデル | 用意するもの・設定 |
-|---|---|---|
-| v0.1.5 主役・高速チャット／コード／長文 | **Qwen4-35B-A3B** UD-IQ4_XS（または UD-IQ3_XXS / UD-Q4_K_M） | 同じ量子化の分割ファイル 2 本。DFlash 2 は任意 |
-| 別系統 30B チャット・コード | **Muse Glimmer 1.5 30B** INT4-Q4_K | 本体 1 本。DFlash 2 は任意 |
-| VRAM を抑えて始める | Qwen3.5-9B Q4_K_M | コンテキスト 2,048、ドラフトなし |
+## 使い方と技術資料
 
-### Qwen4-35B-A3B の生成・入力速度（v0.1.5）
-
-| 課題・モード（UD-IQ4_XS、RX 7900 XTX 24 GiB） | 速度 | 備考 |
-|---|---:|---|
-| DFlash 2（`Q8_0`）・数列 / コード編集（`temp=0`） | **464.5 / 403.9 tok/s** | 単独生成（M1）と SHA-256 100% 完全一致 |
-| DFlash 2（`Q8_0`）・コード編集 / コード生成（`temp=0.7, top_p=0.95`） | **381.0 / 214.2 tok/s** | 厳密 Speculative Sampling（0-TVD） |
-| 内蔵 MTP（ドラフトなし）・コード / 数列（`temp=0`） | **243.5 / 293.6 tok/s** | 完全一致の既定経路 |
-| 128K 長文生成（`UD-IQ3_XXS`、118,865 入力トークン） | **161.1 tok/s** | 128K FP16 KV・指定値検索正答 |
-| 入力処理 4K / 32K・標準（既定・完全ビット一致） | **1,870 / 1,771 tok/s** | `UD-IQ3_XXS` 4K は **2,089 tok/s** |
-| 入力処理 4K / 32K・高速（`QWEN4_PREFILL_FAST_WMMA=1`） | **4,303〜4,682 / 4,196〜4,573 tok/s** | 32K Needle E2E **5.78〜6.43 秒**（`w=512` / `w=1024`） |
-
-Windows x64、RX 7900 XTX（24 GiB）、Qwen4-35B-A3B、外部 BLAS DLL 0。数列やコード編集は投機生成の効果が大きい課題です。**Muse Glimmer 1.5 30B** も引き続き DFlash 2 併用でコード **119.56 tok/s**・数列 **319.80 tok/s** で動作します。
+<details>
+<summary>対応 GPU・メモリとモデルの入手方法</summary>
 
 ## 動作環境
 
@@ -50,21 +118,6 @@ Windows x64、RX 7900 XTX（24 GiB）、Qwen4-35B-A3B、外部 BLAS DLL 0。数�
 大規模モデルとベンチマークは **VRAM 24 GiB** が基準です。**16 GiB 以下**では、本体・任意のドラフト・作業領域が VRAM に収まらない場合があります。Qwen4 のシステム RAM は **64 GiB 推奨**、実測は 128 GiB 環境です。32 GiB は最低候補で、32 GiB・64 GiB でのメモリ圧迫時の動作は未検証です。
 
 別の GPU または VRAM 24 GiB 未満の環境では、空きメモリと DLL の適合を先に確認してください。まず本体だけで短い質問を送り、生成上限を小さく設定します（例として 32 トークン）。回答とメモリ使用量を確かめてから、上限を増やすかドラフトを追加してください。
-
-## 1. 内蔵 Web UI で始める
-
-[公式リリース](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.6) から Windows ZIP と同名の .zip.sha256 を保存します。展開前に両方を置いたフォルダーで PowerShell を開き、次の 1 行を実行してください。ハッシュだけでは発行元を証明できません。入手元を信頼でき、**True** と表示された場合だけ進みます。
-
-~~~powershell
-$z='omega-hip-v0.1.6-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
-~~~
-
-実行ファイルは未署名です。SmartScreen が未認識のアプリと表示した場合はファイル名と入手元を再確認してから **詳細情報 → 実行** を選びます。エラー、管理ポリシーによる禁止、脅威の検出時は中止してください。保護機能は無効にしません。
-
-1. **ZIP を展開します。** GitHub Releases の `omega-hip-v0.1.6-windows-x64.zip` と同名の `.sha256` を取得し、SHA-256 を照合してから新しい書き込み可能なフォルダーに全展開します。ソース ZIP に実行ファイルはありません。対応する AMD ドライバーと Microsoft Visual C++ x64 ランタイムを用意します。
-2. **DLL を準備します。** 下記の `omega-hip.exe setup --dry-run` と `omega-hip.exe setup --apply`、または第3節の手動配置を使います。
-3. **本体 GGUF を `models/` に置きます。** 最初は1機種で十分です。Qwen4 は2分割の両方が必要です。任意のドラフトは対応する本体と同じ場所に置きます。 配置後に `omega-hip.exe doctor` を実行します。
-4. **`start-webui.bat` をダブルクリックします。** [内蔵チャット](http://127.0.0.1:19488/) でモデルを選び、「GPU へのロード完了」が表示されたら質問します。ブラウザーが開かない場合はコンソールの Web UI URL を開いてください。生成だけを中断するには画面の「停止」、サーバーの終了はコンソールで Ctrl+C を押します。確認が出たら Y を入力します。
 
 ### モデル選択と入力処理の切り替え
 
@@ -132,6 +185,11 @@ RX 7900 XTX の自動設定では、幅 64 の Q3_K FFN に WMMA を使います
 
 - **再ビルド**: `python -X utf8 tools/build_hip_targets.py --rocm <ROCm> --ggml <ggml-src> --nvfp4 <nvfp4-src> --only muse-glimmer muse-glimmer-wmma` → `--verify` → `cargo build --release --locked`。
 
+</details>
+
+<details>
+<summary>ランタイム DLL・オフライン導入・環境診断</summary>
+
 ## ポータブル版のランタイム導入
 
 展開先で `omega-hip.exe setup --dry-run` を実行し、一覧を確認します。信頼できる場所で `omega-hip.exe setup --apply` を実行し、内容に同意する場合は `yes` と入力してください。モデル配置後に `omega-hip.exe doctor` で確認します。起動済みサーバーのポートには警告が出ます。
@@ -168,6 +226,54 @@ Ryzen 内蔵 GPU が混在する場合、非対応 GPU を飛ばし、対応す�
 
 計測条件は count-v1、ウォームアップ上限 4、温度 0、固定プロンプト、生成上限 64～128。起動時間は常駐プロセスの起動時の値です。TTFT は最初の非空テキスト、E2E は計測要求から完了までのサーバー内時間です。ウォームアップとロードは除外します。キャッシュ再利用分は cache_n、生成総数は generated、デコード区間の個数は decode_tokens で確認できます。専用 VRAM はワーカーの約 100 ms 間隔の標本最大値です。取得できない値は n/a と表示します。
 
+</details>
+
+<details>
+<summary>Open WebUI・Ollama 互換 API・埋め込み・関数呼び出し</summary>
+
+Ollama 互換は次の API に限定されます。モデルの取得・作成・削除は対象外です。
+
+GET `/api/version`, `/api/tags`, `/api/ps` · POST `/api/show`, `/api/chat`, `/api/generate`, `/api/embed`, `/api/embeddings`
+
+埋め込みの実測範囲は BGE-small-en-v1.5 F16 の英語課題です。他モデルや他言語の精度は未確認です。 `POST /v1/embeddings`
+
+## 2. Open WebUI と組み合わせる
+
+|クライアント|自動ルーターでのロード|用途|
+|---|---|---|
+|内蔵 Web UI|モデル選択時に POST /api/models/load を呼び出す|手軽なチャット、事前ロード、生成停止|
+|Open WebUI の OpenAI 互換接続|最初の生成要求時。通常は初回送信時で、一覧取得だけではロードしない|会話履歴の管理、文書検索を使う RAG など|
+
+同じ Windows 上の Open WebUI で OpenAI 互換の接続を追加します。BAT なら **`http://127.0.0.1:19488/v1`**、CLI の自動ルーターを既定ポートで起動した場合は `http://127.0.0.1:19486/v1` をベース URL に設定し、一覧からモデルを選びます。OmegaHIP は API キーを検証しません。入力が必須なら秘密情報を含まない仮の値を使います。単体起動では起動時にロード済みです。
+
+**タイトル自動生成・フォローアップ提案などのタスクモデルは、現在の会話と同じモデルにするか、機能をオフにしてください。** 同じルーターの別モデルを割り当てると、回答のたびに GPU のモデルを載せ替え、次の送信時にも元に戻すことがあります。OpenAI 互換接続では[外部タスクモデルの設定](https://docs.openwebui.com/reference/env-configuration/)を確認します。
+
+**Docker Desktop 版**では Open WebUI のバックエンドから Windows への到達性が必要です。単体・自動ルーターとも `--listen 0.0.0.0:19488` は拒否されます。ループバックのまま、ブリッジ接続では `http://host.docker.internal:19488/v1` を試し、Open WebUI 側の一覧で確認します。[ホスト名の解決](https://docs.docker.com/desktop/features/networking/networking-how-tos/)だけではループバックに届く保証はありません。届かない場合は Windows 上で直接使うか、[Docker Desktop のホストネットワーク](https://docs.docker.com/engine/network/drivers/host/)を有効にした Linux コンテナ（4.34 以降、`--network host`）で上記の 127.0.0.1 の URL を使います。ホストモードはポート公開設定が無視され、ネットワーク分離も変わります。認証のない API を LAN に公開しないでください。
+
+## チャット API の関数呼び出し
+
+RX 7900 XTX で Qwen 4 機種 × 思考オン／オフ × JSON／SSE の 16/16 往復でプレフィックスを再利用しました。思考後も関数だけの応答では JSON の本文は null、SSE の本文は空です。自動選択では不足した引数を推測する場合があります。
+
+Qwen4 は思考オフでも、書式例と過去の関数呼び出しに GGUF の専用トークンを使います。履歴には assistant の配列をそのまま残し、ユーザー本文に XML を埋め込まないでください。並列禁止時は Qwen4 のテンプレートに指示を追加せず、応答処理で複数呼び出しを拒否します。auto では通常回答も可能です。
+
+Muse Glimmer 1.5、Qwen4-35B-A3B、Qwen3.8-27B、Qwen3.6-35B-A3B、Qwen3.5-9B、Qwen3.5-27B Q3_K_M の単体サーバーとルーターで `POST /v1/chat/completions` に OpenAI 形式の関数を渡せます。`MODEL_ID` は `/v1/models` の ID に置き換えます。
+
+```json
+{"model":"MODEL_ID","messages":[{"role":"user","content":"Get the weather in Tokyo."}],"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}],"tool_choice":"auto","parallel_tool_calls":false}
+```
+
+- 既定の `auto` では通常回答も可能です。`none` は定義を渡しません。Qwen4 は `required` と `tools` にある関数の名前指定に対応します。Qwen3 系での強制指定、Inkling 2 Mini でのツール有効化・ツール履歴は HTTP 400 になります。
+- `finish_reason: "tool_calls"` のとき、`content: null` や `reasoning_content` を含めて assistant メッセージを履歴に追加します。`function.arguments` の JSON 文字列を解析し、関数名・引数・実行権限をクライアントで検証してください。OmegaHIP と内蔵 UI は関数を実行しません。`strict` はモデルへの指示で、文法強制はありません。
+- 各 ID に対して `{"role":"tool","tool_call_id":"CALL_ID","content":"23 C"}` を追加します。テキスト配列も使えます。プレフィックス再利用のため、同じ定義と設定で履歴を再送します。既定では複数呼び出しを許可します。
+- SSE は `delta.tool_calls` の index ごとに引数を連結します。本文と思考は別々に流れ、呼び出しは生成完了後に届きます。終了理由と `[DONE]` を確認してください。途中打ち切り、記法不正、未定義関数、並列禁止時の複数呼び出しでは `length` となり、呼び出しを返しません。必要に応じて生成上限を増やしてください。
+
+ソース版では、他の利用者がいないローカル環境で `node tools/check_tool_selection.cjs http://127.0.0.1:19488 MODEL_ID`（Node 20 以上）を実行できます。指定した Qwen にモデルが切り替わる場合があります。6 問を思考オン・オフ、JSON・SSE で計 24 回送り、関数と都市の選択、関数不要の算数、場所を省いた質問を確認します。聞き返しの内容は目視でも確認してください。関数は実行しません。末尾に `--city-guidance` を付けると、場所を推測しないよう関数の説明に追記し、日本語の気温 2 問を計 8 回試します。本文で聞き返していても呼び出しが含まれる場合があります。実行前に引数を利用者の指定と照合してください。終了コードは一致で 0、差異または要確認で 1、通信・形式エラーで 2 です。
+
+</details>
+
+<details>
+<summary>生成停止・モデル解放・サーバー終了</summary>
+
 ## 停止と解放
 
 RX 7900 XTX で生成停止後も Inkling 2 Mini がロードされたまま維持され、モデル解放後は OmegaHIP の専用メモリが 0 バイトに戻ることを確認しました。その後 Qwen3.8 と Inkling を往復し、Web UI、Ctrl+C、CLI の各終了方法でポートを再利用できました。
@@ -189,18 +295,10 @@ RX 7900 XTX で生成停止後も Inkling 2 Mini がロードされたまま維�
 
 新規の子が起動してモデル ID の照合に成功すると標準エラーに JSON が出ます。`stop_prev_ms` は旧子の終了待ちまで、`spawn_to_ready_ms` は起動からヘルスチェック成功まで、`total_switch_ms` は排他取得後から ID 照合までです。VRAM カウンターの反映には遅れがあり得ます。Rust パニック時は書き込み可能なら作業フォルダーの `logs/crash-<unix_ms>-<pid>.log` に発生位置とバックトレースを保存します。
 
-## 2. Open WebUI と組み合わせる
+</details>
 
-|クライアント|自動ルーターでのロード|用途|
-|---|---|---|
-|内蔵 Web UI|モデル選択時に POST /api/models/load を呼び出す|手軽なチャット、事前ロード、生成停止|
-|Open WebUI の OpenAI 互換接続|最初の生成要求時。通常は初回送信時で、一覧取得だけではロードしない|会話履歴の管理、文書検索を使う RAG など|
-
-同じ Windows 上の Open WebUI で OpenAI 互換の接続を追加します。BAT なら **`http://127.0.0.1:19488/v1`**、CLI の自動ルーターを既定ポートで起動した場合は `http://127.0.0.1:19486/v1` をベース URL に設定し、一覧からモデルを選びます。OmegaHIP は API キーを検証しません。入力が必須なら秘密情報を含まない仮の値を使います。単体起動では起動時にロード済みです。
-
-**タイトル自動生成・フォローアップ提案などのタスクモデルは、現在の会話と同じモデルにするか、機能をオフにしてください。** 同じルーターの別モデルを割り当てると、回答のたびに GPU のモデルを載せ替え、次の送信時にも元に戻すことがあります。OpenAI 互換接続では[外部タスクモデルの設定](https://docs.openwebui.com/reference/env-configuration/)を確認します。
-
-**Docker Desktop 版**では Open WebUI のバックエンドから Windows への到達性が必要です。単体・自動ルーターとも `--listen 0.0.0.0:19488` は拒否されます。ループバックのまま、ブリッジ接続では `http://host.docker.internal:19488/v1` を試し、Open WebUI 側の一覧で確認します。[ホスト名の解決](https://docs.docker.com/desktop/features/networking/networking-how-tos/)だけではループバックに届く保証はありません。届かない場合は Windows 上で直接使うか、[Docker Desktop のホストネットワーク](https://docs.docker.com/engine/network/drivers/host/)を有効にした Linux コンテナ（4.34 以降、`--network host`）で上記の 127.0.0.1 の URL を使います。ホストモードはポート公開設定が無視され、ネットワーク分離も変わります。認証のない API を LAN に公開しないでください。
+<details>
+<summary>フォルダー構成・動作確認コマンド・エージェント導入</summary>
 
 ## 3. フォルダー構成・必要 DLL・モデル登録
 
@@ -298,11 +396,27 @@ Invoke-RestMethod "$base/api/models/load" -Method Post -ContentType 'application
 
 > このリポジトリの Windows 配布版で OmegaHIP をセットアップしてください。既存モデルと DLL を優先し、大容量のダウンロード前に確認してください。短い回答まで検証し、次回の起動方法と停止方法を教えてください。
 
+</details>
+
+<details>
+<summary>過去の計測表・切り替えグラフ・精度設定</summary>
+
+### Qwen4-35B-A3B の生成・入力速度（v0.1.5）
+
+| 課題・モード（UD-IQ4_XS、RX 7900 XTX 24 GiB） | 速度 | 備考 |
+|---|---:|---|
+| DFlash 2（`Q8_0`）・数列 / コード編集（`temp=0`） | **464.5 / 403.9 tok/s** | 単独生成（M1）と SHA-256 100% 完全一致 |
+| DFlash 2（`Q8_0`）・コード編集 / コード生成（`temp=0.7, top_p=0.95`） | **381.0 / 214.2 tok/s** | 厳密 Speculative Sampling（0-TVD） |
+| 内蔵 MTP（ドラフトなし）・コード / 数列（`temp=0`） | **243.5 / 293.6 tok/s** | 完全一致の既定経路 |
+| 128K 長文生成（`UD-IQ3_XXS`、118,865 入力トークン） | **161.1 tok/s** | 128K FP16 KV・指定値検索正答 |
+| 入力処理 4K / 32K・標準（既定・完全ビット一致） | **1,870 / 1,771 tok/s** | `UD-IQ3_XXS` 4K は **2,089 tok/s** |
+| 入力処理 4K / 32K・高速（`QWEN4_PREFILL_FAST_WMMA=1`） | **4,303〜4,682 / 4,196〜4,573 tok/s** | 32K Needle E2E **5.78〜6.43 秒**（`w=512` / `w=1024`） |
+
+Windows x64、RX 7900 XTX（24 GiB）、Qwen4-35B-A3B、外部 BLAS DLL 0。数列やコード編集は投機生成の効果が大きい課題です。**Muse Glimmer 1.5 30B** も引き続き DFlash 2 併用でコード **119.56 tok/s**・数列 **319.80 tok/s** で動作します。
+
 ## v0.1.5 のモデル切り替え時間
 
 **全 110 方向の中央値は 4.96 秒**（最短 1.38 秒、最長 9.24 秒）。Windows x64・Radeon RX 7900 XTX（24 GiB）で、同じモデルのドラフト違いを含む 11 構成を、すべての組み合わせで双方向に 1 回ずつ切り替えました。
-
-![11構成の切り替え先別中央値。全110方向の中央値は4.96秒。](docs/images/v015-launch-switch-ja.png)
 
 各行は、ほかの 10 構成から切り替えたときの実測値です。
 
@@ -509,24 +623,7 @@ Qwen4 向け DFlash 2 ドラフト GGUF（`Q8_0` / `Q6_K` / `Q4_K_M`、例：`Qw
 
 配布物の権利表示は NOTICE.ja.txt と licenses/ にあります。本体は MIT OR Apache-2.0（[LICENSE-MIT](LICENSE-MIT) または [LICENSE-APACHE](LICENSE-APACHE)）です。モデルと外部 DLL には各提供元の条件が適用されます。
 
-## チャット API の関数呼び出し
-
-RX 7900 XTX で Qwen 4 機種 × 思考オン／オフ × JSON／SSE の 16/16 往復でプレフィックスを再利用しました。思考後も関数だけの応答では JSON の本文は null、SSE の本文は空です。自動選択では不足した引数を推測する場合があります。
-
-Qwen4 は思考オフでも、書式例と過去の関数呼び出しに GGUF の専用トークンを使います。履歴には assistant の配列をそのまま残し、ユーザー本文に XML を埋め込まないでください。並列禁止時は Qwen4 のテンプレートに指示を追加せず、応答処理で複数呼び出しを拒否します。auto では通常回答も可能です。
-
-Muse Glimmer 1.5、Qwen4-35B-A3B、Qwen3.8-27B、Qwen3.6-35B-A3B、Qwen3.5-9B、Qwen3.5-27B Q3_K_M の単体サーバーとルーターで `POST /v1/chat/completions` に OpenAI 形式の関数を渡せます。`MODEL_ID` は `/v1/models` の ID に置き換えます。
-
-```json
-{"model":"MODEL_ID","messages":[{"role":"user","content":"Get the weather in Tokyo."}],"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}],"tool_choice":"auto","parallel_tool_calls":false}
-```
-
-- 既定の `auto` では通常回答も可能です。`none` は定義を渡しません。Qwen4 は `required` と `tools` にある関数の名前指定に対応します。Qwen3 系での強制指定、Inkling 2 Mini でのツール有効化・ツール履歴は HTTP 400 になります。
-- `finish_reason: "tool_calls"` のとき、`content: null` や `reasoning_content` を含めて assistant メッセージを履歴に追加します。`function.arguments` の JSON 文字列を解析し、関数名・引数・実行権限をクライアントで検証してください。OmegaHIP と内蔵 UI は関数を実行しません。`strict` はモデルへの指示で、文法強制はありません。
-- 各 ID に対して `{"role":"tool","tool_call_id":"CALL_ID","content":"23 C"}` を追加します。テキスト配列も使えます。プレフィックス再利用のため、同じ定義と設定で履歴を再送します。既定では複数呼び出しを許可します。
-- SSE は `delta.tool_calls` の index ごとに引数を連結します。本文と思考は別々に流れ、呼び出しは生成完了後に届きます。終了理由と `[DONE]` を確認してください。途中打ち切り、記法不正、未定義関数、並列禁止時の複数呼び出しでは `length` となり、呼び出しを返しません。必要に応じて生成上限を増やしてください。
-
-ソース版では、他の利用者がいないローカル環境で `node tools/check_tool_selection.cjs http://127.0.0.1:19488 MODEL_ID`（Node 20 以上）を実行できます。指定した Qwen にモデルが切り替わる場合があります。6 問を思考オン・オフ、JSON・SSE で計 24 回送り、関数と都市の選択、関数不要の算数、場所を省いた質問を確認します。聞き返しの内容は目視でも確認してください。関数は実行しません。末尾に `--city-guidance` を付けると、場所を推測しないよう関数の説明に追記し、日本語の気温 2 問を計 8 回試します。本文で聞き返していても呼び出しが含まれる場合があります。実行前に引数を利用者の指定と照合してください。終了コードは一致で 0、差異または要確認で 1、通信・形式エラーで 2 です。
+</details>
 
 <!-- github-banner -->
 <details>

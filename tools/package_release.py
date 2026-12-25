@@ -15,10 +15,12 @@ VERSION = re.search(r'(?m)^version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"', (ROOT / "C
 ZIP = ROOT / f"dist/omega-hip-v{VERSION}-windows-x64.zip"
 ASSETS = ROOT / "release/v1"
 IMAGES = tuple(f"docs/images/{chart}-{lang}.png"
-               for lang in ("en", "ja") for chart in ("chat", "overview", "switch", "prefill", "decode"))
+               for lang in ("en", "ja") for chart in ("chat", "overview", "switch", "prefill", "decode",
+                                                          "v016-chat", "v016-speed", "v016-switch"))
 NOTE_IMAGES = tuple(f"docs/images/v015-launch-{kind}-{lang}.png"
                     for lang in ("en", "ja") for kind in ("decode", "prefill", "openwebui", "switch"))
 NOTES = tuple("release/v1/" + note_name(locale) for locale, _ in LANGUAGES)
+QUICK_GUIDES = tuple(f"README.{locale}.md" for locale, _ in LANGUAGES if locale not in ("", "ja"))
 
 
 def release_flags(meta):
@@ -91,7 +93,7 @@ def package(meta):
              "licenses/ggml-MIT.txt": (ASSETS / "ggml-MIT.txt").read_bytes(),
              "licenses/Rust.html": (sysroot / "share/doc/rust/COPYRIGHT-library.html").read_bytes(),
              "licenses/crates.txt": notices(meta["packages"])}
-    for name in ("LICENSE-MIT", "LICENSE-APACHE", *IMAGES, *NOTE_IMAGES, *NOTES):
+    for name in ("LICENSE-MIT", "LICENSE-APACHE", *IMAGES, *NOTE_IMAGES, *NOTES, *QUICK_GUIDES):
         files[name] = (ROOT / name).read_bytes()
     for name in ("README.md", "README.ja.md"):
         files[name] = zip_readme((ROOT / name).read_bytes())
