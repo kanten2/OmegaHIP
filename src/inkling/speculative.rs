@@ -119,6 +119,12 @@ impl AdaptiveWidth {
 impl Engine {
     pub(super) fn speculative_chat(&mut self,cache:&mut PromptCachePool,prompt:Vec<usize>,limit:usize,ends:&[usize],
         sampler:&mut Sampler,timings:&mut super::server::GenerationTimings,cancel:impl Fn()->bool,emit:impl FnMut(usize)->Result<bool>)->Result<Option<&'static str>> {
+        self.speculative_chat_mm(cache, prompt, 0, limit, ends, sampler, timings, cancel, emit)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn speculative_chat_mm(&mut self,cache:&mut PromptCachePool,prompt:Vec<usize>,mm_key:u64,limit:usize,ends:&[usize],
+        sampler:&mut Sampler,timings:&mut super::server::GenerationTimings,cancel:impl Fn()->bool,emit:impl FnMut(usize)->Result<bool>)->Result<Option<&'static str>> {
         let mut draft=match self.draft.take(){
             Some(d)=>d,
             None=>{
@@ -139,9 +145,19 @@ impl Engine {
         self.draft_epoch=self.draft_epoch.checked_add(1).ok_or("draft generation counter overflow")?;
         let (mut next,reuse,hits)={
             let g=self.math.gpu.as_ref().ok_or("draft requires HIP")?;
-            cache.checkout(&prompt,Some(g),Some(&mut *draft),epoch,self.context,true)?
+            cache.checkout_mm(&prompt,mm_key,Some(g),Some(&mut *draft),epoch,self.context,true)?
+        };
+        let reuse = if mm_key != 0 && self.image_embeds.as_ref().is_some_and(|m| m.keys().any(|&p| p >= reuse)) {
+            0
+        } else {
+            reuse
         };
         if reuse==0 {
+            next = super::cache::PromptCache {
+                mm_key,
+                slots: (0..48).map(|_| super::Slot::default()).collect(),
+                ..Default::default()
+            };
             draft.reset(0)?;
         }
         let taps=draft.requirements().taps.map(ToOwned::to_owned);
@@ -152,11 +168,13 @@ impl Engine {
             if reuse==0 {
                 let mut tap=taps.as_deref().map(|p|self.feature_tap(p,0,extension.len())).transpose()?;
                 let output=self.run_prefill_with_taps(extension,&mut next.slots,&cancel,None,true,None,tap.as_mut())?;
+                self.image_embeds = None;
                 let Some(TokenOutputs::Logits(logits))=output else{return Ok(None)};
                 next.logits=logits;
                 let feedback=tap.map(|t|t.committed(extension.len())).transpose()?;
                 draft.on_prefill_accepted(AcceptedInputs{position:0,ids:extension,feedback:feedback.as_ref()})?;
             } else {
+                self.image_embeds = None;
                 let mut pos=reuse;
                 while pos<prompt.len(){
                     if cancel(){return Ok(None);}
@@ -213,6 +231,7 @@ impl Engine {
                 slot.keys.truncate(prompt.len());
                 slot.values.truncate(prompt.len());
             }
+            next.mm_key=mm_key;
             next.tokens=prompt;
             next.draft_epoch=Some(self.draft_epoch);
             cache.checkin(next,hits);

@@ -608,7 +608,7 @@ impl Engine {
             Some(vs)
         } else { None };
         let run=(|| -> Result<bool> {
-        let embedding_ids=if resident_boundaries && prompt.len()>=batch_min && direct_visits[0] &&
+        let embedding_ids=if self.image_embeds.is_none() && resident_boundaries && prompt.len()>=batch_min && direct_visits[0] &&
             self.math.gpu.as_ref().is_some_and(|g|g.has_resident_embedding()) &&
             !self.m.tensors.contains_key("blk.0.attn_res_query.weight") {
             let info=self.m.info("token_embd.weight")?;
@@ -641,9 +641,16 @@ impl Engine {
                 (0..ids.len()).map(|_|TokenState::default()).collect()
             } else { ids
                 .iter()
-                .map(|&id| {
+                .enumerate()
+                .map(|(local_i, &id)| {
+                    let x = if let Some(img_vec) = self.image_embeds.as_ref().and_then(|m| m.get(&(embedding_offset + local_i))) {
+                        // Inkling 2 Mini vision spec: do NOT apply token_embd_norm to encoded image embeddings.
+                        img_vec.clone()
+                    } else {
+                        self.embedding(id)?
+                    };
                     Ok(TokenState {
-                        x: self.embedding(id)?,
+                        x,
                         ..Default::default()
                     })
                 })

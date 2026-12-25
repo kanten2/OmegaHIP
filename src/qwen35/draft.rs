@@ -253,14 +253,29 @@ fn read_ids(h:&QwenHip,src:Ptr,n:usize,vocab:usize)->Result<Vec<usize>>{
 }
 
 impl Qwen35Engine {
-    fn verify_rows(&self,st:&Qwen35State,df:&Draft,ids:&[usize],pos:usize,all:bool)->Result<Vec<usize>>{
+    fn verify_rows(&self,st:&Qwen35State,df:&Draft,ids:&[usize],pos:usize,all:bool,mrope_delta:Option<i32>)->Result<Vec<usize>>{
         let h=&self.hip;
         let s=&self.scratch;
         let k=&h.kernels;
         let d=&self.d;
         write_ids(h,s.tokens.ptr(),ids)?;
         h.copy_h2d_sync(s.ctrl.offset(4),&(pos as i32).to_le_bytes())?;
-        self.record_forward(st,h.stream,ids.len(),s.tokens.ptr(),s.ctrl.offset(4),None,None,Some((df,all && ids.len()>1)))?;
+        let vision_override = if let Some(delta) = mrope_delta {
+            let d_pos3d = self.pos_3d_buf.as_ref().ok_or("vision M-RoPE buffer not initialized")?.ptr();
+            let mut p3_bytes = Vec::with_capacity(ids.len() * 16);
+            for j in 0..ids.len() {
+                let p = (pos + j) as i32;
+                let rp = p - delta;
+                for v in [p, rp, rp, rp] {
+                    p3_bytes.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            h.copy_h2d_sync(d_pos3d, &p3_bytes)?;
+            Some((&[][..], d_pos3d))
+        } else {
+            None
+        };
+        self.record_forward(st,h.stream,ids.len(),s.tokens.ptr(),s.ctrl.offset(4),None,None,Some((df,all && ids.len()>1)),vision_override)?;
         let groups=d.vocab.div_ceil(16) as u32;
         let start=if all{0}else{ids.len()-1};
         for i in start..ids.len(){
@@ -294,7 +309,7 @@ impl Qwen35Engine {
         let mut anchor=0;
         while pos < prompt.len() {
             let chunk=&prompt[pos..pos+chunk_len(prompt.len()-pos,self.prefill_width)];
-            anchor=self.verify_rows(st,&df,chunk,pos,false)?[0];
+            anchor=self.verify_rows(st,&df,chunk,pos,false,None)?[0];
             df.inject(h,pos,chunk.len())?;
             pos+=chunk.len();
         }
@@ -392,6 +407,12 @@ impl Qwen35Engine {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn verify_round(&self,st:&Qwen35State,df:&Draft,pos:usize,anchor:usize,
         remaining:usize,end:&[usize],pad_tail:bool,retain:bool)->Result<Round>{
+        self.verify_round_mm(st, df, pos, anchor, remaining, end, pad_tail, retain, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn verify_round_mm(&self,st:&Qwen35State,df:&Draft,pos:usize,anchor:usize,
+        remaining:usize,end:&[usize],pad_tail:bool,retain:bool,mrope_delta:Option<i32>)->Result<Round>{
         let h=&self.hip;
         let checkpoint=|restore:bool|->Result<()>{
             for (buf,saved) in [&st.conv,&st.ssm].into_iter().zip(&df.undo){
@@ -417,7 +438,7 @@ impl Qwen35Engine {
                 && df.block<=self.context.saturating_sub(pos);
             if padded { inputs.push(anchor); }
             let physical=inputs.len();
-            let mut verified=self.verify_rows(st,df,&inputs,pos,true)?;
+            let mut verified=self.verify_rows(st,df,&inputs,pos,true,mrope_delta)?;
             verified.truncate(logical);
             inputs.truncate(logical);
             let verify_ms=t.elapsed().as_secs_f64()*1000.;
@@ -437,7 +458,7 @@ impl Qwen35Engine {
                             physical as i32,used as i32,d.conv_dim as i32,d.h_k as i32,d.h_v as i32,d.s as i32)?;
                     } else {
                         checkpoint(true)?;
-                        self.verify_rows(st,df,&inputs[..used],pos,false)?;
+                        self.verify_rows(st,df,&inputs[..used],pos,false,mrope_delta)?;
                     }
                 }
                 df.inject(h,pos,used)?;

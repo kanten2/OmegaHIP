@@ -136,7 +136,7 @@ pub fn router(app:Router,state:Shared,addr:SocketAddr)->Router{
             let Ok(guard)=state.control.manager.clone().try_lock_owned() else{return error(StatusCode::CONFLICT,"Router busy")};
             exclusive(&state.control,async {
                 let mut lease=Pending(guard);
-                let url=lease.0.prepare(&state,&model.id,None).await.map_err(|_|"Model load failed")?;
+                let url=lease.0.prepare(&state,&model.id,None,false,None).await.map_err(|_|"Model load failed")?;
                 let target=format!("{}/api/system/bench",url.trim_end_matches("/v1"));
                 state.client.post(target).json(&json!({"model":model.upstream_model,"tokens":n})).send().await
                     .and_then(|r|r.error_for_status()).map_err(|_|"Benchmark interrupted")?.json().await.map_err(|_|"Invalid result")

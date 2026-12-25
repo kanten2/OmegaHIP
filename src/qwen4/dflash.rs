@@ -137,7 +137,8 @@ pub(super) struct Qwen4Draft {
     rope_base: f32,
     cap: f32,
     use_graph: bool,
-    propose_graph: Option<CapturedGraph>,
+    use_short_graph: bool,
+    propose_graphs: [Option<CapturedGraph>; 3],
 }
 
 impl Qwen4Draft {
@@ -387,7 +388,8 @@ impl Qwen4Draft {
             rope_base,
             cap,
             use_graph: std::env::var("QWEN4_DFLASH_GRAPH").as_deref() != Ok("0"),
-            propose_graph: None,
+            use_short_graph: std::env::var("QWEN4_DFLASH_SHORT_GRAPH").as_deref() != Ok("0"),
+            propose_graphs: [None, None, None],
         })
     }
 
@@ -492,6 +494,7 @@ impl Qwen4Draft {
         embed: Ptr,
         embed_fmt: u32,
         output: Matrix,
+        active: usize,
     ) -> Result<()> {
         let m = self.block;
         let w = self.width;
@@ -566,8 +569,7 @@ impl Qwen4Draft {
                 w as i32, self.group as i32, self.kernel as i32, 1i32, 1i32);
         }
 
-        // 3. Output norm + shared target lm_head (Q6_K m=7) + low-rank lattice selector
-        let active = m - 1;
+        // 3. Output norm + shared target lm_head (Q6_K m=2/3/7) + low-rank lattice selector
         let groups = self.vocab.div_ceil(256);
         let x_sub = self.x.offset(w * 4);
         let scores_sub = self.scores.offset(self.vocab * 4);
@@ -595,11 +597,31 @@ impl Qwen4Draft {
                 self.sel_prev.fmt as i32, self.sel_next.fmt as i32);
         }
         launch_on!(hip, stream, self.ops["draft_walk"], (1, 1, 1), 1, 0;
-            self.best.ptr(), self.lattice.ptr(), self.out_ids.ptr(), self.top_k as i32, m as i32);
+            self.best.ptr(), self.lattice.ptr(), self.out_ids.ptr(), self.top_k as i32, (active + 1) as i32);
         Ok(())
     }
 
-    /// Proposes `block - 1` (7) speculative tokens starting from `anchor` at `self.len`.
+    /// Pre-captures DFlash 2 HIP Graphs at load so request #1 pays 0 ms capture overhead.
+    pub(super) fn warmup_graphs(
+        &mut self,
+        hip: &QwenHip,
+        v_batch: &batch::Batch<'_>,
+        embed: Ptr,
+        embed_fmt: u32,
+        output: Matrix,
+    ) -> Result<()> {
+        if self.use_short_graph && self.block == 8 {
+            for want in [2usize, 3, 7] {
+                let _ = self.propose(hip, v_batch, embed, embed_fmt, output, 0, want)?;
+            }
+        } else {
+            let _ = self.propose(hip, v_batch, embed, embed_fmt, output, 0, self.block - 1)?;
+        }
+        self.reset();
+        Ok(())
+    }
+
+    /// Proposes up to `want` speculative tokens (clamped to `2`, `3`, or `block - 1`) starting from `anchor`.
     pub(super) fn propose(
         &mut self,
         hip: &QwenHip,
@@ -608,9 +630,10 @@ impl Qwen4Draft {
         embed_fmt: u32,
         output: Matrix,
         anchor: u32,
+        want: usize,
     ) -> Result<Vec<u32>> {
         let m = self.block;
-        let active = m - 1;
+        let (slot, active) = select_propose_active(self.use_short_graph, m - 1, want);
 
         let mut host_ids = [self.mask; 8];
         host_ids[0] = anchor;
@@ -622,15 +645,15 @@ impl Qwen4Draft {
         hip.copy_h2d_sync(self.params_buf.ptr(), &param_bytes)?;
 
         if self.use_graph {
-            if self.propose_graph.is_none() {
+            if self.propose_graphs[slot].is_none() {
                 let g = CapturedGraph::capture(&hip.api, hip.stream, |stream| {
-                    self.record_propose(hip, stream, v_batch, embed, embed_fmt, output)
+                    self.record_propose(hip, stream, v_batch, embed, embed_fmt, output, active)
                 })?;
-                self.propose_graph = Some(g);
+                self.propose_graphs[slot] = Some(g);
             }
-            self.propose_graph.as_ref().unwrap().launch(hip.stream)?;
+            self.propose_graphs[slot].as_ref().unwrap().launch(hip.stream)?;
         } else {
-            self.record_propose(hip, hip.stream, v_batch, embed, embed_fmt, output)?;
+            self.record_propose(hip, hip.stream, v_batch, embed, embed_fmt, output, active)?;
         }
 
         let mut raw = vec![0u8; active * 4];
@@ -645,6 +668,20 @@ impl Qwen4Draft {
             proposals.push(id as u32);
         }
         Ok(proposals)
+    }
+}
+
+#[inline]
+fn select_propose_active(use_short_graph: bool, max_active: usize, want: usize) -> (usize, usize) {
+    if !use_short_graph || max_active != 7 {
+        return (2, max_active);
+    }
+    if want <= 2 {
+        (0, 2)
+    } else if want <= 3 {
+        (1, 3)
+    } else {
+        (2, max_active)
     }
 }
 
@@ -713,5 +750,15 @@ mod tests {
         // Reject unaligned k for Q4_K (requires k % 256 == 0) while Q8_0 allows k % 32 == 0
         assert!(validate_quant_matrix("selector_predecessor.weight", 8, &[128, 248320], 128, 248320).is_ok());
         assert!(validate_quant_matrix("selector_predecessor.weight", 12, &[128, 248320], 128, 248320).is_err());
+    }
+
+    #[test]
+    fn short_graph_active_selection() {
+        assert_eq!(select_propose_active(true, 7, 1), (0, 2));
+        assert_eq!(select_propose_active(true, 7, 2), (0, 2));
+        assert_eq!(select_propose_active(true, 7, 3), (1, 3));
+        assert_eq!(select_propose_active(true, 7, 4), (2, 7));
+        assert_eq!(select_propose_active(true, 7, 7), (2, 7));
+        assert_eq!(select_propose_active(false, 7, 2), (2, 7));
     }
 }

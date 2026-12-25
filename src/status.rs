@@ -24,7 +24,7 @@ pub fn route(app:Router,c:Arc<control::Control>,addr:SocketAddr)->Router{
         let c=c.clone();
         let client=client.clone();
         async move{
-            if !control::allowed(&headers,addr){return error(StatusCode::FORBIDDEN,"Local origin required")}
+            if !control::allowed_or_key(&headers,addr,&c){return error(StatusCode::FORBIDDEN,"Local origin required")}
             let live=c.live.lock().unwrap().clone();
             let mut state=if live.state.is_empty(){"idle"}else{live.state};
             let system=doctor::system();

@@ -8,14 +8,35 @@ let active = null, follow = true, editing = null;
 let settings = {temperature: 0.7, topP: 0.9, limit: "", seed: "", system: "", stops: ""};
 
 const languageKey = "omegahip.ui.language";
-let language = /^ja(?:-|$)/i.test(navigator.language) ? "ja" : "en";
+const supportedLanguages = Object.keys(messages);
+function resolveLanguage(list) {
+  for (const item of list || []) {
+    if (!item || typeof item !== "string") continue;
+    const raw = item.trim();
+    if (Object.hasOwn(messages, raw)) return raw;
+    const low = raw.toLowerCase().replace(/_/g, "-");
+    if (low === "en-au" || low.startsWith("en-au-")) return "en-AU";
+    if (low.startsWith("ja")) return "ja";
+    if (low.startsWith("zh-hant") || low.startsWith("zh-tw") || low.startsWith("zh-hk") || low.startsWith("zh-mo")) return "zh-Hant";
+    if (low.startsWith("zh")) return "zh-Hans";
+    if (low.startsWith("ko")) return "ko";
+    if (low.startsWith("es")) return "es";
+    if (low.startsWith("pt")) return "pt-BR";
+    if (low.startsWith("de")) return "de";
+    if (low.startsWith("fr")) return "fr";
+    if (low.startsWith("en")) return "en";
+  }
+  return "en";
+}
+let language = resolveLanguage(navigator.languages?.length ? navigator.languages : [navigator.language]);
 try {
   const saved = localStorage.getItem(languageKey);
-  if (saved === "en" || saved === "ja") language = saved;
+  if (saved && Object.hasOwn(messages, saved)) language = saved;
 } catch { /* Storage may be blocked. */ }
 function tr(key,params={}) {
   if (!key?.startsWith("@")) return key ?? "";
-  const text = messages[language][key.slice(1)];
+  const id = key.slice(1);
+  const text = messages[language]?.[id] ?? messages.en[id];
   if (text == null) throw new Error(key);
   return text.replace(/\{(\w+)\}/g, (_,name)=>params[name] ?? "—");
 }
@@ -58,14 +79,23 @@ for (const node of document.body.querySelectorAll("*")) {
 }
 function languageControl() {
   document.documentElement.lang = language;
-  const next = language === "ja" ? "en" : "ja";
-  const button = $("language");
-  button.lang = next;
-  button.textContent = messages[next].languageName;
-  button.title = messages[next].switchLanguage;
+  const select = $("language");
+  if (!select.options.length) {
+    for (const loc of supportedLanguages) {
+      const opt = document.createElement("option");
+      opt.value = loc;
+      opt.lang = loc;
+      opt.textContent = messages[loc].languageName;
+      select.append(opt);
+    }
+  }
+  select.value = language;
+  select.title = messages[language].switchLanguage;
 }
-$("language").onclick = () => {
-  language = language === "ja" ? "en" : "ja";
+$("language").onchange = () => {
+  const chosen = $("language").value;
+  if (!Object.hasOwn(messages, chosen)) return;
+  language = chosen;
   try { localStorage.setItem(languageKey, language); } catch { /* Session only. */ }
   languageControl();
   const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
@@ -73,6 +103,7 @@ $("language").onclick = () => {
   parameters();
   if (snapshot) drawStatus(snapshot);
   renderCatalog();
+  renderChatList();
   if (follow) scrollEnd();
 };
 languageControl();
@@ -236,11 +267,19 @@ function parameters() {
   );
 }
 const modeKey = id => "omegahip.prefill." + id;
+const ctxKey = id => "omegahip.ctx." + id;
 const sessionModes = new Map();
+const sessionCtx = new Map();
 function canSetMode(id) {
   const arch = fitness(id)?.architecture;
-  return preload && ((arch === "qwen4exp" && catalog?.gpu?.verified_xtx === true) ||
-    (arch === "muse-glimmer" && catalog?.gpu?.gfx === "gfx1100"));
+  const g = catalog?.gpu;
+  const wmmaGpu = g?.has_wmma === true || g?.verified_xtx === true || String(g?.gfx || "").startsWith("gfx11");
+  return preload && wmmaGpu && (arch === "qwen4exp" || arch === "muse-glimmer");
+}
+function savedCtx(id) {
+  let v = sessionCtx.get(id);
+  try { v = localStorage.getItem(ctxKey(id)) ?? v; } catch {}
+  return ["4096","16384","32768","65536","131072"].includes(v) ? v : "auto";
 }
 function savedMode(id) {
   if (!canSetMode(id)) return;
@@ -276,6 +315,7 @@ function openSettings() {
   for (const [key,value] of Object.entries(settings)) $(key).value = value;
   $("tempRange").value = settings.temperature;
   $("pRange").value = settings.topP;
+  if ($("ctxSelect")) $("ctxSelect").value = model.value ? savedCtx(model.value) : "auto";
   $("seed").setCustomValidity("");
   $("drawer").showModal();
 }
@@ -299,8 +339,15 @@ $("options").onsubmit = event => {
     temperature: Number($("temperature").value), topP: Number($("topP").value),
     limit: $("limit").value, seed, system:$("system").value, stops:$("stops").value
   };
+  const nextCtx = $("ctxSelect") ? $("ctxSelect").value : "auto";
+  const prevCtx = model.value ? savedCtx(model.value) : "auto";
+  if (model.value && $("ctxSelect")) {
+    sessionCtx.set(model.value, nextCtx);
+    try { localStorage.setItem(ctxKey(model.value), nextCtx); } catch {}
+  }
   parameters();
   $("drawer").close();
+  if (model.value && preload && nextCtx !== prevCtx && !active) model.onchange();
 };
 const thinkingByModel = new Map();
 let respondingModel, preload = false, loading = false;
@@ -330,9 +377,12 @@ model.onchange = async () => {
   syncControls();
   lastActions();
   try {
+    const ctxVal = savedCtx(id);
+    const loadPayload = {model:id, prefill_mode:mode};
+    if (ctxVal !== "auto") loadPayload.context = Number(ctxVal);
     const response = await fetch("/api/models/load", {
       method:"POST", headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({model:id,prefill_mode:mode}), signal:controller.signal
+      body:JSON.stringify(loadPayload), signal:controller.signal
     });
     const result = await response.json();
     if (controller !== active) return;
@@ -366,17 +416,24 @@ $("think").onclick = () => {
   $("think").setAttribute("aria-pressed", String(!enabled));
 };
 
-function requestFor(question) {
+function userContent(text, images) {
+  if (!images || !images.length) return text;
+  const parts = [];
+  for (const img of images) parts.push({ type: "image_url", image_url: { url: img.dataUrl } });
+  if (text) parts.push({ type: "text", text });
+  return parts;
+}
+function requestFor(question, images = []) {
   const messages = [];
   if (settings.system.trim()) messages.push({role:"system",content:settings.system});
   for (const turn of turns) {
     if (!turn.complete || !turn.body.trim()) continue;
-    messages.push({role:"user",content:turn.question});
+    messages.push({role:"user",content:userContent(turn.question, turn.images)});
     const answer = {role:"assistant",content:turn.body};
     if (turn.thought) answer.reasoning_content = turn.thought;
     messages.push(answer);
   }
-  messages.push({role:"user",content:question});
+  messages.push({role:"user",content:userContent(question, images)});
   const request = {
     model:model.value, messages, stream:true, stream_options:{include_usage:true},
     chat_template_kwargs:{enable_thinking:$("think").getAttribute("aria-pressed") === "true"},
@@ -403,7 +460,8 @@ scrollBox.onscroll = () => {
 $("latest").onclick = scrollEnd;
 function syncControls() {
   updateModeButton();
-  submit.disabled = !active && (!input.value.trim() || !model.value);
+  updateVisionBadge();
+  submit.disabled = !active && ((!input.value.trim() && !pendingAttachments.length) || !model.value);
   submit.classList.toggle("running", !!active);
   submit.replaceChildren(icon(active ? "square" : "send"));
   labelButton(submit,loading ? "@cancel_loading" : active ? "@stop_generation" : "@send");
@@ -434,7 +492,7 @@ for (const suggestion of document.querySelectorAll("[data-prompt]")) {
   };
 }
 
-function addTurn(question) {
+function addTurn(question, images = []) {
   const card = el("article","turn");
   const author = el("div","author",""), controls = el("div","buttons");
   const userActions = el("div","user-actions");
@@ -447,9 +505,26 @@ function addTurn(question) {
   details.append(summary,reasoning);
   details.hidden = meta.hidden = true;
   meta.append(metrics,controls);
-  card.append(el("div","user",question),userActions,author,details,answer,status,meta);
+  const userBubble = el("div","user");
+  if (images && images.length) {
+    const gallery = el("div","user-images");
+    for (const img of images) {
+      const pic = document.createElement("img");
+      pic.className = "user-thumb";
+      pic.src = img.dataUrl;
+      pic.alt = img.name || "image";
+      pic.title = img.name || "";
+      pic.onclick = () => pic.classList.toggle("expanded");
+      gallery.append(pic);
+    }
+    userBubble.append(gallery);
+  }
+  if (question) {
+    userBubble.append(el("div","user-text",question));
+  }
+  card.append(userBubble,userActions,author,details,answer,status,meta);
   historyView.append(card);
-  const turn = {card,question,body:"",complete:false,controls,userActions,answer,metrics,status};
+  const turn = {card,question,images:images || [],body:"",complete:false,controls,userActions,answer,metrics,status};
   turns.push(turn);
   let lastBody = "", open = false;
   turn.render = () => {
@@ -480,7 +555,7 @@ function lastActions() {
   if (active) return;
   t.userActions.append(action("pen","@edit_prompt",() => edit(t,false),true));
   if (t.complete && t.body) t.controls.append(action("pen","@edit_response",() => edit(t,true)));
-  t.controls.append(action("redo","@regenerate",() => generate(t.question,true),true));
+  t.controls.append(action("redo","@regenerate",() => generate(t.question,true,t.images || []),true));
 }
 
 function edit(turn, answer) {
@@ -497,7 +572,7 @@ $("editForm").onsubmit = event => {
   const value = $("revision").value.trim();
   if (!value) return;
   $("editor").close();
-  if (!answer) return generate(value,true);
+  if (!answer) return generate(value,true,turn.images || []);
   turn.body = value;
   turn.thought = "";
   turn.render();
@@ -533,14 +608,14 @@ function showMetrics(turn) {
   }
 }
 
-async function generate(question, replace = false) {
-  if (active || !model.value || !question.trim()) return;
+async function generate(question, replace = false, images = []) {
+  if (active || !model.value || (!question.trim() && !images.length)) return;
   const controller = new AbortController();
   active = controller;
   if (replace) turns.pop().card.remove();
   lastActions();
-  const request = requestFor(question);
-  const turn = addTurn(question);
+  const request = requestFor(question, images);
+  const turn = addTurn(question, images);
   follow = true;
   resizeInput();
   let raw = "", separate = "", failure = "", detail = "", frameId = 0;
@@ -595,6 +670,7 @@ async function generate(question, replace = false) {
     showMetrics(turn);
     lastActions();
     syncControls();
+    saveCurrentChat();
     if (follow) scrollEnd();
   }
 }
@@ -643,22 +719,36 @@ $("composer").onsubmit = event => {
     active.abort();
     return;
   }
-  if (input.value.trim() && model.value) {
-    const question = input.value;
+  if ((input.value.trim() || pendingAttachments.length) && model.value) {
+    let question = input.value;
+    const textAtts = pendingAttachments.filter(a => !a.isImage);
+    const imgAtts = pendingAttachments.filter(a => a.isImage);
+    if (textAtts.length) {
+      const blocks = textAtts.map(a => "```" + a.lang + "\n// " + a.name + "\n" + a.text + "\n```").join("\n\n");
+      question = blocks + (question.trim() ? "\n\n" + question : "");
+    }
+    if (pendingAttachments.length) {
+      pendingAttachments.length = 0;
+      renderAttachments();
+    }
     input.value = "";
-    generate(question);
+    generate(question, false, imgAtts);
   }
 };
 submit.formNoValidate = true;
 $("newChat").onclick = () => {
   active?.abort();
   active = null;
+  currentChatId = null;
   turns.length = 0;
   editing = null;
+  pendingAttachments.length = 0;
+  renderAttachments();
   historyView.replaceChildren();
   input.value = "";
   follow = true;
   resizeInput();
+  renderChatList();
   input.focus();
 };
 
@@ -671,7 +761,12 @@ async function loadModels() {
     if (!response.ok) throw new Error();
     const {data,catalog:updated} = await response.json();
     catalog=updated;
-    const ids = data.map(m => m.id).filter(id => typeof id === "string" && id);
+    visionModels.clear();
+    for (const m of data) {
+      if (m.variant !== "fast" && m.info?.meta?.capabilities?.vision) visionModels.add(m.id);
+    }
+    // Built-in Web UI uses its Standard/Fast toggle button, so hide `-Fast` virtual aliases here.
+    const ids = data.filter(m => m.variant !== "fast").map(m => m.id).filter(id => typeof id === "string" && id);
     if (!ids.length && !catalog) throw new Error();
     preload = response.headers.get("x-rocm-model-load") === "1";
     const options = ids.map(id => new Option(id,id));
@@ -898,6 +993,11 @@ async function poll(){
 }
 parameters();
 let catalog;
+const visionModels = new Set();
+function updateVisionBadge() {
+  const badge = $("visionBadge");
+  if (badge) badge.hidden = !(model.value && visionModels.has(model.value));
+}
 const fitness=id=>catalog?.models.find(row=>row.id===id)?.fitness;
 const gib=n=>n?(n/2**30).toFixed(2):"—";
 const fitLabels={recommended:"@fitOK",fits_reduced:"@fitReduced",insufficient_vram:"@fitLow",unknown:"@fitCheck"};
@@ -924,9 +1024,11 @@ function renderCatalog(){
     if(p.status!=="recommended")labels.push(tr(fitLabels[p.status]));
     if(p.architecture==="qwen4exp")labels.push(tr("@fitMtp"));
     if(catalog.models.find(m=>m.id===option.value)?.paired)labels.push(tr("@fitPaired"));
+    if(visionModels.has(option.value))labels.push(tr("@fitVision"));
     if(p.ram_warning)labels.push(tr("@fitRAMShort"));
     option.textContent=labels.join(" · ");
   }
+  updateVisionBadge();
   describe(fitness(model.value));
   $("missingFiles").hidden=!catalog.missing.length;
   $("missingFiles").replaceChildren(...catalog.missing.map(name=>el("div","",tr("@fitMissing")+" · "+name)));
@@ -985,4 +1087,332 @@ $("scanModels").onclick=$("scanAgain").onclick=async()=>{
     setLabel($("scanNote"),"@fitDone");
   }catch{setLabel($("scanNote"),"@fitFail")}
 };
+// --- Phase 10-C: Text/Code D&D Attachments + IndexedDB Conversation History ---
+const pendingAttachments = [];
+const TEXT_EXTS = new Set(["txt","md","rs","py","js","ts","tsx","jsx","json","csv","log","c","cpp","cc","h","hpp","hip","ps1","sh","toml","yaml","yml","html","css","xml","sql","go","java","kt","rb","php","ini","cfg"]);
+const IMAGE_EXTS = new Set(["png","jpg","jpeg","webp","bmp","gif"]);
+function renderAttachments() {
+  const box = $("attachments");
+  if (!box) return;
+  box.hidden = !pendingAttachments.length;
+  box.replaceChildren(...pendingAttachments.map((a, idx) => {
+    const chip = el("span", "attChip");
+    if (a.isImage) {
+      const thumb = document.createElement("img");
+      thumb.src = a.dataUrl;
+      thumb.alt = a.name;
+      chip.append(thumb, el("span", "", `${a.name} (${a.meta})`));
+    } else {
+      const estTok = Math.max(1, Math.round(a.text.length / 3.5));
+      const tag = a.meta ? `${a.meta} · ` : "";
+      const trunc = a.truncated ? " · ⚠ truncated" : "";
+      chip.append(el("span", "", `${a.name} (${tag}~${estTok.toLocaleString()} tok${trunc})`));
+    }
+    const rm = el("button", "", "×");
+    rm.type = "button";
+    rm.onclick = () => { pendingAttachments.splice(idx, 1); renderAttachments(); syncControls(); };
+    chip.append(rm);
+    return chip;
+  }));
+}
+function readAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result || ""));
+    r.onerror = () => reject(r.error);
+    r.readAsDataURL(file);
+  });
+}
+function transcodeDataUrl(dataUrl, maxSide = 320, quality = 0.72) {
+  return new Promise(resolve => {
+    if (typeof Image === "undefined" || typeof document === "undefined") return resolve(dataUrl);
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const w = img.naturalWidth || img.width;
+        const h = img.naturalHeight || img.height;
+        if (!w || !h) return resolve(dataUrl);
+        const scale = Math.min(1, maxSide / Math.max(w, h));
+        const cw = Math.max(1, Math.round(w * scale));
+        const ch = Math.max(1, Math.round(h * scale));
+        const canvas = document.createElement("canvas");
+        canvas.width = cw;
+        canvas.height = ch;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) return resolve(dataUrl);
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(0, 0, cw, ch);
+        ctx.drawImage(img, 0, 0, cw, ch);
+        const out = canvas.toDataURL("image/jpeg", quality);
+        resolve(out && out.length < dataUrl.length ? out : dataUrl);
+      } catch { resolve(dataUrl); }
+    };
+    img.onerror = () => resolve(dataUrl);
+    img.src = dataUrl;
+  });
+}
+async function ingestFiles(fileList) {
+  const docApi = typeof OmegaDocExtract !== "undefined" ? OmegaDocExtract : null;
+  for (const file of fileList) {
+    const ext = (file.name.split(".").pop() || "").toLowerCase();
+    if (file.type.startsWith("image/") || IMAGE_EXTS.has(ext)) {
+      if (file.size > 20 * 1024 * 1024) {
+        setLabel(loadState, "@attach_rejected");
+        loadState.className = "error";
+        loadState.hidden = false;
+        continue;
+      }
+      const dataUrl = await readAsDataUrl(file);
+      const kb = Math.max(1, Math.round(file.size / 1024));
+      pendingAttachments.push({ name: file.name || "pasted.png", isImage: true, dataUrl, meta: `${kb} KB`, text: "" });
+      continue;
+    }
+    if (docApi && docApi.DOC_EXTS.has(ext)) {
+      if (file.size > docApi.MAX_DOC_BYTES) {
+        setLabel(loadState, "@attach_rejected");
+        loadState.className = "error";
+        loadState.hidden = false;
+        continue;
+      }
+      try {
+        const res = await docApi.extractDocument(file.name, await file.arrayBuffer());
+        if (res.scannedImages && res.scannedImages.length) {
+          if (model.value && !visionModels.has(model.value)) {
+            setLabel(loadState, "@attach_pdf_vision_needed");
+            loadState.className = "error";
+            loadState.hidden = false;
+            continue;
+          }
+          for (const pageImg of res.scannedImages) {
+            const finalUrl = pageImg.dataUrl.startsWith("data:image/bmp;") && pageImg.bytes > 512 * 1024
+              ? await transcodeDataUrl(pageImg.dataUrl, 2048, 0.88)
+              : pageImg.dataUrl;
+            pendingAttachments.push({
+              name: pageImg.name,
+              isImage: true,
+              dataUrl: finalUrl,
+              meta: pageImg.meta,
+              text: ""
+            });
+          }
+          loadState.hidden = false;
+          loadState.className = "ready";
+          loadState.textContent = tr("@attach_pdf_scanned_ocr", { n: String(res.scannedImages.length) });
+          continue;
+        }
+        if (res.error === "no_text" || !res.text.trim()) {
+          setLabel(loadState, "@attach_pdf_no_text");
+          loadState.className = "error";
+          loadState.hidden = false;
+          continue;
+        }
+        pendingAttachments.push({ name: file.name, lang: ext === "xlsx" || ext === "docx" ? "markdown" : "text", text: res.text, meta: res.meta, truncated: !!res.truncated });
+      } catch {
+        setLabel(loadState, "@attach_doc_failed");
+        loadState.className = "error";
+        loadState.hidden = false;
+      }
+      continue;
+    }
+    if (file.size > 2 * 1024 * 1024 || (!TEXT_EXTS.has(ext) && !file.type.startsWith("text/"))) {
+      setLabel(loadState, "@attach_rejected");
+      loadState.className = "error";
+      loadState.hidden = false;
+      continue;
+    }
+    const text = await file.text();
+    if (text.includes("\0")) {
+      setLabel(loadState, "@attach_rejected");
+      loadState.className = "error";
+      loadState.hidden = false;
+      continue;
+    }
+    pendingAttachments.push({ name: file.name, lang: ext || "text", text, meta: "" });
+  }
+  renderAttachments();
+  syncControls();
+}
+if ($("attach") && $("fileInput")) {
+  $("attach").onclick = () => $("fileInput").click();
+  $("fileInput").onchange = () => { if ($("fileInput").files.length) ingestFiles($("fileInput").files); $("fileInput").value = ""; };
+  const comp = $("composer");
+  comp.ondragover = e => { e.preventDefault(); comp.classList.add("dragover"); };
+  comp.ondragleave = () => comp.classList.remove("dragover");
+  comp.ondrop = e => { e.preventDefault(); comp.classList.remove("dragover"); if (e.dataTransfer?.files?.length) ingestFiles(e.dataTransfer.files); };
+  input.onpaste = e => {
+    const items = [...(e.clipboardData?.items || [])].filter(it => it.type?.startsWith("image/"));
+    if (items.length) {
+      e.preventDefault();
+      const files = items.map(it => it.getAsFile()).filter(Boolean);
+      if (files.length) ingestFiles(files);
+    }
+  };
+}
+
+let currentChatId = null;
+let savedChats = [];
+const DB_NAME = "omegahip.chats.v1";
+const STORE_NAME = "chats";
+function openChatDb() {
+  if (typeof indexedDB === "undefined") return Promise.resolve(null);
+  return new Promise(resolve => {
+    try {
+      const req = indexedDB.open(DB_NAME, 1);
+      req.onupgradeneeded = () => {
+        if (!req.result.objectStoreNames.contains(STORE_NAME)) {
+          req.result.createObjectStore(STORE_NAME, { keyPath: "id" });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch { resolve(null); }
+  });
+}
+async function loadSavedChats() {
+  const db = await openChatDb();
+  if (!db) return;
+  savedChats = await new Promise(resolve => {
+    const tx = db.transaction(STORE_NAME, "readonly");
+    const req = tx.objectStore(STORE_NAME).getAll();
+    req.onsuccess = () => resolve((req.result || []).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)));
+    req.onerror = () => resolve([]);
+  });
+  renderChatList();
+}
+async function saveCurrentChat() {
+  const valid = [];
+  for (const t of turns) {
+    if (!t.complete && !t.body.trim()) continue;
+    const savedImgs = [];
+    for (const img of (t.images || [])) {
+      if (!img.thumbDataUrl && img.dataUrl && img.dataUrl.length > 48 * 1024) {
+        img.thumbDataUrl = await transcodeDataUrl(img.dataUrl, 320, 0.72);
+      }
+      savedImgs.push({ name: img.name || "image", dataUrl: img.thumbDataUrl || img.dataUrl });
+    }
+    valid.push({
+      question: t.question,
+      images: savedImgs,
+      body: t.body, thought: t.thought || "", complete: !!t.complete
+    });
+  }
+  if (!valid.length) return;
+  if (!currentChatId) currentChatId = "chat-" + Date.now() + "-" + Math.random().toString(36).slice(2, 7);
+  const title = valid[0].question.replace(/\s+/g, " ").trim().slice(0, 48) || valid[0].images?.[0]?.name || "Chat";
+  const record = { id: currentChatId, title, model: model.value || "", updatedAt: Date.now(), turns: valid };
+  const idx = savedChats.findIndex(c => c.id === currentChatId);
+  if (idx >= 0) savedChats[idx] = record; else savedChats.unshift(record);
+  savedChats.sort((a, b) => b.updatedAt - a.updatedAt);
+  renderChatList();
+  const db = await openChatDb();
+  if (db) {
+    try {
+      const tx = db.transaction(STORE_NAME, "readwrite");
+      tx.objectStore(STORE_NAME).put(record);
+    } catch {}
+  }
+}
+async function deleteSavedChat(id) {
+  savedChats = savedChats.filter(c => c.id !== id);
+  if (currentChatId === id) currentChatId = null;
+  renderChatList();
+  const db = await openChatDb();
+  if (db) {
+    try {
+      const tx = db.transaction(STORE_NAME, "readwrite");
+      tx.objectStore(STORE_NAME).delete(id);
+    } catch {}
+  }
+}
+function openSavedChat(rec) {
+  if (active) return;
+  currentChatId = rec.id;
+  turns.length = 0;
+  editing = null;
+  historyView.replaceChildren();
+  for (const item of rec.turns) {
+    const t = addTurn(item.question, item.images || []);
+    t.body = item.body || "";
+    t.thought = item.thought || "";
+    t.complete = item.complete !== false;
+    t.ended = true;
+    t.render();
+  }
+  lastActions();
+  syncControls();
+  renderChatList();
+  scrollEnd();
+}
+function renderChatList() {
+  const list = $("chatList");
+  if (!list) return;
+  const q = ($("chatSearch")?.value || "").trim().toLowerCase();
+  const filtered = savedChats.filter(c => !q || c.title.toLowerCase().includes(q) || c.turns.some(t => t.question.toLowerCase().includes(q)));
+  if (!filtered.length) {
+    list.replaceChildren(el("div", "note", tr("@no_saved_chats")));
+    return;
+  }
+  list.replaceChildren(...filtered.map(c => {
+    const row = el("div", "chatItem" + (c.id === currentChatId ? " active" : ""));
+    row.setAttribute("role", "listitem");
+    const title = el("span", "title", c.title);
+    row.onclick = () => openSavedChat(c);
+    const del = el("button", "del");
+    del.type = "button";
+    labelButton(del, "@delete_chat");
+    del.append(icon("trash"));
+    del.onclick = e => { e.stopPropagation(); deleteSavedChat(c.id); };
+    row.append(title, del);
+    return row;
+  }));
+}
+if ($("toggleHistory") && $("sidebar")) {
+  const setOpen = open => {
+    document.body.classList.toggle("sidebar-open", open);
+    $("sidebar").setAttribute("aria-hidden", String(!open));
+    $("sidebar").inert = !open;
+    $("toggleHistory").setAttribute("aria-expanded", String(open));
+  };
+  $("toggleHistory").onclick = () => setOpen(!document.body.classList.contains("sidebar-open"));
+  if ($("closeSidebar")) $("closeSidebar").onclick = () => setOpen(false);
+  if ($("chatSearch")) $("chatSearch").oninput = renderChatList;
+  const downloadBlob = (name, mime, text) => {
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([text], { type: mime }));
+    a.download = name;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  };
+  if ($("exportMd")) $("exportMd").onclick = () => {
+    if (!turns.length) return;
+    const md = turns.map(t => `## User\n\n${t.question}\n\n## Assistant\n\n${t.body}`).join("\n\n---\n\n");
+    downloadBlob("omegahip-chat.md", "text/markdown;charset=utf-8", md);
+  };
+  if ($("exportJson")) $("exportJson").onclick = () => {
+    downloadBlob("omegahip-chats.json", "application/json;charset=utf-8", JSON.stringify(savedChats, null, 2));
+  };
+  if ($("importJson") && $("importFile")) {
+    $("importJson").onclick = () => $("importFile").click();
+    $("importFile").onchange = async () => {
+      const file = $("importFile").files[0];
+      $("importFile").value = "";
+      if (!file) return;
+      try {
+        const arr = JSON.parse(await file.text());
+        if (!Array.isArray(arr)) return;
+        const db = await openChatDb();
+        for (const item of arr) {
+          if (item && typeof item.id === "string" && Array.isArray(item.turns)) {
+            const idx = savedChats.findIndex(c => c.id === item.id);
+            if (idx >= 0) savedChats[idx] = item; else savedChats.push(item);
+            if (db) { try { db.transaction(STORE_NAME, "readwrite").objectStore(STORE_NAME).put(item); } catch {} }
+          }
+        }
+        savedChats.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+        renderChatList();
+      } catch {}
+    };
+  }
+}
+loadSavedChats();
 loadModels().then(poll);

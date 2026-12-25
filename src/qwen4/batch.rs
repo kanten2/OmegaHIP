@@ -38,6 +38,19 @@ impl B3Config {
     }
 }
 
+pub(super) struct BatchMultimodal<'a> {
+    pub embeds: &'a [(usize, &'a [f32])],
+    pub pos_3d: Ptr,
+    pub freq_base: f32,
+}
+
+impl<'a> Batch<'a> {
+    pub fn enable_vision_funcs(&mut self, hc_embed_f32: Ptr, mrope_kv: Ptr) {
+        self.ops.funcs.insert("hc_embed_f32", hc_embed_f32);
+        self.ops.funcs.insert("qwen_gqa_qknorm_mrope_kv", mrope_kv);
+    }
+}
+
 pub(super) struct Batch<'a> {
     pub width:usize,
     tiles:bool,
@@ -640,6 +653,20 @@ impl<'a> Batch<'a>{
  pub fn run(&self,layers:&[Layer],pl:&PleLayer,embed:Ptr,embed_fmt:u32,tokens:&[u32],features:Ptr,
             pos:usize,position:Ptr,events:&mut Option<PrefillEvents>,audit:Option<&std::path::Path>,
             graph:bool,fused:bool,tap:Option<&super::dflash::TapSink<'_>>)->Result<()>{
+    self.run_inner(layers,pl,embed,embed_fmt,tokens,features,pos,position,events,audit,graph,fused,tap,None)
+ }
+
+ pub fn run_mm(&self,layers:&[Layer],pl:&PleLayer,embed:Ptr,embed_fmt:u32,tokens:&[u32],features:Ptr,
+               pos:usize,position:Ptr,events:&mut Option<PrefillEvents>,
+               tap:Option<&super::dflash::TapSink<'_>>,
+               mm:&BatchMultimodal<'_>)->Result<()>{
+    self.run_inner(layers,pl,embed,embed_fmt,tokens,features,pos,position,events,None,false,false,tap,Some(mm))
+ }
+
+ fn run_inner(&self,layers:&[Layer],pl:&PleLayer,embed:Ptr,embed_fmt:u32,tokens:&[u32],features:Ptr,
+            pos:usize,position:Ptr,events:&mut Option<PrefillEvents>,audit:Option<&std::path::Path>,
+            graph:bool,fused:bool,tap:Option<&super::dflash::TapSink<'_>>,
+            mm:Option<&BatchMultimodal<'_>>)->Result<()>{
     let step=graph.then_some(position);
     let o=&self.ops;
     let x=o.x;
@@ -976,6 +1003,18 @@ impl<'a> Batch<'a>{
         tok
     };
     go!(o,if embed_fmt==13{"batch_embed_q5k"}else{"batch_embed"},(grid(d,256).0,x.h as u32,z),256,0;embed,state,tok,d);
+    if let Some(mm_in) = mm {
+        if !mm_in.embeds.is_empty() {
+            let d_emb = o.hip.alloc(d * 4)?;
+            for &(local_i, slice) in mm_in.embeds {
+                let bytes = unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), slice.len() * 4) };
+                o.hip.copy_h2d_sync(d_emb.ptr(), bytes)?;
+                let dst = state.wrapping_byte_add(local_i * h * 4);
+                go!(o, "hc_embed_f32", (grid(d, 256).0, x.h as u32, 1), 256, 0; d_emb.ptr(), dst, d);
+            }
+            o.hip.sync()?;
+        }
+    }
     macro_rules! stage {($s:expr)=>{if let Some(ev)=events.as_mut(){ev.mark($s)?;}}}
     stage!("tokens_embed");
     for (idx,l) in layers.iter().enumerate(){
@@ -1073,7 +1112,12 @@ impl<'a> Batch<'a>{
                     dense(*wk,k,false)?;
                     dense(*wv,v,false)?;
                 }
-                go!(o,"qwen_gqa_qknorm_rope_kv",gy(x.heads+x.kv,1),256,0;qz,k,v,*nq,*nk,position,qn,gate,kc.ptr(),vc.ptr(),x.heads,x.kv,x.rope,x.theta.to_bits(),x.eps.to_bits());
+                if let Some(mm_in) = mm {
+                    go!(o,"qwen_gqa_qknorm_mrope_kv",((x.heads+x.kv) as u32,z,1),256,0;
+                        qz,k,v,*nq,*nk,mm_in.pos_3d,qn,gate,kc.ptr(),vc.ptr(),x.heads,x.kv,x.rope,mm_in.freq_base.to_bits(),x.eps.to_bits());
+                }else{
+                    go!(o,"qwen_gqa_qknorm_rope_kv",gy(x.heads+x.kv,1),256,0;qz,k,v,*nq,*nk,position,qn,gate,kc.ptr(),vc.ptr(),x.heads,x.kv,x.rope,x.theta.to_bits(),x.eps.to_bits());
+                }
                 stage!("qkv_rope");
                 let heads=x.heads as u32;
                 let buf=self.attention.ptr();
@@ -1455,8 +1499,15 @@ impl<'a> Batch<'a>{
         let mut args=[std::ptr::addr_of_mut!(a0).cast(),std::ptr::addr_of_mut!(a1).cast(),std::ptr::addr_of_mut!(a2).cast()];
         unsafe { o.hip.launch(func,(grid(d,1024).0,m as u32,1),(256,1,1),0,stream,&mut args)?; }
     }
-    if output.fmt==14 && m==7 && o.funcs.contains_key("q4_bw_q6_m7") {
-        let func=o.funcs["q4_bw_q6_m7"];
+    if output.fmt==14 && m==2 && o.funcs.contains_key("q4_bw_q6_m2") {
+        let func=o.funcs["q4_bw_q6_m2"];
+        let mut a0=output.w; let mut a1=packed; let mut a2=packed.wrapping_byte_add((output.k/32)*40);
+        let mut a3=out; let mut a4=out.wrapping_byte_add(output.n*4); let mut a5=output.k as i32; let mut a6=output.n as i32;
+        let mut args=[std::ptr::addr_of_mut!(a0).cast(),std::ptr::addr_of_mut!(a1).cast(),std::ptr::addr_of_mut!(a2).cast(),
+            std::ptr::addr_of_mut!(a3).cast(),std::ptr::addr_of_mut!(a4).cast(),std::ptr::addr_of_mut!(a5).cast(),std::ptr::addr_of_mut!(a6).cast()];
+        unsafe { o.hip.launch(func,(grid(output.n,4).0,1,1),(128,1,1),0,stream,&mut args)?; }
+    }else if output.fmt==14 && matches!(m,3|4|7) && o.funcs.contains_key(match m { 3=>"q4_bw_q6_m3", 4=>"q4_bw_q6_m4", _=>"q4_bw_q6_m7" }) {
+        let func=o.funcs[match m { 3=>"q4_bw_q6_m3", 4=>"q4_bw_q6_m4", _=>"q4_bw_q6_m7" }];
         let mut a0=output.w; let mut a1=packed; let mut a2=out; let mut a3=output.k as i32; let mut a4=output.n as i32;
         let mut args=[std::ptr::addr_of_mut!(a0).cast(),std::ptr::addr_of_mut!(a1).cast(),
             std::ptr::addr_of_mut!(a2).cast(),std::ptr::addr_of_mut!(a3).cast(),std::ptr::addr_of_mut!(a4).cast()];

@@ -94,7 +94,7 @@ def test_router(engine, profile, upstream, flags):
         try:
             line = router.stderr.readline()
             assert line.startswith(b"Listening on http://127.0.0.1:"), line
-            base = line.decode().strip().split()[-1].removesuffix("v1")
+            base = line.decode().strip().split()[2].removesuffix("v1")
             assert router.stderr.readline().decode().strip() == "Web UI: " + base
             # Use the unmodified release page, including its actual CSP.
             dom = subprocess.run([*flags, "--dump-dom", base], timeout=45, check=True,

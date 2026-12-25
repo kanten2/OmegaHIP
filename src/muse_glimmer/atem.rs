@@ -27,12 +27,12 @@ pub(crate) enum ReasoningEffort {
 impl ReasoningEffort {
     pub(crate) fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "low" => Ok(Self::Low),
+            "none" | "off" | "disabled" | "minimal" | "low" => Ok(Self::Low),
             "medium" => Ok(Self::Medium),
             "high" => Ok(Self::High),
             "xhigh" => Ok(Self::XHigh),
             other => Err(format!(
-                "Unsupported reasoning_effort: {other}. Expected one of: low, medium, high, xhigh."
+                "Unsupported reasoning_effort: {other}. Expected one of: none, low, medium, high, xhigh."
             )),
         }
     }
@@ -581,6 +581,13 @@ mod tests {
             },
         );
         assert!(with_date.contains("Current date: 2026-12-21."));
+        for raw in ["none", "off", "disabled", "minimal", "low", "NONE"] {
+            assert_eq!(ReasoningEffort::parse(raw), Ok(ReasoningEffort::Low));
+        }
+        assert_eq!(ReasoningEffort::parse("medium"), Ok(ReasoningEffort::Medium));
+        assert_eq!(ReasoningEffort::parse("high"), Ok(ReasoningEffort::High));
+        assert_eq!(ReasoningEffort::parse("xhigh"), Ok(ReasoningEffort::XHigh));
+        assert!(ReasoningEffort::parse("invalid").is_err());
     }
 
     #[test]

@@ -98,7 +98,7 @@ impl Plan {
         let mut system=self.instructions(q4);
         if !q4 && !system.is_empty() && !self.parallel { system.push_str("\nCall at most one function."); }
         if !q4 && !system.is_empty() {
-            out.push(Message{role:Role::System,content:std::mem::take(&mut system),reasoning_content:None});
+            out.push(Message{role:Role::System,content:std::mem::take(&mut system),reasoning_content:None,images:vec![]});
         }
         let mut pending=Vec::new();
         let mut results=std::collections::HashMap::new();
@@ -114,18 +114,20 @@ impl Plan {
                         let s=results.remove(key).unwrap();
                         if q4 {
                             indices.push(out.len());
-                            out.push(Message{role:Role::User,content:format!("{s}\n"),reasoning_content:None});
+                            out.push(Message{role:Role::User,content:format!("{s}\n"),reasoning_content:None,images:vec![]});
                         } else { group.push(format!("<tool_response>\n{s}\n</tool_response>")); }
                     }
-                    if !q4 { out.push(Message{role:Role::User,content:group.join("\n"),reasoning_content:None}); }
+                    if !q4 { out.push(Message{role:Role::User,content:group.join("\n"),reasoning_content:None,images:vec![]}); }
                 }
                 continue;
             }
             if !pending.is_empty() { return Err("Missing tool results"); }
             let role:Role=serde_json::from_value(m["role"].clone()).map_err(|_|"Invalid role")?;
-            let mut content=if m["content"].is_null() && role==Role::Assistant && m["tool_calls"].is_array() {
-                String::new()
-            } else { text(&m["content"]).ok_or("Expected text content")? };
+            let (mut content, images) = if m["content"].is_null() && role==Role::Assistant && m["tool_calls"].is_array() {
+                (String::new(), Vec::new())
+            } else {
+                super::super::tokenizer::parse_content_value(&m["content"]).map_err(|_| "Expected text or image_url content")?
+            };
             if !m["tool_calls"].is_null() {
                 for call in m["tool_calls"].as_array().ok_or("Expected tool_calls array")? {
                     let f=&call["function"];
@@ -151,7 +153,7 @@ impl Plan {
                     }
                 }
             }
-            out.push(Message{role,content,reasoning_content:m["reasoning_content"].as_str().map(str::to_owned)});
+            out.push(Message{role,content,reasoning_content:m["reasoning_content"].as_str().map(str::to_owned),images});
         }
         if !pending.is_empty() { return Err("Missing tool results"); }
         Ok((out,system,indices,calls))

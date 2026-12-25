@@ -28,14 +28,15 @@ fn parse_prompt_cache_slots(raw: Option<&str>) -> Result<usize> {
 #[derive(Default)]
 pub(super) struct PromptCache {
     pub(super) draft_epoch: Option<u64>,
+    pub(super) mm_key: u64,
     pub(super) tokens: Vec<usize>,
     pub(super) slots: Vec<Slot>,
     pub(super) logits: Vector,
 }
 
 impl PromptCache {
-    pub(super) fn reusable_prefix_len(&self, prompt: &[usize]) -> usize {
-        if !self.tokens.is_empty() && prompt.starts_with(&self.tokens) {
+    pub(super) fn reusable_prefix_len(&self, prompt: &[usize], mm_key: u64) -> usize {
+        if self.mm_key == mm_key && !self.tokens.is_empty() && prompt.starts_with(&self.tokens) {
             self.tokens.len()
         } else {
             0
@@ -57,6 +58,7 @@ struct ParkedSlot {
 }
 
 struct ParkedEntry {
+    mm_key: u64,
     tokens: Vec<usize>,
     logits: Vector,
     slots: Vec<ParkedSlot>,
@@ -66,8 +68,8 @@ struct ParkedEntry {
 }
 
 impl ParkedEntry {
-    fn reusable_prefix_len(&self, prompt: &[usize]) -> usize {
-        if !self.tokens.is_empty() && prompt.starts_with(&self.tokens) {
+    fn reusable_prefix_len(&self, prompt: &[usize], mm_key: u64) -> usize {
+        if self.mm_key == mm_key && !self.tokens.is_empty() && prompt.starts_with(&self.tokens) {
             self.tokens.len()
         } else {
             0
@@ -107,15 +109,29 @@ impl PromptCachePool {
 
     // Do not reuse the previous benchmark's prefill. Keep unrelated chats.
     pub(super) fn forget_benchmark(&mut self, prompt: &[usize]) {
-        if self.active.as_ref().is_some_and(|entry| entry.cache.reusable_prefix_len(prompt) > 0) {
+        if self.active.as_ref().is_some_and(|entry| entry.cache.reusable_prefix_len(prompt, 0) > 0) {
             self.active = None;
         }
-        self.parked.retain(|entry| entry.reusable_prefix_len(prompt) == 0);
+        self.parked.retain(|entry| entry.reusable_prefix_len(prompt, 0) == 0);
     }
 
     pub(super) fn checkout(
         &mut self,
         prompt: &[usize],
+        gpu: Option<&Runtime>,
+        draft: Option<&mut (dyn DraftGenerator + '_)>,
+        current_epoch: u64,
+        context: usize,
+        require_draft: bool,
+    ) -> Result<(PromptCache, usize, u64)> {
+        self.checkout_mm(prompt, 0, gpu, draft, current_epoch, context, require_draft)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn checkout_mm(
+        &mut self,
+        prompt: &[usize],
+        mm_key: u64,
         gpu: Option<&Runtime>,
         mut draft: Option<&mut (dyn DraftGenerator + '_)>,
         current_epoch: u64,
@@ -124,7 +140,7 @@ impl PromptCachePool {
     ) -> Result<(PromptCache, usize, u64)> {
         self.clock += 1;
         let active_match = self.active.as_ref().and_then(|entry| {
-            let len = entry.cache.reusable_prefix_len(prompt);
+            let len = entry.cache.reusable_prefix_len(prompt, mm_key);
             if len == 0 {
                 return None;
             }
@@ -143,7 +159,7 @@ impl PromptCachePool {
             .iter()
             .enumerate()
             .filter_map(|(idx, entry)| {
-                let len = entry.reusable_prefix_len(prompt);
+                let len = entry.reusable_prefix_len(prompt, mm_key);
                 if len == 0 {
                     return None;
                 }
@@ -205,6 +221,7 @@ impl PromptCachePool {
         }
         Ok((
             PromptCache {
+                mm_key,
                 slots: (0..48).map(|_| Slot::default()).collect(),
                 ..Default::default()
             },
@@ -281,6 +298,7 @@ fn park_entry(
         });
     }
     Ok(ParkedEntry {
+        mm_key: entry.cache.mm_key,
         tokens: entry.cache.tokens,
         logits: entry.cache.logits,
         slots: parked_slots,
@@ -331,6 +349,7 @@ fn restore_entry(
     Ok((
         PromptCache {
             draft_epoch,
+            mm_key: entry.mm_key,
             tokens: entry.tokens,
             slots: restored_slots,
             logits: entry.logits,
@@ -368,6 +387,7 @@ mod tests {
 
     fn dummy_parked(len: usize, hits: u64, last_used: u64) -> ParkedEntry {
         ParkedEntry {
+            mm_key: 0,
             tokens: (0..len).collect(),
             logits: Vec::new(),
             slots: Vec::new(),
@@ -428,6 +448,7 @@ mod tests {
     fn pool_survives_interleaved_auxiliary_requests_when_multislot_enabled() {
         let make_cache = |tokens: Vec<usize>| PromptCache {
             draft_epoch: None,
+            mm_key: 0,
             tokens,
             slots: Vec::new(),
             logits: vec![1.0],

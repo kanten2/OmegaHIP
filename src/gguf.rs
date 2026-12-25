@@ -390,6 +390,10 @@ impl Model {
                     | "tokenizer.ggml.eot_token_id"
                     | "tokenizer.ggml.eom_token_id"
                     | "tokenizer.ggml.mask_token_id"
+                    | "tokenizer.ggml.cls_token_id"
+                    | "tokenizer.ggml.sep_token_id"
+                    | "tokenizer.ggml.unk_token_id"
+                    | "tokenizer.ggml.pad_token_id"
             );
             let v = value(&mut r, ty, keep)?;
             if keep {
@@ -503,6 +507,14 @@ impl Model {
     #[allow(dead_code)]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn raw_bytes(&self) -> &[u8] {
+        self.mapping.bytes()
+    }
+
+    pub fn meta_raw(&self, key: &str) -> Option<&Value> {
+        self.meta.get(key)
     }
 
     pub fn vocab_size(&self) -> usize {

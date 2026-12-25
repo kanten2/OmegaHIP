@@ -2,11 +2,14 @@
 //! KV and raw/pooled Indexer keys are append-only. Mutable recurrence/conv tails
 //! and draft hc_carry are snapshotted per slot; PLE n-grams use the new prompt IDs.
 use super::{DeviceBuffer, QwenHip, Result};
+use crate::kv_disk_cache::{DiskKvEntry, KvDiskCache};
+use std::time::Instant;
 
 #[derive(Default)]
 pub(super) struct Prefix {
     pub consumed: Vec<u32>,
     pub checkpoint: usize,
+    pub mm_key: u64,
 }
 
 #[derive(Debug, PartialEq)]
@@ -41,11 +44,18 @@ impl Prefix {
         }
     }
 
+    pub fn publish_mm(&mut self, history: &[u32], prompt_len: usize, mm_key: u64) {
+        self.publish(history, prompt_len);
+        self.mm_key = mm_key;
+    }
+
+    #[allow(dead_code)]
     pub fn publish(&mut self, history: &[u32], prompt_len: usize) {
         // The final predicted ID (possibly EOS) was never fed back in.
         self.consumed.clear();
         self.consumed.extend_from_slice(&history[..history.len() - 1]);
         self.checkpoint = prompt_len - 1;
+        self.mm_key = 0;
     }
 }
 
@@ -140,6 +150,7 @@ impl<'a> KvRegion<'a> {
 pub(super) struct ParkedSlot {
     pub tokens: Vec<u32>,
     pub checkpoint: usize,
+    pub mm_key: u64,
     pub live_mutable: Vec<u8>,
     pub checkpoint_mutable: Option<Vec<u8>>,
     pub kv_slices: Vec<Vec<u8>>,
@@ -162,10 +173,18 @@ pub(super) struct PrefixPool {
     clock: u64,
     pub active: Prefix,
     parked: Vec<ParkedSlot>,
+    disk: Option<KvDiskCache>,
+    last_disk_tokens: Vec<u32>,
 }
 
 impl PrefixPool {
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub fn from_env(enabled: bool) -> Self {
+        Self::from_env_with_disk(enabled, None)
+    }
+
+    pub fn from_env_with_disk(enabled: bool, disk: Option<KvDiskCache>) -> Self {
         let max_slots = if !enabled {
             1
         } else {
@@ -186,6 +205,8 @@ impl PrefixPool {
             clock: 0,
             active: Prefix::default(),
             parked: Vec::new(),
+            disk: if enabled { disk } else { None },
+            last_disk_tokens: Vec::new(),
         }
     }
 
@@ -201,9 +222,12 @@ impl PrefixPool {
         self.parked.iter().map(ParkedSlot::bytes).sum()
     }
 
-    fn take_best_parked(&mut self, prompt: &[u32]) -> Option<(ParkedSlot, usize, bool)> {
+    fn take_best_parked(&mut self, prompt: &[u32], mm_key: u64) -> Option<(ParkedSlot, usize, bool)> {
         let mut best: Option<(usize, usize, bool)> = None;
         for (i, slot) in self.parked.iter().enumerate() {
+            if slot.mm_key != mm_key {
+                continue;
+            }
             let cand = match Prefix::match_tokens(&slot.tokens, slot.checkpoint, prompt) {
                 Resume::Live(len) => Some((len, false)),
                 Resume::Restore(len) if slot.checkpoint_mutable.is_some() => Some((len, true)),
@@ -246,26 +270,24 @@ impl PrefixPool {
             && self.used_ram_bytes() + incoming_bytes <= self.ram_budget_bytes
     }
 
-    fn park_active(
-        &mut self,
+    /// Clear the active slot metadata when live GPU KV/DeltaNet/PLE state is overwritten
+    /// by a non-cacheable multimodal request.
+    #[allow(dead_code)]
+    pub fn invalidate_active(&mut self) {
+        self.active.consumed.clear();
+        self.active.checkpoint = 0;
+        self.active.mm_key = 0;
+    }
+
+    fn capture_slot(
         old: Prefix,
         hip: &QwenHip,
         snapshot: &Snapshot<'_>,
         kv_regions: &[KvRegion<'_>],
         dflash: Option<(&DeviceBuffer, usize)>,
-    ) -> Result<()> {
+    ) -> Result<ParkedSlot> {
         let n = old.consumed.len();
-        if n == 0 || self.max_slots <= 1 {
-            return Ok(());
-        }
         let save_cp = old.checkpoint > 0 && old.checkpoint < n;
-        let mut_bytes = snapshot.total_bytes() * if save_cp { 2 } else { 1 };
-        let kv_bytes: usize = kv_regions.iter().map(|r| r.byte_len(n)).sum();
-        let df_bytes = dflash.map_or(0, |(buf, _)| buf.len());
-        let needed = mut_bytes + kv_bytes + df_bytes;
-        if !self.evict_for(needed) {
-            return Ok(());
-        }
         hip.sync()?;
         let live_mutable = snapshot.d2h_live(hip)?;
         let checkpoint_mutable = if save_cp {
@@ -291,45 +313,225 @@ impl PrefixPool {
         } else {
             None
         };
-        self.clock += 1;
-        self.parked.push(ParkedSlot {
+        Ok(ParkedSlot {
             tokens: old.consumed,
             checkpoint: old.checkpoint,
+            mm_key: old.mm_key,
             live_mutable,
             checkpoint_mutable,
             kv_slices,
             live_dflash,
-            last_used: self.clock,
-        });
+            last_used: 0,
+        })
+    }
+
+    fn persist_slot_to_disk(&self, slot: &ParkedSlot) {
+        if slot.mm_key != 0 {
+            return;
+        }
+        let Some(disk) = &self.disk else { return };
+        if slot.tokens.len() < disk.min_tokens() {
+            return;
+        }
+        let t0 = Instant::now();
+        let entry = DiskKvEntry {
+            tokens: slot.tokens.clone(),
+            checkpoint: slot.checkpoint,
+            live_mutable: slot.live_mutable.clone(),
+            checkpoint_mutable: slot.checkpoint_mutable.clone(),
+            kv_slices: slot.kv_slices.clone(),
+            live_dflash: slot.live_dflash.clone(),
+        };
+        match disk.save(&entry) {
+            Ok(()) => eprintln!(
+                "Qwen4 disk KV saved: {} tokens ({:.1} MiB) in {:.1} ms",
+                slot.tokens.len(),
+                slot.bytes() as f64 / (1024.0 * 1024.0),
+                t0.elapsed().as_secs_f64() * 1000.0
+            ),
+            Err(e) => eprintln!("Qwen4 disk KV save skipped: {e}"),
+        }
+    }
+
+    fn park_active(
+        &mut self,
+        old: Prefix,
+        hip: &QwenHip,
+        snapshot: &Snapshot<'_>,
+        kv_regions: &[KvRegion<'_>],
+        dflash: Option<(&DeviceBuffer, usize)>,
+    ) -> Result<()> {
+        let n = old.consumed.len();
+        if n == 0 {
+            return Ok(());
+        }
+        let save_cp = old.checkpoint > 0 && old.checkpoint < n;
+        let mut_bytes = snapshot.total_bytes() * if save_cp { 2 } else { 1 };
+        let kv_bytes: usize = kv_regions.iter().map(|r| r.byte_len(n)).sum();
+        let df_bytes = dflash.map_or(0, |(buf, _)| buf.len());
+        let needed = mut_bytes + kv_bytes + df_bytes;
+        let fits_ram = self.max_slots > 1 && self.evict_for(needed);
+        let want_disk = self.disk.as_ref().is_some_and(|d| n >= d.min_tokens());
+        if !fits_ram && !want_disk {
+            return Ok(());
+        }
+        let mut slot = Self::capture_slot(old, hip, snapshot, kv_regions, dflash)?;
+        if want_disk {
+            self.persist_slot_to_disk(&slot);
+        }
+        if fits_ram {
+            self.clock += 1;
+            slot.last_used = self.clock;
+            self.parked.push(slot);
+        }
+        Ok(())
+    }
+
+    /// Persist the active GPU session to NVMe disk right after a long prompt completes
+    /// (throttled so short follow-up turns add 0 ms overhead). Ensures survival across
+    /// `omega-hip stop`, Ctrl+C, and router worker termination on model switches.
+    pub fn maybe_persist_active(
+        &mut self,
+        hip: &QwenHip,
+        snapshot: Option<&Snapshot<'_>>,
+        kv_regions: &[KvRegion<'_>],
+        dflash: Option<(&DeviceBuffer, usize)>,
+    ) {
+        let Some(snap) = snapshot else { return };
+        let Some(disk) = &self.disk else { return };
+        if self.active.mm_key != 0 {
+            return;
+        }
+        let n = self.active.consumed.len();
+        if n < disk.min_tokens() || kv_regions.is_empty() {
+            return;
+        }
+        let same_prefix = !self.last_disk_tokens.is_empty()
+            && self.active.consumed.starts_with(&self.last_disk_tokens);
+        if same_prefix && n.saturating_sub(self.last_disk_tokens.len()) < disk.min_tokens() {
+            return;
+        }
+        let cloned = Prefix {
+            consumed: self.active.consumed.clone(),
+            checkpoint: self.active.checkpoint,
+            mm_key: self.active.mm_key,
+        };
+        match Self::capture_slot(cloned, hip, snap, kv_regions, dflash) {
+            Ok(slot) => {
+                self.persist_slot_to_disk(&slot);
+                self.last_disk_tokens = self.active.consumed.clone();
+            }
+            Err(e) => eprintln!("Qwen4 disk KV persist skipped: {e}"),
+        }
+    }
+
+    /// Flush the current active GPU session to NVMe disk on worker shutdown / model unload.
+    pub fn flush_active_to_disk(
+        &mut self,
+        hip: &QwenHip,
+        snapshot: Option<&Snapshot<'_>>,
+        kv_regions: &[KvRegion<'_>],
+        dflash: Option<(&DeviceBuffer, usize)>,
+    ) {
+        let Some(snap) = snapshot else { return };
+        let Some(disk) = &self.disk else { return };
+        if self.active.mm_key != 0 || self.active.consumed.len() < disk.min_tokens() || kv_regions.is_empty() {
+            return;
+        }
+        let old = std::mem::take(&mut self.active);
+        match Self::capture_slot(old, hip, snap, kv_regions, dflash) {
+            Ok(slot) => self.persist_slot_to_disk(&slot),
+            Err(e) => eprintln!("Qwen4 disk KV flush skipped: {e}"),
+        }
+    }
+
+    fn restore_slot_to_gpu(
+        hip: &QwenHip,
+        snap: &Snapshot<'_>,
+        kv_regions: &[KvRegion<'_>],
+        dflash: &mut Option<(&DeviceBuffer, &mut usize)>,
+        live_mutable: &[u8],
+        checkpoint_mutable: Option<&[u8]>,
+        kv_slices: &[Vec<u8>],
+        live_dflash: Option<&(Vec<u8>, usize)>,
+        match_len: usize,
+        use_cp: bool,
+    ) -> Result<()> {
+        let mut_data = if use_cp {
+            checkpoint_mutable.ok_or("missing parked checkpoint state")?
+        } else {
+            live_mutable
+        };
+        snap.h2d_live(hip, mut_data)?;
+        if kv_slices.len() != kv_regions.len() {
+            return Err("Qwen4 parked KV region count mismatch".into());
+        }
+        for (region, data) in kv_regions.iter().zip(kv_slices) {
+            let restore_len = region.byte_len(match_len).min(data.len());
+            if restore_len > 0 {
+                hip.copy_h2d_sync(region.buf.ptr(), &data[..restore_len])?;
+            }
+        }
+        if let Some((ring, df_len)) = dflash.as_mut() {
+            if !use_cp {
+                if let Some((df_data, saved_len)) = live_dflash {
+                    if df_data.len() == ring.len() {
+                        if !df_data.is_empty() {
+                            hip.copy_h2d_sync(ring.ptr(), df_data)?;
+                        }
+                        **df_len = *saved_len;
+                    } else {
+                        **df_len = 0;
+                    }
+                } else {
+                    **df_len = 0;
+                }
+            } else {
+                **df_len = 0;
+            }
+        }
         Ok(())
     }
 
     /// Begin a new request: returns `cache_n` (number of prompt tokens already valid on GPU).
-    /// Handles live GPU reuse, GPU checkpoint restore, and Host RAM park/restore seamlessly.
+    /// Handles Tier-1 live GPU reuse, Tier-2 Host RAM park/restore, and Tier-3 NVMe disk restore.
     /// Synchronizes optional DFlash 2 KV ring & position (`dflash`) on rewind, park/restore, and reset.
+    #[allow(dead_code)]
     pub fn begin(
         &mut self,
         prompt: &[u32],
         hip: &QwenHip,
         snapshot: Option<&Snapshot<'_>>,
         kv_regions: &[KvRegion<'_>],
+        dflash: Option<(&DeviceBuffer, &mut usize)>,
+    ) -> Result<usize> {
+        self.begin_mm(prompt, 0, hip, snapshot, kv_regions, dflash)
+    }
+
+    pub fn begin_mm(
+        &mut self,
+        prompt: &[u32],
+        mm_key: u64,
+        hip: &QwenHip,
+        snapshot: Option<&Snapshot<'_>>,
+        kv_regions: &[KvRegion<'_>],
         mut dflash: Option<(&DeviceBuffer, &mut usize)>,
     ) -> Result<usize> {
         let old = std::mem::take(&mut self.active);
-        match Prefix::match_tokens(&old.consumed, old.checkpoint, prompt) {
-            Resume::Live(n) => return Ok(n),
-            Resume::Restore(c) => {
-                snapshot
-                    .ok_or("missing Qwen4 checkpoint")?
-                    .transfer(hip, true)?;
-                // Post-checkpoint decode overwrote the DFlash ring; reset cleanly so fresh
-                // post-checkpoint target features populate it without stale KV drift.
-                if let Some((_, df_len)) = dflash.as_mut() {
-                    **df_len = 0;
+        if old.mm_key == mm_key {
+            match Prefix::match_tokens(&old.consumed, old.checkpoint, prompt) {
+                Resume::Live(n) => return Ok(n),
+                Resume::Restore(c) => {
+                    snapshot
+                        .ok_or("missing Qwen4 checkpoint")?
+                        .transfer(hip, true)?;
+                    if let Some((_, df_len)) = dflash.as_mut() {
+                        **df_len = 0;
+                    }
+                    return Ok(c);
                 }
-                return Ok(c);
+                Resume::Reset => {}
             }
-            Resume::Reset => {}
         }
 
         let Some(snap) = snapshot else {
@@ -338,60 +540,70 @@ impl PrefixPool {
             }
             return Ok(0);
         };
-        if self.max_slots <= 1 {
+        if self.max_slots <= 1 && (mm_key != 0 || self.disk.is_none()) {
             if let Some((_, df_len)) = dflash.as_mut() {
                 **df_len = 0;
             }
             return Ok(0);
         }
 
-        // 1. Pop best matching parked slot BEFORE parking `old`, so `old` never evicts it.
-        let hit = self.take_best_parked(prompt);
+        // 1. Pop best matching parked RAM slot BEFORE parking `old`, so `old` never evicts it.
+        let ram_hit = self.take_best_parked(prompt, mm_key);
 
-        // 2. Park the current live GPU session into Host RAM while GPU still holds it intact.
+        // 2. Park the current live GPU session into Host RAM (and disk if eligible) while GPU still holds it intact.
         if !old.consumed.is_empty() {
             let df_snap = dflash.as_ref().map(|(ring, df_len)| (*ring, **df_len));
             self.park_active(old, hip, snap, kv_regions, df_snap)?;
         }
 
-        // 3. Restore matching parked slot from Host RAM to GPU.
-        if let Some((slot, match_len, use_cp)) = hit {
-            let mut_data = if use_cp {
-                slot.checkpoint_mutable
-                    .as_deref()
-                    .ok_or("missing parked checkpoint state")?
-            } else {
-                slot.live_mutable.as_slice()
-            };
-            snap.h2d_live(hip, mut_data)?;
-            if slot.kv_slices.len() != kv_regions.len() {
-                return Err("Qwen4 parked KV region count mismatch".into());
-            }
-            for (region, data) in kv_regions.iter().zip(&slot.kv_slices) {
-                let restore_len = region.byte_len(match_len).min(data.len());
-                if restore_len > 0 {
-                    hip.copy_h2d_sync(region.buf.ptr(), &data[..restore_len])?;
-                }
-            }
-            if let Some((ring, df_len)) = dflash.as_mut() {
-                if !use_cp {
-                    if let Some((ref df_data, saved_len)) = slot.live_dflash {
-                        if df_data.len() == ring.len() {
-                            if !df_data.is_empty() {
-                                hip.copy_h2d_sync(ring.ptr(), df_data)?;
-                            }
-                            **df_len = saved_len;
-                        } else {
-                            **df_len = 0;
-                        }
-                    } else {
-                        **df_len = 0;
-                    }
-                } else {
-                    **df_len = 0;
-                }
-            }
+        // 3a. Restore matching parked slot from Host RAM to GPU.
+        if let Some((slot, match_len, use_cp)) = ram_hit {
+            Self::restore_slot_to_gpu(
+                hip,
+                snap,
+                kv_regions,
+                &mut dflash,
+                &slot.live_mutable,
+                slot.checkpoint_mutable.as_deref(),
+                &slot.kv_slices,
+                slot.live_dflash.as_ref(),
+                match_len,
+                use_cp,
+            )?;
             return Ok(match_len);
+        }
+
+        // 3b. Tier-3 fallback: restore matching session from NVMe disk cache (text-only).
+        if mm_key == 0 {
+        if let Some(disk) = &self.disk {
+            let t0 = Instant::now();
+            if let Some((entry, match_len, use_cp)) = disk.load_best(|toks, cp, has_cp| {
+                match Prefix::match_tokens(toks, cp, prompt) {
+                    Resume::Live(len) => Some((len, false)),
+                    Resume::Restore(len) if has_cp => Some((len, true)),
+                    _ => None,
+                }
+            }) {
+                Self::restore_slot_to_gpu(
+                    hip,
+                    snap,
+                    kv_regions,
+                    &mut dflash,
+                    &entry.live_mutable,
+                    entry.checkpoint_mutable.as_deref(),
+                    &entry.kv_slices,
+                    entry.live_dflash.as_ref(),
+                    match_len,
+                    use_cp,
+                )?;
+                self.last_disk_tokens = entry.tokens;
+                eprintln!(
+                    "Qwen4 disk KV hit: restored {match_len} tokens (use_cp={use_cp}) in {:.1} ms",
+                    t0.elapsed().as_secs_f64() * 1000.0
+                );
+                return Ok(match_len);
+            }
+        }
         }
 
         if let Some((_, df_len)) = dflash.as_mut() {
@@ -400,6 +612,11 @@ impl PrefixPool {
         Ok(0)
     }
 
+    pub fn publish_mm(&mut self, history: &[u32], prompt_len: usize, mm_key: u64) {
+        self.active.publish_mm(history, prompt_len, mm_key);
+    }
+
+    #[allow(dead_code)]
     pub fn publish(&mut self, history: &[u32], prompt_len: usize) {
         self.active.publish(history, prompt_len);
     }
@@ -435,10 +652,13 @@ mod tests {
             clock: 0,
             active: Prefix::default(),
             parked: Vec::new(),
+            disk: None,
+            last_disk_tokens: Vec::new(),
         };
         let make_slot = |tokens: Vec<u32>, cp: usize, sz: usize, ts: u64| ParkedSlot {
             tokens,
             checkpoint: cp,
+            mm_key: 0,
             live_mutable: vec![0u8; sz],
             checkpoint_mutable: (cp > 0).then(|| vec![0u8; 4]),
             kv_slices: Vec::new(),
@@ -451,7 +671,7 @@ mod tests {
         assert_eq!(pool.used_ram_bytes(), 80);
 
         // Match slot A via checkpoint (simulating <think> stripped on Turn 2).
-        let (slot, len, use_cp) = pool.take_best_parked(&[1, 2, 99]).unwrap();
+        let (slot, len, use_cp) = pool.take_best_parked(&[1, 2, 99], 0).unwrap();
         assert_eq!(len, 2);
         assert!(use_cp);
         assert_eq!(slot.tokens, vec![1, 2, 3, 4]);

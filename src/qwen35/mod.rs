@@ -242,6 +242,7 @@ pub(crate) struct Qwen35State {
     kv_layer_bytes: usize,
     n_attn: usize,
     pub tokens: Vec<usize>,
+    pub mm_key: u64,
 }
 
 /// Host-RAM parked copy of a conversation.
@@ -263,6 +264,7 @@ struct Snapshot {
 struct CacheEntry {
     ring: Vec<u8>,
     tokens: Vec<usize>,
+    mm_key: u64,
     parked: ParkedState,
     hits: u64,
     last_used: u64,
@@ -325,6 +327,8 @@ pub(crate) struct Qwen35Engine {
     active: Option<Qwen35State>,
     parked: Vec<CacheEntry>,
     max_slots: usize,
+    pub vision: Option<crate::vision::qwen3vl::Qwen3VlVision>,
+    pos_3d_buf: Option<DeviceBuffer>,
     decode_fast: u8,
     decode_attn_v2: bool,
     gemm: Option<DenseGemm>,
@@ -534,6 +538,7 @@ impl Qwen35State {
             kv_layer_bytes,
             n_attn,
             tokens: Vec::new(),
+            mm_key: 0,
         };
         st.reset(hip)?;
         Ok(st)
@@ -775,6 +780,8 @@ impl Qwen35Engine {
             parked: Vec::new(),
             decode_fast, decode_attn_v2, gemm, prefill_width,
             max_slots: cache_slots.clamp(1, 16),
+            vision: None,
+            pos_3d_buf: None,
             clock: 0,
             ctrl_host,
             out_host,
@@ -834,6 +841,29 @@ impl Qwen35Engine {
         self.d.vocab
     }
 
+    pub fn load_vision(&mut self, mmproj_path: &Path) -> Result<()> {
+        let vis = crate::vision::qwen3vl::Qwen3VlVision::load(mmproj_path, self.d.n_embd)
+            .map_err(|e| format!("vision load failed: {e}"))?;
+        self.hip.enable_mrope()?;
+        if self.pos_3d_buf.is_none() {
+            self.pos_3d_buf = Some(self.hip.alloc(self.prefill_width.max(1) * 4 * 4)?);
+        }
+        eprintln!(
+            "VISION_READY projector=qwen3vl_merger layers={} n_embd={} proj_dim={} max_px={}",
+            vis.n_layers, vis.n_embd, vis.projection_dim, vis.max_pixels
+        );
+        self.vision = Some(vis);
+        Ok(())
+    }
+
+    pub fn encode_image(
+        &self,
+        img: &crate::vision::image::RgbImage,
+    ) -> Result<crate::vision::qwen3vl::EncodedImage> {
+        let vis = self.vision.as_ref().ok_or("vision encoder not loaded")?;
+        vis.encode_on_hip(&self.hip, img).map_err(|e| format!("vision encode: {e}").into())
+    }
+
     /// Record every kernel of one forward pass over `m` tokens at device position `*d_pos`.
     /// `d_tokens` / `d_pos` are device pointers (graph-stable for decode).
     /// When `head` is Some(sample), records the LM head + greedy argmax or GPU Top-P sampling.
@@ -847,6 +877,7 @@ impl Qwen35Engine {
         head: Option<bool>,
         mut trace: Option<(usize, &mut std::io::BufWriter<std::fs::File>)>,
         draft: Option<(&draft::Draft, bool)>,
+        vision_override: Option<(&[(usize, &[f32])], *mut c_void)>,
     ) -> Result<()> {
         let d = &self.d;
         let k = &self.hip.kernels;
@@ -997,6 +1028,17 @@ impl Qwen35Engine {
         launch!(hip, k.embed_q8_0, ((d.n_embd / 32) as u32, mi, 1), (32, 1, 1), 0, stream;
             self.token_embd, d_tokens, s.hidden.ptr(), ne, d.vocab as i32)?;
 
+        }
+        if let Some((overrides, _)) = vision_override {
+            if !overrides.is_empty() {
+                hip.sync()?;
+                for &(slot, emb) in overrides {
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(emb.as_ptr().cast::<u8>(), emb.len() * 4)
+                    };
+                    hip.copy_h2d_sync(s.hidden.offset(slot * d.n_embd * 4), bytes)?;
+                }
+            }
         }
         // Tracing is only used for sequential diagnostic replay, never in a graph.
         let ops = trace.is_some() && std::env::var("QWEN35_TRACE_OPS").as_deref() == Ok("1");
@@ -1150,11 +1192,19 @@ impl Qwen35Engine {
                     }
                     let kc = st.k_cache.offset(slot * st.kv_layer_bytes);
                     let vc = st.v_cache.offset(slot * st.kv_layer_bytes);
-                    launch!(hip, k.gqa_qknorm_rope_kv, ((d.n_head + d.n_head_kv) as u32, mi, 1), (256, 1, 1), 0, stream;
-                        s.qg.ptr(), s.k.ptr(), s.v.ptr(), *q_norm, *k_norm, d_pos,
-                        s.q.ptr(), s.gate.ptr(), kc, vc,
-                        d.n_head as i32, d.n_head_kv as i32, d.rope_dim as i32,
-                        if k.gqa_order { d.freq_base.powf(-2.0 / d.rope_dim as f32) } else { d.freq_base }, eps)?;
+                    if let Some((_, d_pos3d)) = vision_override {
+                        let mrope_fn = k.gqa_qknorm_mrope_kv.as_ref().ok_or("missing mrope kernel")?.0;
+                        launch!(hip, mrope_fn, ((d.n_head + d.n_head_kv) as u32, mi, 1), (256, 1, 1), 0, stream;
+                            s.qg.ptr(), s.k.ptr(), s.v.ptr(), *q_norm, *k_norm, d_pos3d,
+                            s.q.ptr(), s.gate.ptr(), kc, vc,
+                            d.n_head as i32, d.n_head_kv as i32, d.rope_dim as i32, d.freq_base, eps)?;
+                    } else {
+                        launch!(hip, k.gqa_qknorm_rope_kv, ((d.n_head + d.n_head_kv) as u32, mi, 1), (256, 1, 1), 0, stream;
+                            s.qg.ptr(), s.k.ptr(), s.v.ptr(), *q_norm, *k_norm, d_pos,
+                            s.q.ptr(), s.gate.ptr(), kc, vc,
+                            d.n_head as i32, d.n_head_kv as i32, d.rope_dim as i32,
+                            if k.gqa_order { d.freq_base.powf(-2.0 / d.rope_dim as f32) } else { d.freq_base }, eps)?;
+                    }
                     let scale = 1.0f32 / (d.head_dim as f32).sqrt();
                     if ops {
                         dump(index, "packed_x", &s.xq8, lds_embd as usize / 4)?;
@@ -1471,6 +1521,7 @@ impl Qwen35Engine {
                 self.scratch.ctrl.offset(4),
                 if last_chunk { head } else { None },
                 None, self.draft.as_ref().map(|df|(df,false)),
+                None,
             )?;
             if let Some(df)=&self.draft { df.inject(&self.hip,pos,m)?; }
             pos += m;
@@ -1527,7 +1578,7 @@ impl Qwen35Engine {
         let tokens = self.scratch.ctrl.ptr();
         let pos = self.scratch.ctrl.offset(4);
         let res = CapturedGraph::capture(&api, stream, |s| {
-            self.record_forward(&st, s, 1, tokens, pos, Some(sample), None, self.draft.as_ref().map(|df|(df,false)))
+            self.record_forward(&st, s, 1, tokens, pos, Some(sample), None, self.draft.as_ref().map(|df|(df,false)), None)
         });
         self.active = Some(st);
         let g = res?;
@@ -1625,18 +1676,22 @@ impl Qwen35Engine {
     /// Choose the state to continue from: active (exact prefix) or a parked entry, else reset.
     /// Returns the number of reusable cached tokens.
     fn checkout(&mut self, prompt: &[usize]) -> Result<usize> {
+        self.checkout_mm(prompt, 0)
+    }
+
+    fn checkout_mm(&mut self, prompt: &[usize], mm_key: u64) -> Result<usize> {
         self.clock += 1;
         let usable = |toks: &[usize]| !toks.is_empty() && toks.len() < prompt.len() && prompt.starts_with(toks);
         let active_len = self
             .active
             .as_ref()
-            .filter(|s| usable(&s.tokens))
+            .filter(|s| s.mm_key == mm_key && usable(&s.tokens))
             .map_or(0, |s| s.tokens.len());
         let parked_best = self
             .parked
             .iter()
             .enumerate()
-            .filter(|(_, e)| usable(&e.tokens))
+            .filter(|(_, e)| e.mm_key == mm_key && usable(&e.tokens))
             .max_by_key(|(_, e)| e.tokens.len())
             .map(|(i, e)| (i, e.tokens.len()));
         if active_len > 0 && active_len >= parked_best.map_or(0, |p| p.1) {
@@ -1648,8 +1703,10 @@ impl Qwen35Engine {
         let st = self.active.as_mut().ok_or("no active state")?;
         // A failed transfer must never leave a reusable token tag.
         st.tokens.clear();
+        st.mm_key = mm_key;
         if let Some(mut entry) = selected {
             st.unpark(&self.hip, &self.d, &entry.parked)?;
+            st.mm_key = mm_key;
             if let Some(df)=&self.draft {
                 df.restore_ring(&self.hip,entry.tokens.len(),&entry.ring)?;
             }
@@ -1670,13 +1727,14 @@ impl Qwen35Engine {
         if self.max_slots <= 1 || st.tokens.is_empty() {
             return Ok(());
         }
-        if self.parked.iter().any(|e| e.tokens == st.tokens) {
+        if self.parked.iter().any(|e| e.mm_key == st.mm_key && e.tokens == st.tokens) {
             return Ok(());
         }
         let parked = st.park(&self.hip, &self.d)?;
         self.parked.push(CacheEntry {
             ring:self.save_ring(st.tokens.len())?,
             tokens: parked.tokens.clone(),
+            mm_key: st.mm_key,
             parked,
             hits: 1,
             last_used: self.clock,
@@ -1828,10 +1886,235 @@ impl Qwen35Engine {
         if let Some(snap) = snap {
             if self.max_slots > 1 {
                 let parked = self.restore_snapshot_into_parked(&snap, prompt)?;
-                self.parked.retain(|e| e.tokens != parked.tokens);
+                self.parked.retain(|e| !(e.mm_key == 0 && e.tokens == parked.tokens));
                 self.parked.push(CacheEntry {
                     ring:snap.ring,
                     tokens: parked.tokens.clone(),
+                    mm_key: 0,
+                    parked,
+                    hits: 2,
+                    last_used: self.clock,
+                });
+                self.trim_parked();
+            }
+        }
+        Ok(finish)
+    }
+
+    /// Multimodal (Vision) generation with injected image embeddings, 3D Interleaved M-RoPE,
+    /// DFlash 2 speculative decoding, and collision-free `mm_key` prefix cache reuse.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_multimodal(
+        &mut self,
+        prompt: &[usize],
+        image_embeds: &[(usize, &[f32])],
+        pos_3d: &[[i32; 4]],
+        mrope_delta: i32,
+        mm_key: u64,
+        vision_end_pos: usize,
+        max_tokens: usize,
+        end_tokens: &[usize],
+        sampler: &mut crate::inkling::Sampler,
+        stats: &mut GenStats,
+        cancelled: impl Fn() -> bool,
+        mut emit: impl FnMut(usize) -> Result<bool>,
+    ) -> Result<Option<&'static str>> {
+        if prompt.is_empty() || prompt.len() != pos_3d.len() {
+            return Err("invalid multimodal prompt or 3D position array".into());
+        }
+        if prompt.len() >= self.context || max_tokens == 0 {
+            return Err(format!("prompt ({} tokens) exceeds the {}-token context", prompt.len(), self.context).into());
+        }
+        let d_pos3d = self.pos_3d_buf.as_ref().ok_or("vision M-RoPE buffer not initialized")?.ptr();
+        let t_prompt = Instant::now();
+        let cached = self.checkout_mm(prompt, mm_key)?;
+        stats.cache_n = cached;
+
+        let greedy = sampler.greedy();
+        {
+            let mut c = self.ctrl_host.get();
+            c.sample = if !greedy {
+                sampler.gpu_sample_params()
+            } else {
+                crate::hip::GpuSampleParams { u: 0.0, temperature: 1.0, top_p: 1.0 }
+            };
+            self.ctrl_host.set(c);
+        }
+
+        let mut st = self.active.take().ok_or("no active state")?;
+        let snap_pos = (vision_end_pos > cached && vision_end_pos < prompt.len()).then_some(vision_end_pos);
+        let prefill_res = (|| -> Result<Option<Snapshot>> {
+            let n = prompt.len();
+            let mut snap = None;
+            let mut i = cached;
+            while i < n {
+                if cancelled() { return Ok(None); }
+                let mut rem = n - i;
+                if let Some(sp) = snap_pos {
+                    if snap.is_none() && i < sp && i + rem > sp {
+                        rem = sp - i;
+                    }
+                }
+                let m = chunk_len(rem, self.prefill_width);
+                let ids: Vec<i32> = prompt[i..i + m].iter().map(|&t| t as i32).collect();
+                let id_bytes: Vec<u8> = ids.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let pos_bytes: Vec<u8> = pos_3d[i..i + m]
+                    .iter()
+                    .flat_map(|p| p.iter().flat_map(|v| v.to_le_bytes()))
+                    .collect();
+                self.hip.sync()?;
+                self.hip.copy_h2d_sync(self.scratch.tokens.ptr(), &id_bytes)?;
+                self.hip.copy_h2d_sync(d_pos3d, &pos_bytes)?;
+                let mut ctrl = self.ctrl_host.get();
+                ctrl.pos = i as i32;
+                let ctrl_bytes: [u8; 32] = unsafe { std::mem::transmute(ctrl) };
+                self.hip.copy_h2d_sync(self.scratch.ctrl.ptr(), &ctrl_bytes)?;
+
+                let chunk_overrides: Vec<(usize, &[f32])> = image_embeds
+                    .iter()
+                    .filter(|&&(idx, _)| idx >= i && idx < i + m)
+                    .map(|&(idx, emb)| (idx - i, emb))
+                    .collect();
+                let last_chunk = i + m == n;
+                let df_tap = self.draft.as_ref().map(|df| (df, false));
+                self.record_forward(
+                    &st,
+                    self.hip.stream,
+                    m,
+                    self.scratch.tokens.ptr(),
+                    self.scratch.ctrl.offset(4),
+                    if last_chunk { Some(sampler.qwen_gpu()) } else { None },
+                    None,
+                    df_tap,
+                    Some((&chunk_overrides, d_pos3d)),
+                )?;
+                if let Some(df) = &self.draft {
+                    df.inject(&self.hip, i, m)?;
+                }
+                i += m;
+                if let Some(sp) = snap_pos {
+                    if snap.is_none() && i == sp {
+                        self.hip.sync()?;
+                        snap = Some(self.snapshot(&st, sp)?);
+                    }
+                }
+            }
+            st.tokens = prompt.to_vec();
+            st.mm_key = mm_key;
+            Ok(snap)
+        })();
+
+        self.active = Some(st);
+        if prefill_res.is_err() || cancelled() {
+            self.invalidate_session();
+            self.hip.sync()?;
+            prefill_res?;
+            stats.prompt = t_prompt.elapsed();
+            return Ok(None);
+        }
+        let snap = prefill_res?;
+
+        let mut next = self.pick_after_prefill(sampler)?;
+        stats.prompt = t_prompt.elapsed();
+
+        let t_dec = Instant::now();
+        let max_tokens = max_tokens.min(self.context - prompt.len());
+        let mut spec = self.draft.is_some()
+            && sampler.zero_temperature()
+            && std::env::var("QWEN35_DFLASH_MM").as_deref() != Ok("0");
+        let mut policy = if spec { draft::fallback_policy()? } else { None };
+        let pad = self.hip.kernels.dense_tile.is_some()
+            && std::env::var("QWEN35_DFLASH_PAD_TAIL").as_deref() == Ok("1");
+        let mut produced = 0usize;
+        let mut pending = std::collections::VecDeque::from([next]);
+        let finish = 'generation: loop {
+            while let Some(id) = pending.pop_front() {
+                if cancelled() || !emit(id)? { break 'generation None; }
+                produced += 1;
+                next = id;
+                if end_tokens.contains(&id) { break 'generation Some("eog"); }
+                if produced >= max_tokens { break 'generation Some("length"); }
+            }
+            if cancelled() { break None; }
+            let st_ref = self.active.as_ref().unwrap();
+            let kv_pos = st_ref.tokens.len();
+            if let Some(df) = self.draft.as_ref().filter(|_| spec) {
+                let started = Instant::now();
+                let round = self.verify_round_mm(
+                    st_ref,
+                    df,
+                    kv_pos,
+                    next,
+                    max_tokens - produced,
+                    end_tokens,
+                    pad,
+                    true,
+                    Some(mrope_delta),
+                )?;
+                self.active.as_mut().unwrap().tokens.extend_from_slice(&round.inputs[..round.used]);
+                pending.extend(&round.verified[..round.used]);
+                let ms = started.elapsed().as_secs_f64() * 1000.;
+                if produced + round.used < max_tokens
+                    && !end_tokens.contains(pending.back().unwrap())
+                    && policy.as_mut().is_some_and(|(p, early)| {
+                        if *early {
+                            p.observe_early(kv_pos, round.used, ms)
+                        } else {
+                            p.observe(kv_pos, round.used, ms)
+                        }
+                    })
+                {
+                    spec = false;
+                }
+            } else {
+                let sample = if sampler.greedy() {
+                    crate::hip::GpuSampleParams { u: 0.0, temperature: 1.0, top_p: 1.0 }
+                } else {
+                    sampler.gpu_sample_params()
+                };
+                self.ctrl_host.set(DecodeControl { token_id: next as i32, pos: kv_pos as i32, sample });
+                let ctrl_bytes: [u8; 32] = unsafe { std::mem::transmute(self.ctrl_host.get()) };
+                let rpos = (kv_pos as i32) - mrope_delta;
+                let p3 = [kv_pos as i32, rpos, rpos, rpos];
+                let p3_bytes: Vec<u8> = p3.iter().flat_map(|v| v.to_le_bytes()).collect();
+                self.hip.sync()?;
+                self.hip.copy_h2d_sync(self.scratch.ctrl.ptr(), &ctrl_bytes)?;
+                self.hip.copy_h2d_sync(d_pos3d, &p3_bytes)?;
+                let df_tap = self.draft.as_ref().map(|df| (df, false));
+                self.record_forward(
+                    self.active.as_ref().unwrap(),
+                    self.hip.stream,
+                    1,
+                    self.scratch.ctrl.ptr(),
+                    self.scratch.ctrl.offset(4),
+                    Some(sampler.qwen_gpu()),
+                    None,
+                    df_tap,
+                    Some((&[], d_pos3d)),
+                )?;
+                if let Some(df) = &self.draft {
+                    df.inject(&self.hip, kv_pos, 1)?;
+                }
+                let id = self.read_out_id()?;
+                let picked = self.finish_pick(id, sampler, sample.u)?;
+                self.active.as_mut().unwrap().tokens.push(next);
+                pending.push_back(picked);
+            }
+        };
+        self.hip.sync()?;
+        stats.predicted = t_dec.elapsed();
+        if finish.is_none() {
+            self.invalidate_session();
+            return Ok(None);
+        }
+        if let Some(snap) = snap {
+            if self.max_slots > 1 {
+                let parked = self.restore_snapshot_into_parked(&snap, prompt)?;
+                self.parked.retain(|e| !(e.mm_key == mm_key && e.tokens == parked.tokens));
+                self.parked.push(CacheEntry {
+                    ring: snap.ring,
+                    tokens: parked.tokens.clone(),
+                    mm_key,
                     parked,
                     hits: 2,
                     last_used: self.clock,
@@ -1886,7 +2169,7 @@ impl Qwen35Engine {
                     self.hip.copy_h2d_async(ctrl, self.ctrl_host.ptr(), 32)?;
                     self.record_forward(self.active.as_ref().unwrap(), self.hip.stream, 1,
                         ctrl, self.scratch.ctrl.offset(4), Some(false),
-                        (!first_only || pos == 0).then_some((pos, &mut trace)),None)?;
+                        (!first_only || pos == 0).then_some((pos, &mut trace)),None,None)?;
                 }
                 self.hip.sync()?;
                 let mut bytes = vec![0; self.d.vocab * 4];

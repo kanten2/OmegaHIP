@@ -209,6 +209,47 @@ impl Drop for DeviceBuffer {
     }
 }
 
+pub(crate) struct PinnedBytes {
+    api: Rc<HipApi>,
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl PinnedBytes {
+    pub fn new(api: &Rc<HipApi>, len: usize) -> Result<Self> {
+        let alloc_len = len.max(64);
+        let mut raw = ptr::null_mut();
+        unsafe {
+            check("hipHostMalloc", (api.host_malloc)(&mut raw, alloc_len, 0))?;
+        }
+        Ok(Self {
+            api: Rc::clone(api),
+            ptr: raw.cast(),
+            len: alloc_len,
+        })
+    }
+
+    #[inline]
+    pub fn ptr(&self) -> *const c_void {
+        self.ptr.cast()
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+}
+
+impl Drop for PinnedBytes {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe {
+                let _ = (self.api.host_free)(self.ptr.cast());
+            }
+        }
+    }
+}
+
 pub(crate) struct PinnedBox<T: Copy> {
     api: Rc<HipApi>,
     ptr: *mut T,
@@ -408,6 +449,7 @@ pub(crate) struct QwenKernels {
     pub gdn_norm_gate_pack: *mut c_void,
     pub gqa_qkv_proj: *mut c_void,
     pub gqa_qknorm_rope_kv: *mut c_void,
+    pub gqa_qknorm_mrope_kv: Option<(*mut c_void, LoadedModule)>,
     pub gqa_decode_split: *mut c_void,
     pub gqa_decode_combine_gate_pack: *mut c_void,
     pub gqa_prefill_attn_gate_pack: *mut c_void,
@@ -758,6 +800,7 @@ impl QwenKernels {
             gqa_qkv_proj: input.func(c"qwen_gqa_qkv_proj")?,
             gqa_qknorm_rope_kv: half_v.as_ref().filter(|_| gqa_order).unwrap_or(&qm)
                 .func(c"qwen_gqa_qknorm_rope_kv")?,
+            gqa_qknorm_mrope_kv: None,
             gqa_batch: match &batch_gqa {
                 Some(m) => Some([m.func(c"qwen_gqa_scores")?, m.func(c"qwen_gqa_probs")?,
                                  m.func(c"qwen_gqa_values")?]),
@@ -821,6 +864,7 @@ pub(crate) struct QwenHip {
     pub api: Rc<HipApi>,
     pub stream: *mut c_void,
     pub kernels: QwenKernels,
+    vision_module: std::cell::OnceCell<LoadedModule>,
 }
 
 impl QwenHip {
@@ -858,11 +902,42 @@ impl QwenHip {
             api,
             stream,
             kernels,
+            vision_module: std::cell::OnceCell::new(),
         })
     }
 
     pub fn alloc(&self, len: usize) -> Result<DeviceBuffer> {
         DeviceBuffer::alloc(&self.api, len)
+    }
+
+    pub fn pinned_bytes(&self, len: usize) -> Result<PinnedBytes> {
+        PinnedBytes::new(&self.api, len)
+    }
+
+    pub fn vision_wmma_enabled(&self) -> bool {
+        self.api.target.wmma() && std::env::var("OMEGA_VISION_WMMA").as_deref() != Ok("0")
+    }
+
+    pub fn vision_module(&self) -> Result<&LoadedModule> {
+        if let Some(m) = self.vision_module.get() {
+            return Ok(m);
+        }
+        let m = self.load_vision_module()?;
+        let _ = self.vision_module.set(m);
+        Ok(self.vision_module.get().unwrap())
+    }
+
+    pub fn load_vision_module(&self) -> Result<LoadedModule> {
+        LoadedModule::from_image(&self.api, crate::hip_core::hip_images!("vision-vit"))
+    }
+
+    pub fn enable_mrope(&mut self) -> Result<()> {
+        if self.kernels.gqa_qknorm_mrope_kv.is_none() {
+            let m = self.load_vision_module()?;
+            let f = m.func(c"qwen_gqa_qknorm_mrope_kv")?;
+            self.kernels.gqa_qknorm_mrope_kv = Some((f, m));
+        }
+        Ok(())
     }
 
     pub fn pinned<T: Copy>(&self, initial: T) -> Result<PinnedBox<T>> {

@@ -685,11 +685,64 @@ fn infer(
         let _=job.ready.send(Err("Inkling tool calls are unsupported. Use Qwen or tool_choice none.".into()));
         return Ok(());
     }
-    let prompt = match ordinary(&job.request).and_then(|m|vocab.chat_prompt(&m)) {
-        Ok(prompt) => prompt,
+    let messages = match ordinary(&job.request) {
+        Ok(m) => m,
         Err(e) => {
             let _ = job.ready.send(Err(e.to_string()));
             return Ok(());
+        }
+    };
+    let image_urls: Vec<String> = messages.iter().flat_map(|m| m.images.iter().cloned()).collect();
+    let has_images = !image_urls.is_empty();
+    let (prompt, image_embeds_map, mm_key) = if has_images {
+        let Some(vision) = engine.vision.as_ref() else {
+            let _ = job.ready.send(Err("Image input requires a paired mmproj GGUF placed beside the Inkling 2 Mini model".into()));
+            return Ok(());
+        };
+        let mut encoded_images = Vec::with_capacity(image_urls.len());
+        let mut img_hashes = Vec::with_capacity(image_urls.len());
+        for url in &image_urls {
+            let raw = match crate::vision::image::decode_data_url(url) {
+                Ok(b) => b,
+                Err(e) => { let _ = job.ready.send(Err(e.to_string())); return Ok(()); }
+            };
+            img_hashes.push(crate::vision::cache::hash_bytes("inkling2v:2304", &raw));
+            let enc = match crate::vision::cache::get_or_encode("inkling2v:2304", &raw, || {
+                let rgb = crate::vision::image::decode_image_bytes(&raw)?;
+                vision.encode_with_runtime(&engine.runtime_bin, &rgb)
+            }) {
+                Ok(enc) => enc,
+                Err(e) => { let _ = job.ready.send(Err(e.to_string())); return Ok(()); }
+            };
+            encoded_images.push(enc);
+        }
+        let counts: Vec<usize> = encoded_images.iter().map(|i| i.grid_h * i.grid_w).collect();
+        let (prompt, inject) = match vocab.chat_prompt_inkling_multimodal(&messages, &counts) {
+            Ok(v) => v,
+            Err(e) => { let _ = job.ready.send(Err(e.to_string())); return Ok(()); }
+        };
+        let proj_dim = vision.projection_dim;
+        let mut map = std::collections::HashMap::with_capacity(inject.len());
+        let mut first_pos = vec![usize::MAX; encoded_images.len()];
+        for (pos, img_i, tok_i) in inject {
+            if first_pos[img_i] == usize::MAX {
+                first_pos[img_i] = pos;
+            }
+            let off = tok_i * proj_dim;
+            map.insert(pos, encoded_images[img_i].embeds[off..off + proj_dim].to_vec());
+        }
+        let entries: Vec<(usize, usize, (u64, u64))> = (0..encoded_images.len())
+            .map(|i| (first_pos[i], counts[i], img_hashes[i]))
+            .collect();
+        let mmk = crate::vision::cache::mm_key(&entries);
+        (prompt, Some(map), mmk)
+    } else {
+        match vocab.chat_prompt(&messages) {
+            Ok(prompt) => (prompt, None, 0u64),
+            Err(e) => {
+                let _ = job.ready.send(Err(e.to_string()));
+                return Ok(());
+            }
         }
     };
     let max = match generation_limit(engine.context, prompt.len(), job.request.max_tokens, false) {
@@ -721,25 +774,49 @@ fn infer(
     if job.request.benchmark {
         cache.forget_benchmark(&prompt);
     }
-    let finish = engine.generate_chat(
-        cache,
-        prompt,
-        max,
-        end_tokens,
-        &mut sampler,
-        &mut timings,
-        || job.parts.is_closed(),
-        |id| {
-            count += 1;
-            if !end_tokens.contains(&id) {
-                vocab.append_piece(id, &mut pending)?;
-            }
-            let text = take_text(&mut pending, false);
-            let (safe, stop) = filter_stop(&mut withheld, &job.stops, text, false);
-            matched = stop;
-            Ok((safe.is_empty() || emit(Part::Text(safe))) && !stop)
-        },
-    )?;
+    let finish = if let Some(embeds_map) = image_embeds_map {
+        engine.generate_chat_multimodal(
+            cache,
+            prompt,
+            mm_key,
+            embeds_map,
+            max,
+            end_tokens,
+            &mut sampler,
+            &mut timings,
+            || job.parts.is_closed(),
+            |id| {
+                count += 1;
+                if !end_tokens.contains(&id) {
+                    vocab.append_piece(id, &mut pending)?;
+                }
+                let text = take_text(&mut pending, false);
+                let (safe, stop) = filter_stop(&mut withheld, &job.stops, text, false);
+                matched = stop;
+                Ok((safe.is_empty() || emit(Part::Text(safe))) && !stop)
+            },
+        )?
+    } else {
+        engine.generate_chat(
+            cache,
+            prompt,
+            max,
+            end_tokens,
+            &mut sampler,
+            &mut timings,
+            || job.parts.is_closed(),
+            |id| {
+                count += 1;
+                if !end_tokens.contains(&id) {
+                    vocab.append_piece(id, &mut pending)?;
+                }
+                let text = take_text(&mut pending, false);
+                let (safe, stop) = filter_stop(&mut withheld, &job.stops, text, false);
+                matched = stop;
+                Ok((safe.is_empty() || emit(Part::Text(safe))) && !stop)
+            },
+        )?
+    };
     if finish.is_some() || matched {
         let (text, last_stop) = if matched {
             (String::new(), false)
@@ -821,6 +898,7 @@ fn parse_serve(args: &[std::ffi::OsString]) -> Result<(ServeOptions, SocketAddr,
     let mut model_path: Option<PathBuf> = None;
     let mut runtime_bin: Option<PathBuf> = None;
     let mut draft_path: Option<PathBuf> = None;
+    let mut mmproj_path: Option<PathBuf> = None;
     let mut context_override: Option<usize> = None;
     let mut model_id: Option<String> = None;
     let mut address: SocketAddr = "127.0.0.1:19488".parse()?;
@@ -869,6 +947,12 @@ fn parse_serve(args: &[std::ffi::OsString]) -> Result<(ServeOptions, SocketAddr,
                 draft_path = Some(PathBuf::from(v));
                 i += 1;
             }
+            "--mmproj" => {
+                i += 1;
+                let v = args.get(i).ok_or("--mmproj requires a GGUF path")?;
+                mmproj_path = Some(PathBuf::from(v));
+                i += 1;
+            }
             "--runtime-bin" => {
                 i += 1;
                 let v = args.get(i).ok_or("--runtime-bin requires a directory")?;
@@ -892,6 +976,7 @@ fn parse_serve(args: &[std::ffi::OsString]) -> Result<(ServeOptions, SocketAddr,
         model_path,
         runtime_bin,
         draft_path,
+        mmproj_path,
         context_override,
         model_id,
         cpu_only,
@@ -925,6 +1010,7 @@ pub async fn serve() -> Result<()> {
         model_path: PathBuf::from(model),
         runtime_bin: Some(PathBuf::from(bin)),
         draft_path: None,
+        mmproj_path: None,
         context_override: None,
         model_id: Some(DEFAULT_INKLING_MODEL_ID.to_owned()),
         cpu_only,
@@ -1064,7 +1150,7 @@ async fn serve_with_options(
         let draft_path = opts.draft_path.clone();
         let worker = std::thread::Builder::new()
             .name("muse-glimmer-inference".into())
-            .spawn(move || run_muse_glimmer_worker(bin, model, draft_path, qwen_context, vocab_size, receiver, ready))?;
+            .spawn(move || run_muse_glimmer_worker(bin, model, draft_path, opts.mmproj_path, qwen_context, vocab_size, receiver, ready))?;
         loaded
             .await?
             .map_err(|message: String| std::io::Error::other(message))?;
@@ -1079,9 +1165,9 @@ async fn serve_with_options(
             .name("qwen-inference".into())
             .spawn(move || {
                 if architecture == "qwen4exp" {
-                    run_qwen4_worker(bin, model, opts.draft_path, qwen_context, receiver, ready)
+                    run_qwen4_worker(bin, model, opts.draft_path, opts.mmproj_path, qwen_context, receiver, ready)
                 } else {
-                    run_qwen_worker(bin, model, opts.draft_path, qwen_context, vocab_size, architecture, chat_template, receiver, ready)
+                    run_qwen_worker(bin, model, opts.draft_path, opts.mmproj_path, qwen_context, vocab_size, architecture, chat_template, receiver, ready)
                 }
             })?;
         loaded
@@ -1115,6 +1201,10 @@ async fn serve_with_options(
                     None
                 };
                 let mut engine = Engine::load(&bin, &model, hip)?;
+                if let Some(path) = opts.mmproj_path {
+                    engine.load_vision(&path)?;
+                    startup::set("vision", true);
+                }
                 let t_engine = t0.elapsed();
                 let t_draft0 = std::time::Instant::now();
                 if fast {
@@ -1206,6 +1296,7 @@ fn routes(state: ServerState) -> Router {
         }))
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat))
+        .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
         .with_state(state)
         .merge(crate::web_ui::routes())
 }
@@ -1244,13 +1335,13 @@ async fn listen(listener: tokio::net::TcpListener, state: ServerState, open: boo
     Ok(())
 }
 
-enum QwenWorker<'a,'b> {
+enum QwenWorker<'a,'b,'c> {
     Q35(&'a mut crate::qwen35::Qwen35Engine),
-    Q4(&'a mut crate::qwen4::forward::Generate<'b>, usize),
+    Q4(&'a mut crate::qwen4::forward::Generate<'b>, Option<&'a mut crate::qwen4::forward::EncodeImage<'c>>, usize),
 }
 
 fn infer_qwen(
-    engine: QwenWorker<'_, '_>,
+    mut engine: QwenWorker<'_, '_, '_>,
     vocab: &Vocabulary,
     end_tokens: &[usize],
     piece_table: &mut Option<Arc<super::json_constraint::PieceTable>>,
@@ -1258,7 +1349,7 @@ fn infer_qwen(
 ) -> Result<()> {
     let (context, q4) = match &engine {
         QwenWorker::Q35(e) => (e.context, false),
-        QwenWorker::Q4(_, limit) => (*limit, true),
+        QwenWorker::Q4(_, _, limit) => (*limit, true),
     };
     if !q4 && matches!(job.tool_choice, ToolChoice::Required | ToolChoice::Named(_)) {
         let _ = job.ready.send(Err("Required or named tool calls are currently supported only on Qwen4".into()));
@@ -1274,12 +1365,14 @@ fn infer_qwen(
         .request
         .reasoning_effort
         .as_deref()
+        .filter(|s| !s.trim().is_empty())
         .or_else(|| {
             job.request
                 .chat_template_kwargs
                 .as_ref()
                 .and_then(|v| v.get("reasoning_effort"))
                 .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
         }) {
         None => None,
         Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
@@ -1315,27 +1408,118 @@ fn infer_qwen(
         );
         messages_wire.insert(0, json!({"role": "system", "content": note}));
     }
-    let prompt_result = if active || job.plan.history {
-        job.plan.prepare(&messages_wire, q4).map_err(Into::into).and_then(|(messages, system, indices, calls)| {
-            if q4 {
-                let think = think_req.unwrap_or_else(|| std::env::var("INKLING_DEFAULT_THINKING").as_deref() != Ok("0"));
-                vocab.qwen4_tools(&messages, think, &system, &indices, &calls)
-            } else {
-                vocab.chat_prompt_ex(&messages, think_req)
-            }
-        })
+    let parsed_messages: Vec<Message> = if active || job.plan.history {
+        match job.plan.prepare(&messages_wire, q4) {
+            Ok((m, _, _, _)) => m,
+            Err(e) => { let _ = job.ready.send(Err(e.to_string())); return Ok(()); }
+        }
     } else {
-        let parsed: Result<Vec<Message>> = messages_wire
-            .iter()
-            .map(|v| Message::deserialize(v).map_err(Into::into))
-            .collect();
-        parsed.and_then(|m| vocab.chat_prompt_ex(&m, think_req))
+        match messages_wire.iter().map(|v| Message::deserialize(v).map_err(Into::into)).collect::<Result<Vec<Message>>>() {
+            Ok(m) => m,
+            Err(e) => { let _ = job.ready.send(Err(e.to_string())); return Ok(()); }
+        }
     };
-    let (mut prompt, checkpoint) = match prompt_result {
-        Ok(p) => p,
-        Err(e) => {
-            let _ = job.ready.send(Err(e.to_string()));
-            return Ok(());
+    let image_urls: Vec<String> = parsed_messages.iter().flat_map(|m| m.images.iter().cloned()).collect();
+    let has_images = !image_urls.is_empty();
+    let mut encoded_images: Vec<crate::vision::qwen3vl::EncodedImage> = Vec::new();
+    let mut mm_pos_3d: Vec<[i32; 4]> = Vec::new();
+    let mut mm_inject: Vec<(usize, usize, usize)> = Vec::new();
+    let mut mm_delta: i32 = 0;
+    let mut mm_key: u64 = 0;
+    let mut mm_vision_end_pos: usize = 0;
+
+    let (mut prompt, checkpoint) = if has_images {
+        let mut img_hashes: Vec<(u64, u64)> = Vec::with_capacity(image_urls.len());
+        for url in &image_urls {
+            let raw = match crate::vision::image::decode_data_url(url) {
+                Ok(b) => b,
+                Err(err) => { let _ = job.ready.send(Err(err.to_string())); return Ok(()); }
+            };
+            let (enc, h128) = match &mut engine {
+                QwenWorker::Q35(e) => {
+                    let Some(vis) = e.vision.as_ref() else {
+                        let _ = job.ready.send(Err("Image input requires a paired mmproj GGUF placed beside the model".into()));
+                        return Ok(());
+                    };
+                    let tag = format!("qwen3vl:{}", vis.projection_dim);
+                    let h = crate::vision::cache::hash_bytes(&tag, &raw);
+                    match crate::vision::cache::get_or_encode(&tag, &raw, || {
+                        let rgb = crate::vision::image::decode_image_bytes(&raw)?;
+                        e.encode_image(&rgb).map_err(|err| err.to_string().into())
+                    }) {
+                        Ok(v) => (v, h),
+                        Err(err) => { let _ = job.ready.send(Err(err.to_string())); return Ok(()); }
+                    }
+                }
+                QwenWorker::Q4(_, Some(encode_img), _) => {
+                    let h = crate::vision::cache::hash_bytes("qwen4:2048", &raw);
+                    match crate::vision::cache::get_or_encode("qwen4:2048", &raw, || {
+                        let rgb = crate::vision::image::decode_image_bytes(&raw)?;
+                        encode_img(&rgb).map_err(|err| err.to_string().into())
+                    }) {
+                        Ok(v) => (v, h),
+                        Err(err) => { let _ = job.ready.send(Err(err.to_string())); return Ok(()); }
+                    }
+                }
+                QwenWorker::Q4(_, None, _) => {
+                    let _ = job.ready.send(Err("Image input requires a paired mmproj GGUF placed beside the Qwen4 model".into()));
+                    return Ok(());
+                }
+            };
+            img_hashes.push(h128);
+            encoded_images.push(enc);
+        }
+        let grids: Vec<(usize, usize)> = encoded_images.iter().map(|i| (i.grid_h, i.grid_w)).collect();
+        let mm_res = if q4 {
+            let think = think_req.unwrap_or_else(|| std::env::var("INKLING_DEFAULT_THINKING").as_deref() != Ok("0"));
+            vocab.qwen4_multimodal(&parsed_messages, think, &grids)
+        } else {
+            vocab.chat_prompt_multimodal(&parsed_messages, think_req, &grids)
+        };
+        match mm_res {
+            Ok((p, p3, inj, delta)) => {
+                let mut first_pos = vec![usize::MAX; encoded_images.len()];
+                let mut last_img_pos = 0usize;
+                for &(kv, img_i, _) in &inj {
+                    if first_pos[img_i] == usize::MAX {
+                        first_pos[img_i] = kv;
+                    }
+                    if kv > last_img_pos {
+                        last_img_pos = kv;
+                    }
+                }
+                let entries: Vec<(usize, usize, (u64, u64))> = (0..encoded_images.len())
+                    .map(|i| (first_pos[i], grids[i].0 * grids[i].1, img_hashes[i]))
+                    .collect();
+                mm_key = crate::vision::cache::mm_key(&entries);
+                // Token right after `<|vision_end|>` (which immediately follows the last image token).
+                mm_vision_end_pos = (last_img_pos + 2).min(p.len().saturating_sub(1));
+                mm_pos_3d = p3;
+                mm_inject = inj;
+                mm_delta = delta;
+                (p, None)
+            }
+            Err(err) => { let _ = job.ready.send(Err(err.to_string())); return Ok(()); }
+        }
+    } else {
+        let prompt_result = if active || job.plan.history {
+            job.plan.prepare(&messages_wire, q4).map_err(Into::into).and_then(|(messages, system, indices, calls)| {
+                if q4 {
+                    let think = think_req.unwrap_or_else(|| std::env::var("INKLING_DEFAULT_THINKING").as_deref() != Ok("0"));
+                    vocab.qwen4_tools(&messages, think, &system, &indices, &calls)
+                } else {
+                    vocab.chat_prompt_ex(&messages, think_req)
+                }
+            })
+        } else {
+            vocab.chat_prompt_ex(&parsed_messages, think_req)
+        };
+        match prompt_result {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = job.ready.send(Err(e.to_string()));
+                return Ok(());
+            }
         }
     };
     // Phase 2-C: Forced tool-call prefix injection on Qwen4.
@@ -1470,13 +1654,41 @@ fn infer_qwen(
             Ok((safe.is_empty() || emit(Part::Text(safe))) && !stop)
     };
     let finish = match engine {
+        QwenWorker::Q35(e) if has_images => {
+            let proj_dim = e.vision.as_ref().map(|v| v.projection_dim).unwrap_or(0);
+            let embeds_ref: Vec<(usize, &[f32])> = mm_inject
+                .iter()
+                .map(|&(kv, img_i, tok_i)| {
+                    let off = tok_i * proj_dim;
+                    (kv, &encoded_images[img_i].embeds[off..off + proj_dim])
+                })
+                .collect();
+            e.generate_multimodal(
+                &prompt, &embeds_ref, &mm_pos_3d, mm_delta, mm_key, mm_vision_end_pos, max, end_tokens, &mut sampler, &mut stats,
+                || job.parts.is_closed(), emit_id,
+            )?
+        }
         QwenWorker::Q35(e) => e.generate(
             &prompt, checkpoint, max, end_tokens, &mut sampler, &mut stats,
             || job.parts.is_closed(), emit_id,
         )?,
-        QwenWorker::Q4(generate, _) => {
+        QwenWorker::Q4(generate, _, _) => {
             let ids = prompt.iter().map(|&v| u32::try_from(v)).collect::<std::result::Result<Vec<_>,_>>()?;
-            let result = generate(ids, checkpoint, max, &mut sampler, &mut |token| {
+            let mm_embeds_owned: Vec<(usize, &[f32])> = if has_images {
+                let proj_dim = encoded_images.first().map_or(2048, |e| e.embeds.len() / (e.grid_h * e.grid_w).max(1));
+                mm_inject.iter().map(|&(kv, img_i, tok_i)| {
+                    let off = tok_i * proj_dim;
+                    (kv, &encoded_images[img_i].embeds[off..off + proj_dim])
+                }).collect()
+            } else { Vec::new() };
+            let mm_input = has_images.then(|| crate::qwen4::forward::MultimodalInput {
+                pos_3d: &mm_pos_3d,
+                embeds: &mm_embeds_owned,
+                mrope_delta: mm_delta,
+                mm_key,
+                vision_end_pos: mm_vision_end_pos,
+            });
+            let result = generate(ids, checkpoint, mm_input, max, &mut sampler, &mut |token| {
                 if job.parts.is_closed() { return Ok(false); }
                 if let Some(id) = token { emit_id(id) } else { Ok(true) }
             })?;
@@ -1529,6 +1741,7 @@ fn run_qwen_worker(
     bin: PathBuf,
     model: PathBuf,
     draft: Option<PathBuf>,
+    mmproj: Option<PathBuf>,
     context: usize,
     vocab_size: usize,
     architecture: String,
@@ -1546,6 +1759,7 @@ fn run_qwen_worker(
         });
         let mut engine = crate::qwen35::Qwen35Engine::load(&bin, &model, context, 4)?;
         if let Some(path)=draft { timed("draft_load_ms",||startup::draft(||engine.preload_dflash(&model,&path)))?; startup::set("dflash2",true); }
+        if let Some(path)=mmproj { timed("vision_load_ms",||engine.load_vision(&path))?; startup::set("vision",true); }
         if std::env::var("QWEN_SAMPLE_CHECK").as_deref()==Ok("1"){engine.check_sampling()?;}
         let end_tokens = timed("gguf_open_ms",||GgufModel::open_any(&model))?.end_tokens()?;
         let wait=std::time::Instant::now();
@@ -1590,6 +1804,7 @@ fn run_qwen4_worker(
     bin: PathBuf,
     model: PathBuf,
     draft: Option<PathBuf>,
+    mmproj: Option<PathBuf>,
     context: usize,
     mut receiver: mpsc::Receiver<Job>,
     ready: oneshot::Sender<std::result::Result<(), String>>,
@@ -1606,14 +1821,14 @@ fn run_qwen4_worker(
         let vocab = timed("vocab_ms",||Vocabulary::load(&bin, &model, context, first.vocab_size(),
             first.architecture().to_owned(), first.chat_template().map(str::to_owned)))?;
         drop(first);
-        crate::qwen4::forward::with_engine(bin, &[model, second], context, true, draft, boot, |generate| {
+        crate::qwen4::forward::with_engine(bin, &[model, second], context, true, draft, mmproj, boot, |generate, mut encode_img| {
             eprintln!("STARTUP_QWEN4 ctx={context} total_ms={:.1}", boot.elapsed().as_secs_f64()*1000.);
             if ready.take().unwrap().send(Ok(())).is_err() { return Ok(()); }
             let mut piece_table = None;
             while let Some(job) = receiver.blocking_recv() {
                 if job.parts.is_closed() { continue; }
                 let parts = job.parts.clone();
-                if let Err(e) = infer_qwen(QwenWorker::Q4(generate, context), &vocab, &ends, &mut piece_table, job) {
+                if let Err(e) = infer_qwen(QwenWorker::Q4(generate, encode_img.as_deref_mut(), context), &vocab, &ends, &mut piece_table, job) {
                     eprintln!("Qwen4 inference failed: {e}");
                     let _ = parts.blocking_send(Part::Error(e.to_string()));
                 }
@@ -1627,21 +1842,17 @@ fn run_qwen4_worker(
     }
 }
 
-fn parse_atem_messages(raw: &[Value]) -> Result<Vec<crate::muse_glimmer::atem::AtemMessage>> {
+fn parse_atem_messages(raw: &[Value]) -> Result<(Vec<crate::muse_glimmer::atem::AtemMessage>, Vec<String>)> {
     use crate::muse_glimmer::atem::{AtemMessage, AtemToolCall};
     let mut out = Vec::with_capacity(raw.len());
+    let mut all_images = Vec::new();
     for v in raw {
         let role = v.get("role").and_then(Value::as_str).ok_or("message missing role")?.to_owned();
-        let content = match v.get("content") {
-            Some(Value::String(s)) => s.clone(),
-            Some(Value::Array(parts)) => parts
-                .iter()
-                .filter_map(|p| p.get("text").and_then(Value::as_str))
-                .collect::<Vec<_>>()
-                .join(""),
-            Some(Value::Null) | None => String::new(),
-            _ => return Err("unsupported message content type".into()),
+        let (content, mut imgs) = match v.get("content") {
+            Some(val) => super::tokenizer::parse_content_value(val).map_err(std::io::Error::other)?,
+            None => (String::new(), Vec::new()),
         };
+        all_images.append(&mut imgs);
         let reasoning = v.get("reasoning_content").and_then(Value::as_str).map(str::to_owned);
         let name = v.get("name").and_then(Value::as_str).map(str::to_owned);
         let tool_call_id = v.get("tool_call_id").and_then(Value::as_str).map(str::to_owned);
@@ -1660,7 +1871,7 @@ fn parse_atem_messages(raw: &[Value]) -> Result<Vec<crate::muse_glimmer::atem::A
         }
         out.push(AtemMessage { role, content, reasoning, name, tool_call_id, tool_calls });
     }
-    Ok(out)
+    Ok((out, all_images))
 }
 
 fn infer_muse_glimmer(
@@ -1676,12 +1887,14 @@ fn infer_muse_glimmer(
         .request
         .reasoning_effort
         .as_deref()
+        .filter(|s| !s.trim().is_empty())
         .or_else(|| {
             job.request
                 .chat_template_kwargs
                 .as_ref()
                 .and_then(|v| v.get("reasoning_effort"))
                 .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
         });
     let effort = match effort_raw {
         Some(raw) => match ReasoningEffort::parse(raw) {
@@ -1702,13 +1915,14 @@ fn infer_muse_glimmer(
             if think_off { ReasoningEffort::Low } else { ReasoningEffort::XHigh }
         }
     };
-    let messages = match parse_atem_messages(&job.request.messages) {
+    let (messages, image_urls) = match parse_atem_messages(&job.request.messages) {
         Ok(m) => m,
         Err(e) => {
             let _ = job.ready.send(Err(e.to_string()));
             return Ok(());
         }
     };
+    let has_images = !image_urls.is_empty();
     let tools = job.plan.tools.as_slice();
     let opts = RenderOptions {
         effort,
@@ -1717,11 +1931,76 @@ fn infer_muse_glimmer(
         ..RenderOptions::default()
     };
     let prompt_text = render_prompt(&messages, &opts);
-    let prompt_usize = match bpe.encode_with_bos(&prompt_text, true) {
-        Ok(ids) => ids,
-        Err(e) => {
-            let _ = job.ready.send(Err(e.to_string()));
+    let mut mm_embeds: std::collections::HashMap<usize, Vec<f32>> = std::collections::HashMap::new();
+    let (prompt_usize, mm_key) = if has_images {
+        if engine.vision.is_none() {
+            let _ = job.ready.send(Err("Image input requires a paired mmproj GGUF placed beside the Muse Glimmer model".into()));
             return Ok(());
+        }
+        let mut encoded = Vec::with_capacity(image_urls.len());
+        let mut img_hashes = Vec::with_capacity(image_urls.len());
+        for url in &image_urls {
+            let raw = match crate::vision::image::decode_data_url(url) {
+                Ok(b) => b,
+                Err(e) => { let _ = job.ready.send(Err(e.to_string())); return Ok(()); }
+            };
+            img_hashes.push(crate::vision::cache::hash_bytes("muse_glimmer:6656", &raw));
+            let enc = match crate::vision::cache::get_or_encode("muse_glimmer:6656", &raw, || {
+                let rgb = crate::vision::image::decode_image_bytes(&raw)?;
+                engine.encode_image(&rgb).map_err(|err| err.to_string().into())
+            }) {
+                Ok(v) => v,
+                Err(e) => { let _ = job.ready.send(Err(e.to_string())); return Ok(()); }
+            };
+            encoded.push(enc);
+        }
+        let segments: Vec<&str> = prompt_text.split(super::tokenizer::IMAGE_MARKER).collect();
+        if segments.len() != encoded.len() + 1 {
+            let _ = job.ready.send(Err("image marker mismatch in Muse Glimmer prompt".into()));
+            return Ok(());
+        }
+        let mut ids = Vec::new();
+        let mut mm_entries = Vec::with_capacity(encoded.len());
+        for (seg_idx, seg) in segments.iter().enumerate() {
+            let tok_res = if seg_idx == 0 {
+                bpe.encode_with_bos(seg, true).map(|v| ids.extend(v))
+            } else {
+                bpe.append(&mut ids, seg, true)
+            };
+            if let Err(e) = tok_res {
+                let _ = job.ready.send(Err(e.to_string()));
+                return Ok(());
+            }
+            if seg_idx < encoded.len() {
+                if let Err(e) = bpe.append(&mut ids, "<|image_start|>", true) {
+                    let _ = job.ready.send(Err(e.to_string()));
+                    return Ok(());
+                }
+                let enc = &encoded[seg_idx];
+                let n_out = enc.grid_h * enc.grid_w;
+                let start_pos = ids.len();
+                mm_entries.push((start_pos, n_out, img_hashes[seg_idx]));
+                let proj_dim = engine.dims.d;
+                for t in 0..n_out {
+                    let pos = ids.len();
+                    let off = t * proj_dim;
+                    mm_embeds.insert(pos, enc.embeds[off..off + proj_dim].to_vec());
+                    ids.push(0); // overwritten by visual embedding
+                }
+                if let Err(e) = bpe.append(&mut ids, "<|image_end|>", true) {
+                    let _ = job.ready.send(Err(e.to_string()));
+                    return Ok(());
+                }
+            }
+        }
+        (ids, crate::vision::cache::mm_key(&mm_entries))
+    } else {
+        match bpe.encode_with_bos(&prompt_text, true) {
+            Ok(ids) => (ids, 0u64),
+            Err(e) => {
+                let _ = job.ready.send(Err(e.to_string()));
+                return Ok(());
+            }
         }
     };
     let prompt_ids: Vec<u32> = prompt_usize
@@ -1741,15 +2020,18 @@ fn infer_muse_glimmer(
 
     // Multi-slot Host RAM Prefix KV cache reuse (0 extra GPU VRAM, SWA & DFlash ring safe).
     let t_prompt = std::time::Instant::now();
-    let cache_n = prefix_pool.checkout(engine, &prompt_ids)?;
-    let cached_tokens = prefix_pool.active_tokens_mut();
-
     let mut sampler = super::Sampler::new(
         job.request.temperature.unwrap_or(0.0),
         job.request.top_p.unwrap_or(1.0),
         job.request.seed,
     );
-    engine.prefill(&prompt_ids[cache_n..], cache_n, true)?;
+    let cache_n = prefix_pool.checkout(engine, &prompt_ids, mm_key)?;
+    if has_images {
+        engine.prefill_multimodal(&prompt_ids[cache_n..], cache_n, &mm_embeds)?;
+    } else {
+        engine.prefill(&prompt_ids[cache_n..], cache_n, true)?;
+    }
+    let cached_tokens = prefix_pool.active_tokens_mut();
     let mut cur = engine.sample(&mut sampler)?;
     let prompt_elapsed = t_prompt.elapsed();
 
@@ -1849,7 +2131,7 @@ fn infer_muse_glimmer(
         if engine.draft.is_some() && (sampler.greedy() || dflash_sample) {
             let df = engine.draft.as_ref().unwrap();
             let fb_enabled = std::env::var("MUSE_DFLASH_FALLBACK").as_deref() != Ok("0");
-            let lookup_enabled = sampler.greedy() && std::env::var("MUSE_LOOKUP").as_deref() == Ok("1");
+            let lookup_enabled = !has_images && sampler.greedy() && std::env::var("MUSE_LOOKUP").as_deref() == Ok("1");
             let tree_enabled = sampler.greedy() && std::env::var("MUSE_TREE").as_deref() == Ok("1");
             let adaptive_blk = std::env::var("MUSE_ADAPTIVE_BLOCK").as_deref() != Ok("0");
             let mut fallback = crate::muse_glimmer::dflash::MuseFallback::new(fb_enabled);
@@ -1993,13 +2275,14 @@ fn run_muse_glimmer_worker(
     bin: PathBuf,
     model: PathBuf,
     draft: Option<PathBuf>,
+    mmproj: Option<PathBuf>,
     context: usize,
     vocab_size: usize,
     mut receiver: mpsc::Receiver<Job>,
     ready: oneshot::Sender<std::result::Result<(), String>>,
 ) {
     let mut ready = Some(ready);
-    let mut run = || -> Result<()> {
+    let run = || -> Result<()> {
         let boot = std::time::Instant::now();
         let m_bg = model.clone();
         let bpe_bg = std::thread::spawn(move || {
@@ -2008,7 +2291,11 @@ fn run_muse_glimmer_worker(
             })
             .map_err(|e| e.to_string())
         });
-        let engine = crate::muse_glimmer::MuseEngine::load_with_draft(&bin, &model, draft.as_deref(), context)?;
+        let mut engine = crate::muse_glimmer::MuseEngine::load_with_draft(&bin, &model, draft.as_deref(), context)?;
+        if let Some(path) = mmproj {
+            timed("vision_load_ms", || engine.load_vision(&path))?;
+            startup::set("vision", true);
+        }
         startup::set("prefill_mode", if engine.wmma_prefill { "fast" } else { "standard" });
         if engine.draft.is_some() {
             startup::set("dflash2", true);
@@ -2025,7 +2312,21 @@ fn run_muse_glimmer_worker(
         if ready.take().unwrap().send(Ok(())).is_err() {
             return Ok(());
         }
-        let mut prefix_pool = crate::muse_glimmer::MusePrefixPool::from_env();
+        let muse_mode_tag = format!(
+            "wmma={}|df={}|swa={}",
+            engine.wmma_prefill,
+            engine.draft.is_some(),
+            engine.dims.swa_window
+        );
+        let muse_fp = crate::kv_disk_cache::compute_fingerprint(
+            "muse-glimmer",
+            std::slice::from_ref(&model),
+            draft.as_deref(),
+            &muse_mode_tag,
+        );
+        let mut prefix_pool = crate::muse_glimmer::MusePrefixPool::from_env_with_disk(
+            crate::kv_disk_cache::KvDiskCache::from_env(muse_fp),
+        );
         while let Some(job) = receiver.blocking_recv() {
             if job.parts.is_closed() {
                 continue;
@@ -2035,8 +2336,11 @@ fn run_muse_glimmer_worker(
                 prefix_pool.invalidate_active();
                 eprintln!("Muse Glimmer inference failed: {e}");
                 let _ = parts.blocking_send(Part::Error(e.to_string()));
+            } else {
+                prefix_pool.maybe_persist_active(&engine);
             }
         }
+        prefix_pool.flush_active_to_disk(&engine);
         Ok(())
     };
     if let Err(e) = run() {

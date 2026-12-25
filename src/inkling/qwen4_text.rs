@@ -280,6 +280,105 @@ impl Vocabulary {
         self.append(&mut ids, if thinking { "<think>" } else { "<think></think>" }, false, true)?;
         Ok((ids, Some(boundary)))
     }
+
+    /// Format and tokenize a Qwen4 multimodal prompt with 3D Interleaved M-RoPE positions
+    /// `[kv_pos, t, h, w]`, visual embedding injection offsets `(kv_pos, img_idx, token_in_img)`,
+    /// and `mrope_delta`. Preserves `qwen4exp.ple.image_token_id` (`<|image_pad|>` = 248056)
+    /// at every visual position so PLE N-gram hashing matches `qwen4exp.cpp` identically.
+    pub(crate) fn qwen4_multimodal(
+        &self,
+        messages: &[Message],
+        thinking: bool,
+        grids: &[(usize, usize)],
+    ) -> Result<(Vec<usize>, Vec<[i32; 4]>, Vec<(usize, usize, usize)>, i32)> {
+        if messages.is_empty() || messages.last().is_some_and(|m| m.role == Role::System) {
+            return Err("Expected user or assistant message".into());
+        }
+        let super::Backend::Native(text) = &self.backend else {
+            return Err("Qwen4 tokenizer required".into());
+        };
+        let tok_vs = *text.control.get("<|vision_start|>").ok_or("missing <|vision_start|> token")?;
+        let tok_pad = *text.control.get("<|image_pad|>").ok_or("missing <|image_pad|> token")?;
+        let tok_ve = *text.control.get("<|vision_end|>").ok_or("missing <|vision_end|> token")?;
+
+        let mut ids = Vec::new();
+        let mut pos_3d: Vec<[i32; 4]> = Vec::new();
+        let mut inject: Vec<(usize, usize, usize)> = Vec::new();
+        let mut text_pos: i32 = 0;
+        let mut img_cursor = 0usize;
+
+        let push_text = |ids: &mut Vec<usize>, pos_3d: &mut Vec<[i32; 4]>, text_pos: &mut i32, s: &str, special: bool| -> Result<()> {
+            if s.is_empty() { return Ok(()); }
+            let before = ids.len();
+            self.append(ids, s, false, special)?;
+            for kv in before..ids.len() {
+                pos_3d.push([kv as i32, *text_pos, *text_pos, *text_pos]);
+                *text_pos += 1;
+            }
+            Ok(())
+        };
+
+        let effort = if thinking { "high" } else { "off" };
+        push_text(
+            &mut ids,
+            &mut pos_3d,
+            &mut text_pos,
+            &format!("<|im_start|>system\nReasoning effort is set to {effort}.<|im_end|>\n"),
+            true,
+        )?;
+
+        for (index, message) in messages.iter().enumerate() {
+            let role = message.role.as_str();
+            push_text(&mut ids, &mut pos_3d, &mut text_pos, &format!("<|im_start|>{role}\n"), true)?;
+            if message.role == Role::Assistant {
+                push_text(&mut ids, &mut pos_3d, &mut text_pos, "<think>", true)?;
+                push_text(&mut ids, &mut pos_3d, &mut text_pos, message.reasoning_content.as_deref().unwrap_or("").trim(), false)?;
+                push_text(&mut ids, &mut pos_3d, &mut text_pos, "</think>", true)?;
+                if index + 1 == messages.len() {
+                    push_text(&mut ids, &mut pos_3d, &mut text_pos, &message.content, false)?;
+                    let mrope_delta = (ids.len() as i32) - text_pos;
+                    return Ok((ids, pos_3d, inject, mrope_delta));
+                }
+                push_text(&mut ids, &mut pos_3d, &mut text_pos, message.content.trim(), false)?;
+            } else {
+                let segments: Vec<&str> = message.content.split(super::IMAGE_MARKER).collect();
+                let n_imgs = segments.len().saturating_sub(1);
+                for (seg_idx, seg) in segments.iter().enumerate() {
+                    push_text(&mut ids, &mut pos_3d, &mut text_pos, seg, false)?;
+                    if seg_idx < n_imgs {
+                        if img_cursor >= grids.len() {
+                            return Err("image count mismatch in Qwen4 prompt".into());
+                        }
+                        let (gh, gw) = grids[img_cursor];
+                        pos_3d.push([ids.len() as i32, text_pos, text_pos, text_pos]);
+                        ids.push(tok_vs);
+                        text_pos += 1;
+                        for y in 0..gh {
+                            for x in 0..gw {
+                                let kv = ids.len();
+                                pos_3d.push([kv as i32, text_pos, text_pos + y as i32, text_pos + x as i32]);
+                                ids.push(tok_pad);
+                                inject.push((kv, img_cursor, y * gw + x));
+                            }
+                        }
+                        text_pos += gh.max(gw) as i32;
+                        pos_3d.push([ids.len() as i32, text_pos, text_pos, text_pos]);
+                        ids.push(tok_ve);
+                        text_pos += 1;
+                        img_cursor += 1;
+                    }
+                }
+            }
+            push_text(&mut ids, &mut pos_3d, &mut text_pos, "<|im_end|>\n", true)?;
+        }
+        if img_cursor != grids.len() {
+            return Err("unused encoded images in Qwen4 prompt".into());
+        }
+        push_text(&mut ids, &mut pos_3d, &mut text_pos, "<|im_start|>assistant\n", true)?;
+        push_text(&mut ids, &mut pos_3d, &mut text_pos, if thinking { "<think>" } else { "<think></think>" }, true)?;
+        let mrope_delta = (ids.len() as i32) - text_pos;
+        Ok((ids, pos_3d, inject, mrope_delta))
+    }
 }
 
 #[cfg(test)]

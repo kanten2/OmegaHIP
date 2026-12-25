@@ -98,7 +98,7 @@ async function test(url) {
     await select("IQ4");
     assert.equal(await a.isVisible("#fastBadge"),false);
     await select("Muse");
-    await a.click("#language");
+    await a.selectOption("#language","ja");
     assert.equal(await a.textContent("#modeValue"),"標準");
     for(const width of [320,390,461,741,1280]){
       await a.setViewportSize({width,height:800});
@@ -180,12 +180,14 @@ async function test(url) {
         return route.abort();
       });
       const lang=()=>page.getAttribute("html","lang");
-      const toggle=()=>page.click("#language");
+      const toggle=async()=>page.selectOption("#language",await lang()==="ja"?"en":"ja");
       const ready=()=>page.waitForSelector("#model:enabled");
       await page.goto(url);
       await ready();
-      assert.equal(await lang(),ja?"ja":"en");
-      if (ja) await toggle();
+      const initial=locale==="fr-FR"?"fr":ja?"ja":"en";
+      assert.equal(await lang(),initial);
+      assert.equal(await page.locator("#language option").count(),10);
+      if (initial!=="en") await page.selectOption("#language","en");
       const labels=()=>page.locator("#model option:not(:disabled)").allTextContents();
       assert.deepEqual(await labels(),["Qwen4 · Built-in MTP supported","Base","Muse · DFlash 2 paired",
         "Small · Reduced","Large · Insufficient VRAM","RAM · RAM warning"]);
@@ -196,7 +198,7 @@ async function test(url) {
       assert.equal(await page.textContent("#welcome h1"),"How can I help?");
       assert.equal(await page.textContent("#model option:first-child"),"Select a model in OmegaHIP");
       const untranslated=await page.evaluate(()=>Array.from(document.body.querySelectorAll("*"))
-        .filter(e=>e.id!=="language")
+        .filter(e=>!e.closest("#language"))
         .flatMap(e=>[...Array.from(e.childNodes).filter(n=>n.nodeType===3).map(n=>n.data),
           e.title,e.placeholder,e.dataset.prompt,e.getAttribute("aria-label")])
         .filter(s=>typeof s==="string" && /[ぁ-龥]/.test(s)));
@@ -247,7 +249,7 @@ async function test(url) {
       if (!ja) await toggle();
       await page.reload();
       await ready();
-      assert.equal(await lang(),width===320 || ja?"en":"ja");
+      assert.equal(await lang(),width===320?initial:ja?"en":"ja");
       assert.deepEqual(errors,[]);
       page.on("dialog",dialog=>dialog.accept());
       for (const button of ["unload","shutdown"]) {

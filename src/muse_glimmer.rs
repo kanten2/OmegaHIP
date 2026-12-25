@@ -203,6 +203,8 @@ pub(crate) struct MuseEngine {
     pub(super) i8_wmma: bool,
     pub(super) repack_q4k: bool,
     pub(crate) draft: Option<dflash::MuseDraft>,
+    pub(crate) vision: Option<crate::vision::muse_glimmer::MuseGlimmerVision>,
+    _vision_module: Option<LoadedModule>,
 }
 
 impl MuseEngine {
@@ -567,7 +569,29 @@ impl MuseEngine {
             i8_wmma,
             repack_q4k,
             draft,
+            vision: None,
+            _vision_module: None,
         })
+    }
+
+    pub(crate) fn load_vision(&mut self, path: &Path) -> Result<()> {
+        let vis = crate::vision::muse_glimmer::MuseGlimmerVision::load(path, self.dims.d)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let vm = self.hip.load_vision_module()?;
+        let f_rms = vm.func(c"vit_rmsnorm_unweighted_f32")?;
+        self.funcs.insert("vit_rmsnorm_unweighted_f32", f_rms);
+        self._vision_module = Some(vm);
+        self.vision = Some(vis);
+        Ok(())
+    }
+
+    pub(crate) fn encode_image(
+        &self,
+        img: &crate::vision::image::RgbImage,
+    ) -> Result<crate::vision::qwen3vl::EncodedImage> {
+        let vis = self.vision.as_ref().ok_or("Muse Glimmer vision mmproj not loaded")?;
+        vis.encode_on_hip(&self.hip, img)
+            .map_err(|e| std::io::Error::other(e.to_string()).into())
     }
 
     fn record_forward_token_dev(
@@ -680,6 +704,66 @@ impl MuseEngine {
             return graphs[&key].launch(self.hip.stream);
         }
         let d = self.dims.d as i32;
+        let s = &self.scratch;
+
+        // Embedding + unweighted RMSNorm
+        launch!(self.hip, self.funcs, "mg_embed_q4k_norm", (1, 1, 1), 256;
+            self.tok_embd, s.residual.ptr(), token as i32, d, self.dims.eps);
+        self.forward_token_body(pos, compute_logits)
+    }
+
+    pub(crate) fn forward_token_embed(&self, emb_f32: &[f32], pos: usize, compute_logits: bool) -> Result<()> {
+        if pos >= self.dims.max_pos || emb_f32.len() != self.dims.d {
+            return Err(format!("visual embed dim {} or pos {pos} out of range", emb_f32.len()).into());
+        }
+        let d = self.dims.d as i32;
+        let bytes = unsafe { std::slice::from_raw_parts(emb_f32.as_ptr().cast::<u8>(), std::mem::size_of_val(emb_f32)) };
+        self.hip.copy_h2d_sync(self.scratch.residual.ptr(), bytes)?;
+        // Muse Glimmer spec (muse-glimmer.cpp:70): unweighted RMSNorm applies to both text and image embeddings.
+        launch!(self.hip, self.funcs, "vit_rmsnorm_unweighted_f32", (1, 1, 1), 256;
+            self.scratch.residual.ptr(), d, self.dims.eps);
+        self.forward_token_body(pos, compute_logits)
+    }
+
+    pub(crate) fn prefill_multimodal(
+        &self,
+        tokens: &[u32],
+        pos0: usize,
+        embeds: &std::collections::HashMap<usize, Vec<f32>>,
+    ) -> Result<()> {
+        let total_end = pos0 + tokens.len();
+        let mut rel = 0usize;
+        while rel < tokens.len() {
+            let rel_end = (rel + self.prefill_chunk).min(tokens.len());
+            let off = pos0 + rel;
+            let end = pos0 + rel_end;
+            let chunk = &tokens[rel..rel_end];
+            let is_last = rel_end == tokens.len();
+            if chunk.len() == 1 || !self.prefill_batch {
+                for (i, &tok) in chunk.iter().enumerate() {
+                    let pos = off + i;
+                    let last = is_last && i + 1 == chunk.len();
+                    if let Some(vec) = embeds.get(&pos) {
+                        self.forward_token_embed(vec, pos, last)?;
+                    } else {
+                        self.forward_token(tok, pos, last)?;
+                    }
+                }
+            } else {
+                self.forward_chunk_core(Some(chunk), chunk.len(), off, is_last, false, false, None, Some(embeds))?;
+            }
+            if let Some(df) = &self.draft {
+                if end > total_end.saturating_sub(df.window) {
+                    df.inject(self, off, end - off)?;
+                }
+            }
+            rel = rel_end;
+        }
+        Ok(())
+    }
+
+    fn forward_token_body(&self, pos: usize, compute_logits: bool) -> Result<()> {
+        let d = self.dims.d as i32;
         let ff = self.dims.ff as i32;
         let q_dim = (self.dims.heads * self.dims.head_dim) as i32;
         let kv_dim = (self.dims.kv * self.dims.head_dim) as i32;
@@ -687,10 +771,6 @@ impl MuseEngine {
         let n_kv = self.dims.kv as i32;
         let kq_scale = 1.0f32 / (self.dims.head_dim as f32).sqrt();
         let s = &self.scratch;
-
-        // Embedding + unweighted RMSNorm
-        launch!(self.hip, self.funcs, "mg_embed_q4k_norm", (1, 1, 1), 256;
-            self.tok_embd, s.residual.ptr(), token as i32, d, self.dims.eps);
 
         let n_layers = self.layers.len();
         if self.decode_fast && n_layers > 0 {
@@ -1056,6 +1136,7 @@ impl MuseEngine {
         compute_all_logits: bool,
         skip_softcap: bool,
         tree: Option<&dflash::DraftTree>,
+        mm_embeds: Option<&std::collections::HashMap<usize, Vec<f32>>>,
     ) -> Result<()> {
         if m == 0 {
             return Ok(());
@@ -1105,6 +1186,22 @@ impl MuseEngine {
         // Batched Embedding + unweighted RMSNorm
         launch!(self.hip, self.funcs, "mg_embed_q4k_norm_batch", (m_u32, 1, 1), 256;
             self.tok_embd, s.residual.ptr(), s.tokens_dev.ptr(), m_i32, d, self.dims.eps);
+
+        // Overwrite visual token rows with RMSNorm'd visual embeddings (0 overhead for text-only).
+        if let Some(map) = mm_embeds {
+            let row_bytes = self.dims.d * 4;
+            for local_i in 0..m {
+                if let Some(vec) = map.get(&(pos0 + local_i)) {
+                    let row_ptr = s.residual.ptr().wrapping_byte_add(local_i * row_bytes);
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(vec.as_ptr().cast::<u8>(), std::mem::size_of_val(vec.as_slice()))
+                    };
+                    self.hip.copy_h2d_sync(row_ptr, bytes)?;
+                    launch!(self.hip, self.funcs, "vit_rmsnorm_unweighted_f32", (1, 1, 1), 256;
+                        row_ptr, d, self.dims.eps);
+                }
+            }
+        }
 
         let total_qkvg = (2 * q_dim + 2 * kv_dim) as u32;
         let prof = !compute_all_logits && std::env::var("MUSE_PROFILE_PREFILL").ok().as_deref() == Some("1");
@@ -1325,7 +1422,7 @@ impl MuseEngine {
     }
 
     pub(crate) fn forward_chunk(&self, tokens: &[u32], pos0: usize, compute_last_logits: bool) -> Result<()> {
-        self.forward_chunk_core(Some(tokens), tokens.len(), pos0, compute_last_logits, false, false, None)
+        self.forward_chunk_core(Some(tokens), tokens.len(), pos0, compute_last_logits, false, false, None, None)
     }
 
     /// Zero-sync greedy verify: `s.tokens_dev[0..m]` was already populated on GPU by `df.propose_gpu_only`.
@@ -1333,7 +1430,7 @@ impl MuseEngine {
         if m == 0 || m > dflash::DRAFT_BLOCK_MAX {
             return Err(format!("invalid verify_batch_from_dev len {m}").into());
         }
-        self.forward_chunk_core(None, m, pos0, false, true, true, None)?;
+        self.forward_chunk_core(None, m, pos0, false, true, true, None, None)?;
         self.argmax_batch(m)
     }
 
@@ -1467,7 +1564,7 @@ impl MuseEngine {
             }
             return Ok(out);
         }
-        self.forward_chunk_core(Some(tokens), m, pos0, false, true, true, None)?;
+        self.forward_chunk_core(Some(tokens), m, pos0, false, true, true, None, None)?;
         self.argmax_batch(m)
     }
 
@@ -1489,7 +1586,7 @@ impl MuseEngine {
             self.forward_token(tokens[0], pos0, true)?;
             return Ok(vec![self.sample(sampler)?]);
         }
-        self.forward_chunk_core(Some(tokens), m, pos0, false, true, false, None)?;
+        self.forward_chunk_core(Some(tokens), m, pos0, false, true, false, None, None)?;
         let vocab = self.dims.vocab;
         let row_bytes = vocab * 4;
         let mut raw = vec![0u8; row_bytes];
@@ -1523,7 +1620,7 @@ impl MuseEngine {
         if tree.is_linear {
             return self.verify_batch(&tree.tokens, pos0);
         }
-        self.forward_chunk_core(Some(&tree.tokens), m, pos0, false, true, true, Some(tree))?;
+        self.forward_chunk_core(Some(&tree.tokens), m, pos0, false, true, true, Some(tree), None)?;
         self.argmax_batch(m)
     }
 
@@ -1904,6 +2001,7 @@ impl MuseKvSnapshot {
 
 struct ParkedMuseSlot {
     snap: MuseKvSnapshot,
+    mm_key: u64,
     hits: u64,
     last_used: u64,
 }
@@ -1916,12 +2014,20 @@ pub(crate) struct MusePrefixPool {
     ram_budget_bytes: usize,
     clock: u64,
     active_tokens: Vec<u32>,
+    active_mm_key: u64,
     active_hits: u64,
     parked: Vec<ParkedMuseSlot>,
+    disk: Option<crate::kv_disk_cache::KvDiskCache>,
+    last_disk_tokens: Vec<u32>,
 }
 
 impl MusePrefixPool {
+    #[allow(dead_code)]
     pub(crate) fn from_env() -> Self {
+        Self::from_env_with_disk(None)
+    }
+
+    pub(crate) fn from_env_with_disk(disk: Option<crate::kv_disk_cache::KvDiskCache>) -> Self {
         let max_slots = std::env::var("MUSE_PREFIX_SLOTS")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
@@ -1937,8 +2043,11 @@ impl MusePrefixPool {
             ram_budget_bytes: ram_mib * 1024 * 1024,
             clock: 0,
             active_tokens: Vec::new(),
+            active_mm_key: 0,
             active_hits: 0,
             parked: Vec::new(),
+            disk,
+            last_disk_tokens: Vec::new(),
         }
     }
 
@@ -1979,23 +2088,158 @@ impl MusePrefixPool {
         self.parked.iter().map(|p| p.snap.bytes()).sum()
     }
 
+    fn encode_muse_disk(snap: &MuseKvSnapshot) -> crate::kv_disk_cache::DiskKvEntry {
+        let mut live_mutable = Vec::with_capacity(12);
+        live_mutable.extend_from_slice(&(snap.swa_layers.len() as u32).to_le_bytes());
+        live_mutable.extend_from_slice(&(snap.global_layers.len() as u32).to_le_bytes());
+        let d_count = snap.draft_ring.as_ref().map_or(0u32, |r| r.len() as u32);
+        live_mutable.extend_from_slice(&d_count.to_le_bytes());
+        let mut kv_slices = Vec::with_capacity(
+            (snap.swa_layers.len() + snap.global_layers.len() + d_count as usize) * 2,
+        );
+        for (k, v) in &snap.swa_layers {
+            kv_slices.push(k.clone());
+            kv_slices.push(v.clone());
+        }
+        for (k, v) in &snap.global_layers {
+            kv_slices.push(k.clone());
+            kv_slices.push(v.clone());
+        }
+        if let Some(ring) = &snap.draft_ring {
+            for (k, v) in ring {
+                kv_slices.push(k.clone());
+                kv_slices.push(v.clone());
+            }
+        }
+        crate::kv_disk_cache::DiskKvEntry {
+            tokens: snap.tokens.clone(),
+            checkpoint: 0,
+            live_mutable,
+            checkpoint_mutable: None,
+            kv_slices,
+            live_dflash: None,
+        }
+    }
+
+    fn decode_muse_disk(entry: crate::kv_disk_cache::DiskKvEntry) -> Option<MuseKvSnapshot> {
+        if entry.live_mutable.len() != 12 {
+            return None;
+        }
+        let n_swa = u32::from_le_bytes(entry.live_mutable[0..4].try_into().ok()?) as usize;
+        let n_glob = u32::from_le_bytes(entry.live_mutable[4..8].try_into().ok()?) as usize;
+        let n_df = u32::from_le_bytes(entry.live_mutable[8..12].try_into().ok()?) as usize;
+        if entry.kv_slices.len() != (n_swa + n_glob + n_df) * 2 {
+            return None;
+        }
+        let mut it = entry.kv_slices.into_iter();
+        let mut take_pairs = |n: usize| -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+            let mut out = Vec::with_capacity(n);
+            for _ in 0..n {
+                out.push((it.next()?, it.next()?));
+            }
+            Some(out)
+        };
+        let swa_layers = take_pairs(n_swa)?;
+        let global_layers = take_pairs(n_glob)?;
+        let draft_ring = if n_df > 0 { Some(take_pairs(n_df)?) } else { None };
+        Some(MuseKvSnapshot {
+            tokens: entry.tokens,
+            swa_layers,
+            global_layers,
+            draft_ring,
+        })
+    }
+
+    fn persist_snap_to_disk(&self, snap: &MuseKvSnapshot) {
+        let Some(disk) = &self.disk else { return };
+        if snap.tokens.len() < disk.min_tokens() {
+            return;
+        }
+        let t0 = std::time::Instant::now();
+        let entry = Self::encode_muse_disk(snap);
+        match disk.save(&entry) {
+            Ok(()) => eprintln!(
+                "Muse disk KV saved: {} tokens ({:.1} MiB) in {:.1} ms",
+                snap.tokens.len(),
+                snap.bytes() as f64 / (1024.0 * 1024.0),
+                t0.elapsed().as_secs_f64() * 1000.0
+            ),
+            Err(e) => eprintln!("Muse disk KV save skipped: {e}"),
+        }
+    }
+
+    pub(crate) fn maybe_persist_active(&mut self, engine: &MuseEngine) {
+        if self.active_mm_key != 0 {
+            return;
+        }
+        let Some(disk) = &self.disk else { return };
+        let n = self.active_tokens.len();
+        if n < disk.min_tokens() {
+            return;
+        }
+        let same_prefix = !self.last_disk_tokens.is_empty()
+            && self.active_tokens.starts_with(&self.last_disk_tokens);
+        if same_prefix && n.saturating_sub(self.last_disk_tokens.len()) < disk.min_tokens() {
+            return;
+        }
+        match engine.snapshot_kv(&self.active_tokens) {
+            Ok(snap) => {
+                self.persist_snap_to_disk(&snap);
+                self.last_disk_tokens = self.active_tokens.clone();
+            }
+            Err(e) => eprintln!("Muse disk KV persist skipped: {e}"),
+        }
+    }
+
+    pub(crate) fn flush_active_to_disk(&self, engine: &MuseEngine) {
+        if self.active_mm_key != 0 {
+            return;
+        }
+        let Some(disk) = &self.disk else { return };
+        if self.active_tokens.len() < disk.min_tokens() {
+            return;
+        }
+        match engine.snapshot_kv(&self.active_tokens) {
+            Ok(snap) => self.persist_snap_to_disk(&snap),
+            Err(e) => eprintln!("Muse disk KV flush skipped: {e}"),
+        }
+    }
+
     fn park_active(&mut self, engine: &MuseEngine) -> Result<()> {
-        if self.max_slots <= 1 || self.active_tokens.len() < 32 {
+        let want_disk = self.active_mm_key == 0
+            && self
+                .disk
+                .as_ref()
+                .is_some_and(|d| self.active_tokens.len() >= d.min_tokens());
+        if (self.max_slots <= 1 && !want_disk) || self.active_tokens.len() < 32 {
             return Ok(());
         }
-        if self.parked.iter().any(|p| p.snap.tokens == self.active_tokens) {
+        if self
+            .parked
+            .iter()
+            .any(|p| p.mm_key == self.active_mm_key && p.snap.tokens == self.active_tokens)
+        {
             return Ok(());
         }
         let est_bytes = engine.prefix_snapshot_bytes(self.active_tokens.len());
-        if est_bytes == 0 || est_bytes > self.ram_budget_bytes {
+        let fits_ram = self.max_slots > 1 && est_bytes > 0 && est_bytes <= self.ram_budget_bytes;
+        if !fits_ram && !want_disk {
             return Ok(());
         }
         let snap = engine.snapshot_kv(&self.active_tokens)?;
+        if want_disk {
+            self.persist_snap_to_disk(&snap);
+        }
+        if !fits_ram {
+            return Ok(());
+        }
         let snap_bytes = snap.bytes();
         // Replace any shorter parked entry that is a strict prefix of this one (when within SWA window).
         if self.active_tokens.len() <= engine.dims.swa_window {
+            let mmk = self.active_mm_key;
             self.parked.retain(|p| {
-                !(self.active_tokens.len() > p.snap.tokens.len()
+                !(p.mm_key == mmk
+                    && self.active_tokens.len() > p.snap.tokens.len()
                     && self.active_tokens.starts_with(&p.snap.tokens))
             });
         }
@@ -2016,6 +2260,7 @@ impl MusePrefixPool {
             self.clock += 1;
             self.parked.push(ParkedMuseSlot {
                 snap,
+                mm_key: self.active_mm_key,
                 hits: self.active_hits,
                 last_used: self.clock,
             });
@@ -2026,15 +2271,20 @@ impl MusePrefixPool {
     /// Prepare GPU KV for `prompt_ids`, parking the active session if needed and restoring
     /// the best matching parked Host RAM snapshot when it yields a longer reusable prefix.
     /// Returns `cache_n` (number of prompt tokens already resident in GPU KV).
-    pub(crate) fn checkout(&mut self, engine: &MuseEngine, prompt_ids: &[u32]) -> Result<usize> {
+    pub(crate) fn checkout(&mut self, engine: &MuseEngine, prompt_ids: &[u32], mm_key: u64) -> Result<usize> {
         self.clock += 1;
         let swa_win = engine.dims.swa_window;
         let df_win = engine.draft.as_ref().map(|d| d.window);
-        let active_usable = Self::usable_prefix(&self.active_tokens, prompt_ids, swa_win, df_win);
+        let active_usable = if self.active_mm_key == mm_key {
+            Self::usable_prefix(&self.active_tokens, prompt_ids, swa_win, df_win)
+        } else {
+            0
+        };
         let parked_best = self
             .parked
             .iter()
             .enumerate()
+            .filter(|(_, e)| e.mm_key == mm_key)
             .map(|(i, e)| (i, Self::usable_prefix(&e.snap.tokens, prompt_ids, swa_win, df_win)))
             .filter(|&(_, u)| u > 0)
             .max_by_key(|&(_, u)| u);
@@ -2047,6 +2297,7 @@ impl MusePrefixPool {
                     .parked
                     .iter()
                     .enumerate()
+                    .filter(|(_, e)| e.mm_key == mm_key)
                     .map(|(i, e)| (i, Self::usable_prefix(&e.snap.tokens, prompt_ids, swa_win, df_win)))
                     .max_by_key(|&(_, u)| u);
                 if let Some((bi, bu)) = best_now {
@@ -2058,6 +2309,7 @@ impl MusePrefixPool {
                         self.parked[bi].hits += 1;
                         self.parked[bi].last_used = self.clock;
                         self.active_tokens = snap_tokens;
+                        self.active_mm_key = mm_key;
                         self.active_hits = snap_hits + 1;
                         return Ok(bu);
                     }
@@ -2065,11 +2317,40 @@ impl MusePrefixPool {
             }
         }
 
+        // Active GPU slot won over RAM (or RAM missed). Check Tier-3 NVMe disk cache if it beats active!
+        if mm_key == 0 {
+        if let Some(disk) = &self.disk {
+            let t0 = std::time::Instant::now();
+            if let Some((entry, d_usable, _)) = disk.load_best(|toks, _, _| {
+                let u = Self::usable_prefix(toks, prompt_ids, swa_win, df_win);
+                (u > active_usable).then_some((u, false))
+            }) {
+                if let Some(snap) = Self::decode_muse_disk(entry) {
+                    if self.active_tokens.len().saturating_sub(active_usable) >= 32 {
+                        self.park_active(engine)?;
+                    }
+                    let snap_tokens = snap.tokens.clone();
+                    engine.restore_kv(&snap)?;
+                    self.active_tokens = snap_tokens.clone();
+                    self.active_mm_key = 0;
+                    self.last_disk_tokens = snap_tokens;
+                    self.active_hits = 1;
+                    eprintln!(
+                        "Muse disk KV hit: restored {d_usable} tokens in {:.1} ms",
+                        t0.elapsed().as_secs_f64() * 1000.0
+                    );
+                    return Ok(d_usable);
+                }
+            }
+        }
+        }
+
         // Active GPU slot won (or no parked slot beat it). If this request diverges significantly
         // from the active session, park the active session first so its KV isn't destroyed!
         if self.active_tokens.len().saturating_sub(active_usable) >= 32 {
             self.park_active(engine)?;
         }
+        self.active_mm_key = mm_key;
         if active_usable > 0 {
             self.active_hits += 1;
         } else {

@@ -338,6 +338,9 @@ struct AttentionProfile {
 struct Engine {
     draft:Option<Box<dyn speculative::DraftGenerator>>,
     draft_epoch:u64,
+    vision: Option<crate::vision::inkling2v::Inkling2Vision>,
+    runtime_bin: std::path::PathBuf,
+    image_embeds: Option<std::collections::HashMap<usize, Vec<f32>>>,
     decode_logits_dump: Option<std::fs::File>,
     width_one_attention: bool,
     next_attention_input: Option<(usize,Vector)>,
@@ -1478,7 +1481,11 @@ impl Engine {
                 t_preload0.elapsed().as_secs_f64() * 1000.0, t0.elapsed().as_secs_f64() * 1000.0);
         }
         Ok(Self {
-            draft:None,draft_epoch:0,decode_logits_dump: None,
+            draft:None,draft_epoch:0,
+            vision: None,
+            runtime_bin: bin.to_path_buf(),
+            image_embeds: None,
+            decode_logits_dump: None,
             #[cfg(feature = "attention-profile")]
             attention_profile: AttentionProfile::default(),
             decode_host_ms: None,
@@ -1627,6 +1634,123 @@ impl Engine {
             cancelled,
             on_token,
         )
+    }
+
+    fn load_vision(&mut self, path: &Path) -> Result<()> {
+        let v = crate::vision::inkling2v::Inkling2Vision::load(path, 2304)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        self.vision = Some(v);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn generate_chat_multimodal(
+        &mut self,
+        cache: &mut PromptCachePool,
+        prompt: Vec<usize>,
+        mm_key: u64,
+        image_embeds: std::collections::HashMap<usize, Vec<f32>>,
+        max_new_tokens: usize,
+        end_tokens: &[usize],
+        sampler: &mut Sampler,
+        timings: &mut server::GenerationTimings,
+        cancelled: impl Fn() -> bool,
+        on_token: impl FnMut(usize) -> Result<bool>,
+    ) -> Result<Option<&'static str>> {
+        if std::env::var("INKLING_SPEC_DFLASH2").as_deref() == Ok("1")
+            && sampler.greedy()
+            && prompt.len() >= 2
+            && prompt.len() < self.context
+            && self.trace.is_none()
+            && self.decode_logits_dump.is_none()
+        {
+            self.image_embeds = Some(image_embeds);
+            let res = self.speculative_chat_mm(
+                cache,
+                prompt,
+                mm_key,
+                max_new_tokens,
+                end_tokens,
+                sampler,
+                timings,
+                cancelled,
+                on_token,
+            );
+            self.image_embeds = None;
+            return res;
+        }
+        let prompt_start = std::time::Instant::now();
+        let (mut next, reused, hits) = cache.checkout_mm(
+            &prompt,
+            mm_key,
+            self.math.gpu.as_ref(),
+            self.draft.as_deref_mut(),
+            self.draft_epoch,
+            self.context,
+            false,
+        )?;
+        let reused = if image_embeds.keys().any(|&p| p >= reused) {
+            next = cache::PromptCache {
+                mm_key,
+                slots: (0..48).map(|_| Slot::default()).collect(),
+                ..Default::default()
+            };
+            0
+        } else {
+            reused
+        };
+        self.position = reused;
+        if reused < prompt.len() {
+            self.image_embeds = Some(image_embeds);
+            let prefill_res = self.extend_prefill(&prompt[reused..], &mut next.slots, &cancelled);
+            self.image_embeds = None;
+            let Some(logits) = prefill_res? else {
+                return Ok(None);
+            };
+            next.logits = logits;
+        }
+        next.tokens = prompt;
+        next.mm_key = mm_key;
+        let mut batch_prefix = Vec::new();
+        if max_new_tokens > 1 && next.slots[0].batch_history.is_some() {
+            for slot in &mut next.slots {
+                let mut history = slot.batch_history.take().ok_or("incomplete batch prompt cache")?;
+                let (layer, prefix) = crate::hip::LayerHistory::from_batch(
+                    self.math.gpu.as_ref().unwrap(),
+                    &mut history,
+                    next.tokens.len(),
+                )?;
+                slot.device_prefix = Some(prefix);
+                slot.layer_history = layer;
+                batch_prefix.push(history);
+            }
+        }
+        let histories: Vec<_> = next.slots.iter().map(|slot| slot.conv.clone()).collect();
+        timings.cache_n = reused;
+        timings.prompt = prompt_start.elapsed();
+        let decode_start = std::time::Instant::now();
+        let finish = self.decode(
+            &mut next.slots,
+            &next.logits,
+            max_new_tokens,
+            end_tokens,
+            sampler,
+            cancelled,
+            on_token,
+        )?;
+        timings.predicted = decode_start.elapsed();
+        for (slot, conv) in next.slots.iter_mut().zip(histories) {
+            slot.keys.truncate(next.tokens.len());
+            slot.values.truncate(next.tokens.len());
+            slot.conv = conv;
+            slot.layer_history = Default::default();
+        }
+        for (slot, mut history) in next.slots.iter_mut().zip(batch_prefix) {
+            history.recover_prefix(slot.device_prefix.take().ok_or("lost batch prompt prefix")?);
+            slot.batch_history = Some(history);
+        }
+        cache.checkin(next, hits);
+        Ok(finish)
     }
 
     fn generate_chat(

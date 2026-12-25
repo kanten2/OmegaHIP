@@ -1,6 +1,18 @@
-# OmegaHIP v0.1.5 · Local chat on AMD Radeon
+# OmegaHIP v0.1.6 · Local chat on AMD Radeon
 
 A Windows x64 Rust/HIP engine with a built-in chat page and an OpenAI-compatible chat API. You can start with one model. No Rust toolchain, Python or environment variables are needed for the packaged app.
+
+## v0.1.6
+
+Faster Qwen4 DFlash 2, persistent NVMe conversation cache, image and document input, and Open WebUI integration.
+
+Images require a matching projector (`mmproj`). FP16 WMMA on RDNA3 can change OCR and answers. Set `OMEGA_VISION_WMMA=0` before starting to revert the vision path. Text hash comparisons do not cover images.
+
+Selected Ollama endpoints only. Model downloads, creation and deletion are unsupported.
+
+GET `/api/version`, `/api/tags`, `/api/ps` · POST `/api/show`, `/api/chat`, `/api/generate`, `/api/embed`, `/api/embeddings`
+
+Embedding checks cover BGE-small-en-v1.5 F16 in English. Other models and languages need separate validation. `POST /v1/embeddings`
 
 [Verify the ZIP and start chatting](#quick-start-built-in-web-ui) · [Release notes and prefill tables](release/v1/RELEASE_NOTES.md) · [Model switching across 11 configurations (4.96 s median)](#model-switching-in-v015)
 
@@ -41,15 +53,15 @@ On another GPU or with less than 24 GiB of VRAM, check available memory and DLL 
 
 ## Quick Start (Built-in Web UI)
 
-Download the Windows ZIP and its .zip.sha256 from the [official release](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.5). Before extraction, run this line in PowerShell in the download folder. Continue only if it prints **True** and you trust the source. A checksum alone cannot identify the publisher.
+Download the Windows ZIP and its .zip.sha256 from the [official release](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.6). Before extraction, run this line in PowerShell in the download folder. Continue only if it prints **True** and you trust the source. A checksum alone cannot identify the publisher.
 
 ~~~powershell
-$z='omega-hip-v0.1.5-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
+$z='omega-hip-v0.1.6-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
 ~~~
 
 The executable is unsigned. If SmartScreen warns about an unrecognized app, check the filename and source before choosing **More info → Run anyway**. Stop on errors, a policy block or a malware alert. Keep protection enabled.
 
-1. **Extract the release.** From the repository’s Releases page, get `omega-hip-v0.1.5-windows-x64.zip` and its `.sha256` sidecar. Compare the ZIP’s SHA-256 before extracting the entire archive into a new writable folder. GitHub’s source archive has no ready-to-run executable. Install a compatible AMD driver and the Microsoft Visual C++ x64 runtime.
+1. **Extract the release.** From the repository’s Releases page, get `omega-hip-v0.1.6-windows-x64.zip` and its `.sha256` sidecar. Compare the ZIP’s SHA-256 before extracting the entire archive into a new writable folder. GitHub’s source archive has no ready-to-run executable. Install a compatible AMD driver and the Microsoft Visual C++ x64 runtime.
 2. **Prepare the DLLs.** Use `omega-hip.exe setup --dry-run` and `omega-hip.exe setup --apply` as described below or follow the manual DLL table.
 3. **Add the base GGUF** to `models/`. For Qwen4, put both shards together. Drafts are optional and go beside the base file. Run `omega-hip.exe doctor` afterwards.
 4. **Double-click `start-webui.bat`.** Select a model at [the local chat page](http://127.0.0.1:19488/), wait for **GPU load complete**, and send a message. If the browser does not open, use the printed Web UI URL. Stop generation in the page. To stop the server, press Ctrl+C in its console and answer Y if prompted.
@@ -64,6 +76,8 @@ In the folder router’s built-in chat, select **Muse Glimmer 1.5 30B** or **Qwe
 | **Fast** (mint green) | Reduce the wait before the first reply to a long prompt. Rounding differences can change the answer. |
 
 Click the button to switch modes and reload the model. Your draft and Thinking selection stay in place. The browser remembers the choice by model ID, so each Qwen4 quantization can use a different mode. The **Fast prefill** badge appears when Fast is active. The built-in benchmark records the mode used for the run (`prefill_mode`).
+
+For external clients such as Open WebUI, `/v1/models` automatically exposes virtual `<ModelID>-Fast` aliases on supported RDNA3 GPUs (`gfx1100` / `gfx1101` / `gfx1102`) with zero GGUF duplication (set `OMEGA_FAST_ALIASES=0` to disable). Selecting `<ModelID>-Fast` vs `<ModelID>` switches Fast/Standard automatically, and `POST /v1/models/unload` (same-origin JSON `{}`) releases GPU VRAM while keeping the router running. The built-in Web UI adds a collapsible IndexedDB conversation history sidebar (search, export/import), UTF-8 text/code file attachment, and per-model context length selection (`auto` / `4K`–`128K`). Long-context KV caches persist across restarts on NVMe (`OMEGA_KV_CACHE_GIB=8`, `OMEGA_KV_CACHE_MIN_TOKENS=512`; `0` disables). Rebuild with `cargo build --release --locked`.
 
 The picker omits the Recommended label and keeps notices such as Reduced, Insufficient VRAM and RAM warning. **DFlash 2 paired** means a draft was found. **Built-in MTP supported** describes Qwen4’s capability. Check the status bar after loading to see which features are active.
 
@@ -249,7 +263,7 @@ Use PowerShell in the extracted directory. Run only the commands for the files y
 .\omega-hip.exe inspect-dflash .\models\Inkling-2-Mini-UD-Q4_K_M.gguf .\models\Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf
 ~~~
 
-Help prints `OmegaHIP v0.1.5`. Each matching base/draft pair should exit with code 0 and print `layers=`, `width=`, `block=`, `window=`, `mask=`, `tensors=` and `taps=`. Skip draft inspection for Qwen4 and Qwen3.6.
+Help prints `OmegaHIP v0.1.6`. Each matching base/draft pair should exit with code 0 and print `layers=`, `width=`, `block=`, `window=`, `mask=`, `tensors=` and `taps=`. Skip draft inspection for Qwen4 and Qwen3.6.
 
 **Start one server** if the BAT is not running. The first command mirrors folder mode without opening a browser. The second is a direct example for the Qwen3.8 pair. Stop the first before running the second.
 

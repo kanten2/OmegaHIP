@@ -8,6 +8,7 @@ pub(crate) fn routes() -> Router {
         ("/", "text/html; charset=utf-8", include_str!("../web/index.html")),
         ("/assets/chat.css", "text/css; charset=utf-8", include_str!("../web/chat.css")),
         ("/assets/i18n.js", "text/javascript; charset=utf-8", include_str!("../web/i18n.js")),
+        ("/assets/doc_extract.js", "text/javascript; charset=utf-8", include_str!("../web/doc_extract.js")),
         ("/assets/chat.js", "text/javascript; charset=utf-8", include_str!("../web/chat.js")),
     ] {
         app = app.route(path, get(move || async move {
@@ -26,7 +27,7 @@ pub(crate) fn routes() -> Router {
 pub(crate) fn announce(addr: SocketAddr, open: bool) {
     eprintln!("Web UI: http://{addr}/");
     if open {
-        eprintln!("終了するには Ctrl+C を押してください。");
+        eprintln!("{}", crate::i18n_cli::press_ctrl_c());
         #[cfg(windows)]
         tokio::task::spawn_blocking(move || open_browser(addr));
     }

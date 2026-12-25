@@ -1,70 +1,69 @@
-# OmegaHIP v0.1.5 for Windows x64
+# OmegaHIP v0.1.6 for Windows x64
 
-**Major Qwen4-35B-A3B acceleration and improved Open WebUI compatibility on Windows Radeon.** This release brings lossless **DFlash 2** block-diffusion speculative decoding (up to **464.5 token/s** greedy and **381.0 token/s** at positive temperature), **+55% faster bit-exact Standard prefill** and up to **4,682 token/s Fast prefill**, Unsloth 4-bit quantization support (`UD-Q4_K_M`, `UD-Q4_K_S`, `UD-IQ4_NL`), and multi-conversation Host RAM prefix caching with zero extra GPU VRAM.
+**Faster Qwen4 DFlash 2, persistent NVMe conversation cache, image and document input, and Open WebUI integration.**
 
-The built-in chat interface is available in English and Japanese.
+Matching hashes refer to generated output on the listed text tests. Vision uses FP16 WMMA on RDNA3 and may change OCR or answers. `OMEGA_VISION_WMMA=0` · Vision Bench 1 (RX 7900 XTX, Phase 12-E, SHA-256 `B15EB005…A199`)
 
-## Qwen4-35B-A3B · DFlash 2 speculative decoding
+The built-in chat interface supports 10 languages (English, 日本語, 简体中文, 繁體中文, 한국어, Español, Português (Brasil), Deutsch, Français, English (Australia)).
 
-![Number sequence generation reached 147.7 token/s alone, 293.6 with MTP and 464.5 with DFlash 2. A separate 128K context test reached 161.1 token/s.](../../docs/images/v015-launch-decode-en.png)
+## DFlash 2 short-width lightweight graphs (beats built-in MTP on all tasks)
 
-Place an optional DFlash 2 draft (`Qwen4-35B-A3B-DFlash2-Q8_0.gguf`, 411 MiB, fastest; or `Q4_K_M` / `Q6_K`, 240–340 MiB, saves more VRAM) beside the Qwen4 shards in `models/`. The router pairs it automatically and replaces built-in MTP (reducing dedicated VRAM).
+Pre-captured lightweight HIP graphs (`active = 2 / 3 / 7`) eliminate the fixed 7-token vocabulary projection overhead whenever DFlash 2 adapts to shorter draft widths (`0 B` extra VRAM, `QWEN4_DFLASH_SHORT_GRAPH=0` to revert).
 
-| Task (`UD-IQ4_XS` + `DFlash2 Q8_0`, RX 7900 XTX) | Single-token (M1) | Built-in MTP | DFlash 2 | Verification |
+| Task (`UD-IQ4_XS` + `DFlash2 Q8_0`, `temp=0`, RX 7900 XTX) | Built-in MTP | v0.1.5 DFlash 2 | **v0.1.6 DFlash 2** | Verification |
 |---|---:|---:|---:|---|
-| Number sequence (`temp=0`) | 147.7 tok/s | 293.6 tok/s | **464.5 tok/s** | 100% SHA-256 match vs M1 |
-| Code edit (`temp=0`) | 146.4 tok/s | 275.0 tok/s | **403.9 tok/s** | 100% SHA-256 match vs M1 |
-| Code edit (`temp=0.7, top_p=0.95`) | 136.5 tok/s | — | **381.0 tok/s** | Exact speculative sampling (0-TVD) |
-| Code generation (`temp=0.7, top_p=0.95`) | 137.2 tok/s | — | **214.2 tok/s** | Exact speculative sampling (0-TVD) |
-| General prose 512 (`temp=0.7, top_p=0.95`) | 137.9 tok/s | — | **184.0 tok/s** | Exact speculative sampling (0-TVD) |
+| General prose `gen_512` (511 tok) | 151.25 tok/s | 141.82 tok/s | **160.10 tok/s** (+12.89% / +5.85% vs MTP) | 100% SHA-256 match vs M1 |
+| Code generation `code_256` (255 tok) | 225.41 tok/s | 247.65 tok/s | **276.84 tok/s** (+11.79% / +22.82% vs MTP) | 100% SHA-256 match vs M1 |
+| Code edit `code_edit` (255 tok) | 199.38 tok/s | 228.47 tok/s | **251.86 tok/s** (+10.24% / +26.32% vs MTP) | 100% SHA-256 match vs M1 |
+| Number sequence `num_96` (95 tok) | 258.24 tok/s | 450.48 tok/s | **457.52 tok/s** (+1.56% / +77.17% vs MTP) | 100% SHA-256 match vs M1 |
 
-Without a draft file, Qwen4's built-in MTP + 4-gram Prompt Lookup reaches **243.5 tok/s** on code generation and **201.7 tok/s** on 1,023-token continuous generation (with automatic backoff re-probe), while 128K-context decode (`UD-IQ3_XXS`, 118,865 prompt tokens) reaches **161.1 tok/s**.
+## 3-tier persistent NVMe disk KV cache (GPU → Host RAM → NVMe SSD)
 
-## Qwen4-35B-A3B · Long-context Prefill (0 external BLAS DLLs)
+Long conversations for **Qwen4-35B-A3B** and **Muse Glimmer 1.5** now persist automatically to NVMe (`OMEGAKV2` format with 32-byte model/mode fingerprint, streaming 256-bit integrity checksum, atomic writes, and LRU budget; defaults: `OMEGA_KV_CACHE_GIB=8`, `OMEGA_KV_CACHE_MIN_TOKENS=512`, `0` to disable, `0 B` extra GPU VRAM).
 
-![Processing 32,768 tokens took 18.50 s in Standard and 7.17 s in Fast. Fast can change the answer.](../../docs/images/v015-launch-prefill-en.png)
+| 25,203-token follow-up after full server restart (`UD-IQ4_XS` Fast) | `cache_n` | Prompt processing | End-to-end | Verification |
+|---|---:|---:|---:|---|
+| Cold (`OMEGA_KV_CACHE_GIB=0`) | 0 | 5,670.6 ms | 5.731 s | Baseline |
+| **NVMe persistent restore (`705.4 MiB .okv`)** | **25,203** | **358.2 ms** (disk restore `272.5 ms`) | **0.416 s** (**13.76× faster**, `-5.315 s`) | 100% SHA-256 match vs Cold |
+| Mode switch (Fast → Standard) | **0** | Strict fingerprint isolation | — | 0 B cross-mode contamination |
 
-| Mode & Model (RX 7900 XTX 24 GiB) | 4K Prefill | 32K Prefill | Notes |
-|---|---:|---:|---|
-| **Standard (default, bit-exact)** · `UD-IQ4_XS` | **1,870.1 tok/s** | **1,771.0 tok/s** | Full-vocab FP32 `max_abs = 0.0` (1,986,560 elems) |
-| **Standard (default, bit-exact)** · `UD-IQ3_XXS` | **2,089.2 tok/s** | **1,917.6 tok/s** | 100% bit-exact |
-| **Fast (`QWEN4_PREFILL_FAST_WMMA=1`)** · `UD-IQ4_XS` (`w=512`) | **4,303.0 tok/s** | **4,195.7 tok/s** | 0 B extra VRAM; HTTP 32K Needle E2E **6.426 s** |
-| **Fast (`QWEN4_PREFILL_FAST_WMMA=1`)** · `UD-IQ4_XS` (`w=1024`) | **4,682.0 tok/s** | **4,572.9 tok/s** | Auto-enabled when VRAM allows; 32K Needle E2E **5.784 s** |
-| **Fast (`QWEN4_PREFILL_FAST_WMMA=1`)** · `UD-IQ3_XXS` (`w=1024`) | — | **4,310.1 tok/s** | 18.60 GiB peak VRAM |
+## Open WebUI automatic `-Fast` aliases & VRAM unload
 
-Standard is the default. It matched the reference bit for bit in the 4K test. Fast can change the answer. Switch between Standard and Fast per model directly from the chat UI button next to **Thinking**.
+- **Virtual `<ModelID>-Fast` aliases in `/v1/models`**: Automatically exposed on all WMMA-capable RDNA3 GPUs (`gfx1100` / `gfx1101` / `gfx1102`; RDNA4 stays safely gated off) for Qwen4 and Muse models with **zero GGUF duplication** (`OMEGA_FAST_ALIASES=0` to disable). Switching between `<ID>-Fast` and `<ID>` in Open WebUI automatically toggles Fast and Standard prefill modes.
+- **Router VRAM unload API**: Added `POST /v1/models/unload` (same-origin JSON `{}`) to release GPU VRAM to `0 B` while keeping the router alive.
+- **Muse Glimmer 1.5 Open WebUI compatibility**: Accepted `reasoning_effort: "none"` (and `off` / `disabled` / `minimal` / empty string), mapping safely to Muse's minimum reasoning strength instead of returning HTTP 400.
 
-## Open WebUI & Agent API compatibility
+## Upgraded built-in Web UI
 
-![Reusing 1,663 tokens after Open WebUI generated a title cut follow-up prefill from 1,405.6 to 159.5 ms.](../../docs/images/v015-launch-openwebui-en.png)
+- **Collapsible IndexedDB conversation history sidebar**: Local browser storage (`omegahip.chats.v1`) with search, restore, delete, Markdown/JSON export, and JSON import.
+- **Text & code file attachment**: Attach button and drag-and-drop for UTF-8 text/code files (up to 2 MB, with token estimate chips and binary rejection).
+- **Per-model context length selector**: Choose `auto` / `4K` / `16K` / `32K` / `64K` / `128K` directly from Settings (wired to `/api/models/load`).
+- Clean model picker: hides virtual `-Fast` aliases inside the built-in Web UI while keeping its dedicated Standard/Fast toggle button.
 
-- **Multi-conversation Host RAM Prefix Pool** (`QWEN4_PREFIX_SLOTS=4`, 2 GiB RAM budget, **0 B extra GPU VRAM**): Parks live KV, recurrent states, and DFlash 2 KV ring to system RAM during background requests (such as Open WebUI title generation). In one test, resuming the conversation cut prompt processing from **1,405.6 to 159.5 ms**. A separate DFlash 2 test reached **362.8 tok/s** with the same reply as M1.
-- **Extended sampling**: `top_k`, `min_p`, `presence_penalty`, `frequency_penalty`, `repeat_penalty`, and reproducible `seed`.
-- **Structured output**: `response_format` (`json_object` and `json_schema`).
-- **Qwen4 Tool Calling & Chat API**: `tool_choice: "required"` and named function forcing, OpenAI multi-part text `content` arrays, Qwen4 `reasoning_effort`, and router `GET /health`.
-- **Additional Qwen4 4-bit quantizations**: `UD-Q4_K_M`, `UD-Q4_K_S`, and `UD-IQ4_NL` with automatic `batch128` VRAM fallback on 24 GiB cards (close other GPU apps when using `UD-Q4_K_M` on 24 GiB Windows).
+## Native Vision (all 7 models), RDNA3 WMMA ViT, and scanned PDF OCR
 
-## Model switching in v0.1.5
+- **All 7 model families support native image input**: Auto-pairs `mmproj-*.gguf` with `capabilities.vision: true`, zero extra crates (Windows WIC decode), and `0 B` permanent Vision VRAM.
+- **RDNA3 FP16 WMMA ViT + async DMA + Host RAM Vision cache + `mm_key` KV reuse**: Verified across all 250 questions × 7 models on RX 7900 XTX (**1,644 / 1,750 exact**; Muse Glimmer 1.5 **250/250** at `2,143 ms` vs `9,377 ms` baseline = **4.38×**, Qwen4 **240/250** at `435 ms` = **4.01×**, Inkling 2 Mini `369 ms`). Set `OMEGA_VISION_WMMA=0` for the previous ViT path.
+- **Local document & scanned PDF extraction**: Browser-side PDF / DOCX / XLSX / PPTX extraction (`web/doc_extract.js`, up to 20 MB); text-free scanned PDFs automatically extract page images and route them to Vision OCR when a Vision model is selected.
 
-![Median switch times by destination across 11 configurations. The overall median was 4.96 seconds.](../../docs/images/v015-launch-switch-en.png)
+## Open WebUI · Ollama API · `/v1/embeddings`
 
-**Median switch time was 4.96 s** across 110 switches (range 1.38–9.24 s) on Windows x64 with a Radeon RX 7900 XTX (24 GiB). We tested each pair of the 11 configurations once in each direction, including changes to the draft model for the same base weights.
+- Selected Ollama endpoints only. Model downloads, creation and deletion are unsupported.
 
-Using the same API as the built-in Web UI, we timed the router from the start of a switch until the next model was ready. We loaded each configuration once before testing and kept the OS file cache intact. Times exclude initial loads, UI rendering and response generation.
+  GET `/api/version`, `/api/tags`, `/api/ps` · POST `/api/show`, `/api/chat`, `/api/generate`, `/api/embed`, `/api/embeddings`
 
-## Stability & Safety Hardening
-
-- Restored DFlash 2 history when switching conversations and reset the draft position on checkpoint rewind.
-- Added pre-load tensor shape and quantization block alignment validation across all 81 DFlash 2 tensors.
-- Unified VRAM budget calculations for `width=1024` and DFlash 2, and blocked incompatible `QWEN4_REPACK=1` + DFlash 2 combinations before GPU execution.
-- Verified 5-ISA 690/690 prebuilt code objects (0 RDNA4 WMMA instructions, 0 VGPR spills), Rust unit and integration tests passed, and 0 B residual GPU VRAM after exit.
+  Embedding checks cover BGE-small-en-v1.5 F16 in English. Other models and languages need separate validation.
+- Chat options include `keep_alive: 0` one-click VRAM unload, `keep_alive` timer, `options.num_ctx`, `:latest` alias, `tool_calls` JSON object conversion, `--ollama-port` for `127.0.0.1:11434`.
+- **Auto idle unload, CORS & Bearer auth**: `--idle-unload <sec>` (`OMEGA_IDLE_UNLOAD_SEC`), `--cors-origin` (`OMEGA_CORS_ORIGIN`), and optional `--api-key` (`OMEGA_API_KEY`; required for non-loopback `--listen`).
+- **Native GGUF embeddings (`POST /v1/embeddings`, `/api/embed`, `/api/embeddings`)**: Supports `bert`, `nomic-bert`, `jina-bert-v2`, `xlm-roberta`, `qwen3`, `qwen2`, and `llama` embedding GGUFs with Matryoshka `dimensions` and `float`/`base64` output — runs with `0 B` extra GPU VRAM without evicting your active chat model.
+- **Bundled Open WebUI Control Tool**: Import `openwebui/openwebui_omegahip_tool.py` into Open WebUI to inspect VRAM/speeds, switch Standard/Fast mode, rescan models, and unload VRAM directly from chat.
 
 ## Install or upgrade
 
-1. Download `omega-hip-v0.1.5-windows-x64.zip` and its `.sha256` file from the same release. In that folder, run the following PowerShell command. Continue only if it returns `True`.
+1. Download `omega-hip-v0.1.6-windows-x64.zip` and its `.sha256` file from the same release. In that folder, run the following PowerShell command. Continue only if it returns `True`.
 
 ~~~powershell
-$z='omega-hip-v0.1.5-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
+$z='omega-hip-v0.1.6-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
 ~~~
 
 2. Extract to a new folder. Keep the previous installation until the new one works. The unsigned app may trigger SmartScreen. Check the source and filename before choosing **More info → Run anyway**. Stop on a threat warning.

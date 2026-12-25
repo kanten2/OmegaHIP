@@ -1,6 +1,18 @@
-# OmegaHIP v0.1.5｜Radeon でローカルチャット
+# OmegaHIP v0.1.6｜Radeon でローカルチャット
 
 Windows x64 用の Rust / HIP 推論エンジンです。内蔵チャットと OpenAI 互換 API を使えます。配布版の起動に Rust・Python・環境変数の設定は不要です。
+
+## v0.1.6
+
+Qwen4 の DFlash 2 を高速化し、再起動後の会話キャッシュ復元、画像・書類入力、Open WebUI 連携を追加しました。
+
+対応する画像プロジェクター（`mmproj`）が必要です。RDNA3 の画像認識では FP16 WMMA によって OCR や回答が変わることがあります。起動前に `OMEGA_VISION_WMMA=0` を設定すると従来の画像処理に戻せます。テキスト課題のハッシュ一致は画像には適用されません。
+
+Ollama 互換は次の API に限定されます。モデルの取得・作成・削除は対象外です。
+
+GET `/api/version`, `/api/tags`, `/api/ps` · POST `/api/show`, `/api/chat`, `/api/generate`, `/api/embed`, `/api/embeddings`
+
+埋め込みの実測範囲は BGE-small-en-v1.5 F16 の英語課題です。他モデルや他言語の精度は未確認です。 `POST /v1/embeddings`
 
 [ZIP の確認と初回起動](#1-内蔵-web-ui-で始める) · [リリースノートと入力速度の比較表](release/v1/RELEASE_NOTES.ja.md) · [11 構成のモデル切り替え実測（中央値 4.96 秒）](#v015-のモデル切り替え時間)
 
@@ -41,15 +53,15 @@ Windows x64、RX 7900 XTX（24 GiB）、Qwen4-35B-A3B、外部 BLAS DLL 0。数�
 
 ## 1. 内蔵 Web UI で始める
 
-[公式リリース](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.5) から Windows ZIP と同名の .zip.sha256 を保存します。展開前に両方を置いたフォルダーで PowerShell を開き、次の 1 行を実行してください。ハッシュだけでは発行元を証明できません。入手元を信頼でき、**True** と表示された場合だけ進みます。
+[公式リリース](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.6) から Windows ZIP と同名の .zip.sha256 を保存します。展開前に両方を置いたフォルダーで PowerShell を開き、次の 1 行を実行してください。ハッシュだけでは発行元を証明できません。入手元を信頼でき、**True** と表示された場合だけ進みます。
 
 ~~~powershell
-$z='omega-hip-v0.1.5-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
+$z='omega-hip-v0.1.6-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
 ~~~
 
 実行ファイルは未署名です。SmartScreen が未認識のアプリと表示した場合はファイル名と入手元を再確認してから **詳細情報 → 実行** を選びます。エラー、管理ポリシーによる禁止、脅威の検出時は中止してください。保護機能は無効にしません。
 
-1. **ZIP を展開します。** GitHub Releases の `omega-hip-v0.1.5-windows-x64.zip` と同名の `.sha256` を取得し、SHA-256 を照合してから新しい書き込み可能なフォルダーに全展開します。ソース ZIP に実行ファイルはありません。対応する AMD ドライバーと Microsoft Visual C++ x64 ランタイムを用意します。
+1. **ZIP を展開します。** GitHub Releases の `omega-hip-v0.1.6-windows-x64.zip` と同名の `.sha256` を取得し、SHA-256 を照合してから新しい書き込み可能なフォルダーに全展開します。ソース ZIP に実行ファイルはありません。対応する AMD ドライバーと Microsoft Visual C++ x64 ランタイムを用意します。
 2. **DLL を準備します。** 下記の `omega-hip.exe setup --dry-run` と `omega-hip.exe setup --apply`、または第3節の手動配置を使います。
 3. **本体 GGUF を `models/` に置きます。** 最初は1機種で十分です。Qwen4 は2分割の両方が必要です。任意のドラフトは対応する本体と同じ場所に置きます。 配置後に `omega-hip.exe doctor` を実行します。
 4. **`start-webui.bat` をダブルクリックします。** [内蔵チャット](http://127.0.0.1:19488/) でモデルを選び、「GPU へのロード完了」が表示されたら質問します。ブラウザーが開かない場合はコンソールの Web UI URL を開いてください。生成だけを中断するには画面の「停止」、サーバーの終了はコンソールで Ctrl+C を押します。確認が出たら Y を入力します。
@@ -64,6 +76,8 @@ $z='omega-hip-v0.1.5-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256
 | **高速**（ミントグリーン） | 長い文書を読み込んでから回答が始まるまでの待ち時間を短くしたいとき。丸めの違いで回答が変わる場合があります |
 
 ボタンを押すとモードが切り替わり、モデルを再読み込みします。下書きと思考モードの選択は残ります。ブラウザーはモデル ID ごとに設定を保存するので、Qwen4 の量子化違いも別々に選べます。高速が有効になると「高速入力」バッジが付きます。簡易ベンチマークには実行時のモード（`prefill_mode`）も記録されます。
+
+Open WebUI 等の外部クライアント向けには、対応 RDNA3 GPU（`gfx1100` / `gfx1101` / `gfx1102`）で `/v1/models` に `<モデルID>-Fast` 仮想エイリアスが自動登録されます（GGUF の重複保存は不要、`OMEGA_FAST_ALIASES=0` で無効化）。`<モデルID>-Fast` と標準 `<モデルID>` を切り替えるだけで高速／標準が自動で切り替わり、同一ホストから `POST /v1/models/unload`（JSON `{}`）を呼ぶことでルーターを終了せずに VRAM を解放できます。また、内蔵 Web UI では左サイドバーの会話履歴（IndexedDB 保存・検索・Markdown/JSON 出力）、テキスト／コードファイルの添付、コンテキスト長選択（`auto` / `4K`〜`128K`）に対応し、長文 KV キャッシュは NVMe ディスクへ自動永続化されます（既定 `OMEGA_KV_CACHE_GIB=8`, `OMEGA_KV_CACHE_MIN_TOKENS=512`, `0` で無効）。再ビルドは `cargo build --release --locked` です。
 
 モデル選択欄では「推奨」を省き、「省メモリ」「VRAM 不足」「RAM 注意」などを表示します。「DFlash 2 認識済み」はドラフトの検出、「内蔵 MTP 対応」は Qwen4 の機能を示します。実際の有効状態はロード後のステータス欄で確認してください。
 
@@ -247,7 +261,7 @@ Qwen と Inkling は [Unsloth](https://huggingface.co/unsloth) の量子化版�
 .\omega-hip.exe inspect-dflash .\models\Inkling-2-Mini-UD-Q4_K_M.gguf .\models\Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf
 ~~~
 
-ヘルプの先頭は `OmegaHIP v0.1.5`。検査成功時は終了コード0で `layers=`、`width=`、`block=`、`window=`、`mask=`、`tensors=`、`taps=` が表示されます。Qwen4・Qwen3.6 でこの検査は不要です。
+ヘルプの先頭は `OmegaHIP v0.1.6`。検査成功時は終了コード0で `layers=`、`width=`、`block=`、`window=`、`mask=`、`tensors=`、`taps=` が表示されます。Qwen4・Qwen3.6 でこの検査は不要です。
 
 **起動**　BAT 起動中なら次の2行は飛ばします。1行目はブラウザーを開かない自動ルーター、2行目は Qwen3.8 ペアの単体起動例です。どちらか1行だけ実行します。切り替えるときは自分で起動したサーバーを先に終了します。
 

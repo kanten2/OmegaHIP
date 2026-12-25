@@ -42,9 +42,15 @@ LOCAL_PATH = re.compile(
 )
 
 
+WIDE_ASCII = re.compile(rb"(?:[\x20-\x7e]\x00){6,}")
+
+
 def check_paths(name, data):
-    normalized = data.replace(b"\0", b"").replace(b"\\\\", b"/").replace(b"\\", b"/")
-    count = sum(1 for _ in LOCAL_PATH.finditer(normalized))
+    norm_ascii = data.replace(b"\\\\", b"/").replace(b"\\", b"/")
+    count = sum(1 for _ in LOCAL_PATH.finditer(norm_ascii))
+    for m in WIDE_ASCII.finditer(data):
+        wide_text = m.group(0)[::2].replace(b"\\\\", b"/").replace(b"\\", b"/")
+        count += sum(1 for _ in LOCAL_PATH.finditer(wide_text))
     if count:
         raise ValueError(f"Local path in {name} ({count} matches)")
 
@@ -80,6 +86,7 @@ def package(meta):
     exe = Path(meta["target_directory"]) / "release/omega-hip.exe"
     sysroot = Path(subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip())
     files = {"models/": b"", "runtime/bin/": b"", "omega-hip.exe": exe.read_bytes(),
+             "openwebui/openwebui_omegahip_tool.py": (ROOT / "tools/openwebui_omegahip_tool.py").read_bytes(),
              "docs/AGENT_SETUP.md": (ROOT / "docs/AGENT_SETUP.md").read_bytes(),
              "licenses/ggml-MIT.txt": (ASSETS / "ggml-MIT.txt").read_bytes(),
              "licenses/Rust.html": (sysroot / "share/doc/rust/COPYRIGHT-library.html").read_bytes(),

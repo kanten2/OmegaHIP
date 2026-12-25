@@ -30,6 +30,15 @@ pub struct Manager {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Prefill(&'static str, &'static str);
 
+fn wmma_prefill_gpu(gpu: &Value) -> bool {
+    if gpu["has_wmma"] == true || gpu["verified_xtx"] == true {
+        return true;
+    }
+    gpu["gfx"]
+        .as_str()
+        .is_some_and(|g| g.starts_with("gfx11"))
+}
+
 pub fn prefill_mode(catalog: &Value, id: &str, mode: Option<&Value>) -> Result<Option<Prefill>, &'static str> {
     let fast = match mode {
         None => return Ok(None),
@@ -42,8 +51,8 @@ pub fn prefill_mode(catalog: &Value, id: &str, mode: Option<&Value>) -> Result<O
         .and_then(|rows| rows.iter().find(|r| r["id"] == id))
         .and_then(|r| r["fitness"]["architecture"].as_str());
     let key = match arch {
-        Some("qwen4exp") if gpu["verified_xtx"] == true => "QWEN4_PREFILL_FAST_WMMA",
-        Some("muse-glimmer") if gpu["gfx"] == "gfx1100" => "MUSE_WMMA",
+        Some("qwen4exp") if wmma_prefill_gpu(gpu) => "QWEN4_PREFILL_FAST_WMMA",
+        Some("muse-glimmer") if wmma_prefill_gpu(gpu) => "MUSE_WMMA",
         _ => return Err("Prefill mode unavailable for this model or GPU"),
     };
     let verify = key == "MUSE_WMMA" && matches!(std::env::var(key).as_deref(), Ok("verify" | "all"));
@@ -51,6 +60,29 @@ pub fn prefill_mode(catalog: &Value, id: &str, mode: Option<&Value>) -> Result<O
         (true, true) => "all", (false, true) => "verify",
         (true, false) => "1", (false, false) => "0",
     })))
+}
+
+pub fn fast_prefill_env(catalog: &Value, id: &str) -> Option<Prefill> {
+    prefill_mode(catalog, id, Some(&Value::from("fast"))).ok().flatten()
+}
+
+pub fn standard_prefill_env(catalog: &Value, id: &str) -> Option<Prefill> {
+    prefill_mode(catalog, id, Some(&Value::from("standard"))).ok().flatten()
+}
+
+pub fn parse_context_override(val: Option<&Value>) -> Result<Option<usize>, &'static str> {
+    match val {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if s.eq_ignore_ascii_case("auto") || s.trim().is_empty() => Ok(None),
+        Some(Value::Number(n)) => {
+            let c = n.as_u64().ok_or("Expected positive integer context")? as usize;
+            if !(512..=131072).contains(&c) {
+                return Err("Context must be between 512 and 131072");
+            }
+            Ok(Some(c))
+        }
+        _ => Err("Expected integer context or \"auto\""),
+    }
 }
 
 #[test]
@@ -65,12 +97,25 @@ fn prefill_mode_is_scoped_to_supported_devices_and_models() {
     assert_eq!(prefill_mode(&cat,"m",Some(&fast)).unwrap().unwrap().0, "MUSE_WMMA");
     assert!(prefill_mode(&cat,"q",Some(&Value::Null)).is_err());
     assert!(prefill_mode(&cat,"other",Some(&fast)).is_err());
-    cat["gpu"]=serde_json::json!({"gfx":"gfx1201","verified_xtx":false});
+    // All RDNA3 GPUs (gfx1101/1102) also support Fast prefill mode.
+    for gfx in ["gfx1101", "gfx1102"] {
+        cat["gpu"] = serde_json::json!({"gfx": gfx, "verified_xtx": false});
+        assert!(fast_prefill_env(&cat, "q").is_some());
+        assert!(fast_prefill_env(&cat, "m").is_some());
+    }
+    // RDNA4 (gfx1201) stays safely gated off.
+    cat["gpu"]=serde_json::json!({"gfx":"gfx1201","verified_xtx":false,"has_wmma":false});
     for id in ["m","q"] { assert!(prefill_mode(&cat,id,Some(&fast)).is_err()); }
+    assert_eq!(parse_context_override(None), Ok(None));
+    assert_eq!(parse_context_override(Some(&json!("auto"))), Ok(None));
+    assert_eq!(parse_context_override(Some(&json!(32768))), Ok(Some(32768)));
+    assert!(parse_context_override(Some(&json!(128))).is_err());
 }
 
 struct OwnedServer {
     prefill: Option<Prefill>,
+    via_alias: bool,
+    ctx_override: Option<usize>,
     ready: bool,
     model: String,
     child: Child,
@@ -186,12 +231,19 @@ impl Manager {
         self.local.take();
     }
 
-    pub async fn prepare(&mut self, app: &App, id: &str, mode: Option<Prefill>) -> Result<String, String> {
+    pub async fn prepare(
+        &mut self,
+        app: &App,
+        id: &str,
+        mode: Option<Prefill>,
+        via_alias: bool,
+        ctx_override: Option<usize>,
+    ) -> Result<String, String> {
         let cat=app.control.catalog();
         if let Some(row)=cat.summary["models"].as_array().and_then(|rows|rows.iter().find(|r|r["id"]==id))
             && let Some(msg)=crate::catalog::refusal(&row["fitness"]){return Err(msg)}
         self.live=app.control.live.clone();
-        let result = timeout(TRANSITION, self.switch(app, id, mode)).await
+        let result = timeout(TRANSITION, self.switch(app, id, mode, via_alias, ctx_override)).await
             .unwrap_or_else(|_| Err(format!("Timed out preparing {id}")));
         if result.is_err() && self.local.as_ref().is_some_and(|s| s.model == id) {
             self.local.take();
@@ -202,23 +254,63 @@ impl Manager {
         result
     }
 
-    async fn switch(&mut self, app: &App, id: &str, mode: Option<Prefill>) -> Result<String, String> {
+    async fn switch(
+        &mut self,
+        app: &App,
+        id: &str,
+        mode: Option<Prefill>,
+        via_alias: bool,
+        ctx_override: Option<usize>,
+    ) -> Result<String, String> {
         let started = std::time::Instant::now();
         let mut timings = None;
         let mut startup=Value::Null;
         let cat=app.control.catalog();
         let model = cat.models.iter().find(|m| m.id == id).ok_or("Unknown model")?;
         let reuse=model.automatic && crate::weight_io::fast() && std::env::var("OMEGA_REUSE_WORKER").as_deref()!=Ok("0");
+        // If the previous worker was started via a `-Fast` alias and the client now requests
+        // the base model ID with `mode == None`, explicitly return to Standard mode.
+        let effective_mode = if mode.is_none()
+            && !via_alias
+            && self.local.as_ref().is_some_and(|s| s.model == id && s.via_alias)
+        {
+            standard_prefill_env(&cat.summary, id)
+        } else {
+            mode
+        };
         // Worker recycling passes argv only. Never recycle across different
         // environment overrides, including between two Qwen4 quantizations.
-        let prefill = match mode {
+        let prefill = match effective_mode {
             Some(Prefill(key, "0")) if std::env::var_os(key).is_none() => None,
             Some(setting) => Some(setting),
             None => self.local.as_ref().filter(|s| s.model == id).and_then(|s| s.prefill),
         };
-        if self.local.as_ref().is_some_and(|s| s.prefill != prefill) {
+        let effective_ctx = ctx_override.or_else(|| {
+            self.local.as_ref().filter(|s| s.model == id).and_then(|s| s.ctx_override)
+        });
+        if self.local.as_ref().is_some_and(|s| s.prefill != prefill || (s.model == id && s.ctx_override != effective_ctx)) {
             self.local.take();
         }
+        let apply_ctx = |base_args: &[String]| -> Vec<String> {
+            let mut out = Vec::with_capacity(base_args.len() + 2);
+            let mut skip_next = false;
+            for a in base_args {
+                if skip_next {
+                    skip_next = false;
+                    continue;
+                }
+                if effective_ctx.is_some() && a == "--ctx" {
+                    skip_next = true;
+                    continue;
+                }
+                out.push(a.clone());
+            }
+            if let Some(c) = effective_ctx {
+                out.push("--ctx".into());
+                out.push(c.to_string());
+            }
+            out
+        };
         let mut recycled=false;
         if let Some(server) = &mut self.local {
             if reuse && server.model!=id && server.ready && server.child.stdin.is_some()
@@ -226,10 +318,13 @@ impl Manager {
                 if let Some(Management::LocalServer{args,..})=&model.management{
                     server.ready=false;
                     server.model=id.to_owned();
+                    server.via_alias=via_alias;
+                    server.ctx_override=effective_ctx;
                     *self.live.lock().unwrap()=crate::status::Live{state:"loading",model:id.into(),..Default::default()};
                     let mut input=server.child.stdin.take().ok_or("Missing input pipe")?;
                     let output=server.child.stdout.take().ok_or("Missing output pipe")?;
-                    let command=serde_json::to_string(&args[1..]).map_err(|e|e.to_string())?;
+                    let final_args = apply_ctx(args);
+                    let command=serde_json::to_string(&final_args[1..]).map_err(|e|e.to_string())?;
                     let (input,output,elapsed,port)=tokio::task::spawn_blocking(move||->io::Result<_>{
                         use std::io::{BufRead,BufReader,Write};
                         writeln!(input,"{command}")?;
@@ -282,7 +377,8 @@ impl Manager {
                         }
                     }
                     let mut command = Command::new(&executable);
-                    command.args(args).envs(env).current_dir(executable.parent().ok_or("Missing executable directory")?)
+                    let final_args = apply_ctx(args);
+                    command.args(&final_args).envs(env).current_dir(executable.parent().ok_or("Missing executable directory")?)
                         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::inherit());
                     if model.automatic {
                         if let Some(Prefill(key, value)) = prefill { command.env(key, value); }
@@ -309,7 +405,7 @@ impl Manager {
                         let _ = child.kill(); let _ = child.wait(); e.to_string()
                     })?;
                     eprintln!("model={id} action=start pid={}", child.id());
-                    self.local = Some(OwnedServer { prefill, ready:false, base: base.clone(), model: id.to_owned(), child, #[cfg(windows)] _job: job });
+                    self.local = Some(OwnedServer { prefill, via_alias, ctx_override: effective_ctx, ready:false, base: base.clone(), model: id.to_owned(), child, #[cfg(windows)] _job: job });
                     self.live.lock().unwrap().state="loading";
                     if model.automatic {
                         // The OS reserves the port in the child itself. Keep ownership in

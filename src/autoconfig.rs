@@ -18,6 +18,7 @@ pub(crate) struct ServeOptions {
     pub model_path: PathBuf,
     pub runtime_bin: Option<PathBuf>,
     pub draft_path: Option<PathBuf>,
+    pub mmproj_path: Option<PathBuf>,
     pub context_override: Option<usize>,
     pub model_id: Option<String>,
     pub cpu_only: bool,

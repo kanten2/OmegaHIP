@@ -95,55 +95,87 @@ impl Role {
     }
 }
 
-fn deserialize_text_content<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let v = serde_json::Value::deserialize(deserializer)?;
+pub(crate) const IMAGE_MARKER: &str = "\u{E000}OMEGA_IMG\u{E001}";
+
+pub(crate) fn parse_content_value(
+    v: &serde_json::Value,
+) -> std::result::Result<(String, Vec<String>), String> {
     if let Some(s) = v.as_str() {
-        return Ok(s.to_owned());
+        return Ok((s.to_owned(), Vec::new()));
     }
     if v.is_null() {
-        return Ok(String::new());
+        return Ok((String::new(), Vec::new()));
     }
     if let Some(parts) = v.as_array() {
         let mut out = String::new();
+        let mut images = Vec::new();
         for part in parts {
             if let Some(s) = part.as_str() {
                 out.push_str(s);
-            } else if matches!(
-                part.get("type").and_then(serde_json::Value::as_str),
-                Some("text" | "input_text" | "output_text")
-            ) {
-                let text = part
-                    .get("text")
-                    .and_then(serde_json::Value::as_str)
-                    .ok_or_else(|| serde::de::Error::custom("text content part requires a string 'text' field"))?;
-                out.push_str(text);
             } else {
-                let kind = part
-                    .get("type")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("unknown");
-                return Err(serde::de::Error::custom(format!(
-                    "unsupported content part type '{kind}'; only text content is supported"
-                )));
+                match part.get("type").and_then(serde_json::Value::as_str) {
+                    Some("text" | "input_text" | "output_text") => {
+                        let text = part
+                            .get("text")
+                            .and_then(serde_json::Value::as_str)
+                            .ok_or_else(|| "text content part requires a string 'text' field".to_owned())?;
+                        out.push_str(text);
+                    }
+                    Some("image_url") => {
+                        let url = part
+                            .get("image_url")
+                            .and_then(|u| u.as_str().or_else(|| u.get("url").and_then(serde_json::Value::as_str)))
+                            .ok_or_else(|| "image_url content part requires a 'url' string".to_owned())?;
+                        let trimmed = url.trim();
+                        if !trimmed.to_ascii_lowercase().starts_with("data:image/") {
+                            return Err("Only data:image/...;base64,... URLs are supported for image_url".to_owned());
+                        }
+                        images.push(trimmed.to_owned());
+                        out.push_str(IMAGE_MARKER);
+                    }
+                    other => {
+                        let kind = other.unwrap_or("unknown");
+                        return Err(format!(
+                            "unsupported content part type '{kind}'; supported types are text and image_url"
+                        ));
+                    }
+                }
             }
         }
-        return Ok(out);
+        return Ok((out, images));
     }
-    Err(serde::de::Error::custom(
-        "message content must be a string, null, or array of text parts",
-    ))
+    Err("message content must be a string, null, or array of content parts".to_owned())
 }
 
-#[derive(Deserialize)]
 pub(crate) struct Message {
     pub role: Role,
-    #[serde(default, deserialize_with = "deserialize_text_content")]
     pub content: String,
-    #[serde(default)]
     pub reasoning_content: Option<String>,
+    pub images: Vec<String>,
+}
+
+impl<'de> Deserialize<'de> for Message {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawMessage {
+            role: Role,
+            #[serde(default)]
+            content: serde_json::Value,
+            #[serde(default)]
+            reasoning_content: Option<String>,
+        }
+        let raw = RawMessage::deserialize(deserializer)?;
+        let (content, images) = parse_content_value(&raw.content).map_err(serde::de::Error::custom)?;
+        Ok(Message {
+            role: raw.role,
+            content,
+            reasoning_content: raw.reasoning_content,
+            images,
+        })
+    }
 }
 
 /// Fallback ChatML formatter (used by Qwen 2/3 and ChatML-compatible models when
@@ -521,6 +553,171 @@ impl Vocabulary {
         Ok((prompt, None))
     }
 
+    /// Build token IDs, 3D Interleaved M-RoPE positions `[kv_pos, t, h, w]`,
+    /// image-embedding injection offsets `(kv_pos, img_idx, token_in_img)`, and `mrope_delta`
+    /// for Qwen3-VL / Qwen3.5 / Qwen3.6 / Qwen3.8 multimodal prompts.
+    pub(crate) fn chat_prompt_multimodal(
+        &self,
+        messages: &[Message],
+        enable_thinking: Option<bool>,
+        grids: &[(usize, usize)],
+    ) -> Result<(Vec<usize>, Vec<[i32; 4]>, Vec<(usize, usize, usize)>, i32)> {
+        let last_role = messages.last().map(|m| m.role);
+        if !matches!(last_role, Some(Role::User | Role::Assistant)) {
+            return Err("chat messages must end with a user or assistant message".into());
+        }
+        let formatted = if is_qwen_thinking_template(self.chat_template.as_deref()) {
+            let default_think = std::env::var("INKLING_DEFAULT_THINKING").as_deref() != Ok("0");
+            let think = enable_thinking.unwrap_or(default_think);
+            format_qwen_thinking_chatml(messages, think)?.0
+        } else {
+            format_chatml(messages)?
+        };
+
+        let single_id = |tag: &str| -> Result<usize> {
+            let mut v = Vec::new();
+            self.append(&mut v, tag, false, true)?;
+            v.into_iter().next().ok_or_else(|| format!("missing special token {tag}").into())
+        };
+        let tok_vs = single_id("<|vision_start|>")?;
+        let tok_pad = single_id("<|image_pad|>")?;
+        let tok_ve = single_id("<|vision_end|>")?;
+
+        let segments: Vec<&str> = formatted.split(IMAGE_MARKER).collect();
+        if segments.len() != grids.len() + 1 {
+            return Err(format!(
+                "image count mismatch: {} markers vs {} encoded images",
+                segments.len().saturating_sub(1),
+                grids.len()
+            ).into());
+        }
+
+        let mut prompt = Vec::new();
+        let mut pos_3d: Vec<[i32; 4]> = Vec::new();
+        let mut inject: Vec<(usize, usize, usize)> = Vec::new();
+        let mut text_pos: i32 = 0;
+
+        for (seg_idx, seg) in segments.iter().enumerate() {
+            if !seg.is_empty() {
+                let before = prompt.len();
+                self.append(&mut prompt, seg, seg_idx == 0, true)?;
+                for kv in before..prompt.len() {
+                    pos_3d.push([kv as i32, text_pos, text_pos, text_pos]);
+                    text_pos += 1;
+                }
+            }
+            if seg_idx < grids.len() {
+                let (gh, gw) = grids[seg_idx];
+                // <|vision_start|>
+                pos_3d.push([prompt.len() as i32, text_pos, text_pos, text_pos]);
+                prompt.push(tok_vs);
+                text_pos += 1;
+                // gh * gw visual tokens
+                for y in 0..gh {
+                    for x in 0..gw {
+                        let kv = prompt.len();
+                        pos_3d.push([kv as i32, text_pos, text_pos + y as i32, text_pos + x as i32]);
+                        prompt.push(tok_pad);
+                        inject.push((kv, seg_idx, y * gw + x));
+                    }
+                }
+                text_pos += gh.max(gw) as i32;
+                // <|vision_end|>
+                pos_3d.push([prompt.len() as i32, text_pos, text_pos, text_pos]);
+                prompt.push(tok_ve);
+                text_pos += 1;
+            }
+        }
+        let mrope_delta = (prompt.len() as i32) - text_pos;
+        Ok((prompt, pos_3d, inject, mrope_delta))
+    }
+
+    /// Build token IDs and image-embedding injection offsets `(prompt_pos, img_idx, token_in_img)`
+    /// for Inkling 2 Mini (`inkling2v`) multimodal prompts.
+    /// Each image gets its own `<|message_user|><|content_image|>...<|end_message|>` block,
+    /// matching the official Inkling 2 chat template.
+    pub(crate) fn chat_prompt_inkling_multimodal(
+        &self,
+        messages: &[Message],
+        token_counts: &[usize],
+    ) -> Result<(Vec<usize>, Vec<(usize, usize, usize)>)> {
+        let last_role = messages.last().map(|m| m.role);
+        if !matches!(last_role, Some(Role::User | Role::Assistant)) {
+            return Err("chat messages must end with a user or assistant message".into());
+        }
+        const EFFORT: &str =
+            "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>";
+        let mut prompt = Vec::new();
+        let mut inject = Vec::new();
+        let mut effort_written = false;
+        let mut img_cursor = 0usize;
+        let last_idx = messages.len() - 1;
+
+        for (idx, message) in messages.iter().enumerate() {
+            if !effort_written && message.role != Role::System {
+                let add_bos = prompt.is_empty();
+                self.append(&mut prompt, EFFORT, add_bos, true)?;
+                effort_written = true;
+            }
+            let role_tok = match message.role {
+                Role::System => "<|message_system|>",
+                Role::User => "<|message_user|>",
+                Role::Assistant => "<|message_model|>",
+            };
+            let segments: Vec<&str> = message.content.split(IMAGE_MARKER).collect();
+            let n_imgs = segments.len().saturating_sub(1);
+            if n_imgs == 0 {
+                let add_bos = prompt.is_empty();
+                self.append(&mut prompt, &format!("{role_tok}<|content_text|>"), add_bos, true)?;
+                self.append(&mut prompt, &message.content, false, false)?;
+                if idx == last_idx && message.role == Role::Assistant {
+                    return Ok((prompt, inject));
+                }
+                let end = if message.role == Role::Assistant {
+                    "<|end_message|><|content_model_end_sampling|>"
+                } else {
+                    "<|end_message|>"
+                };
+                self.append(&mut prompt, end, false, true)?;
+            } else {
+                for (seg_idx, seg) in segments.iter().enumerate() {
+                    if !seg.is_empty() {
+                        let add_bos = prompt.is_empty();
+                        self.append(&mut prompt, &format!("{role_tok}<|content_text|>"), add_bos, true)?;
+                        self.append(&mut prompt, seg, false, false)?;
+                        self.append(&mut prompt, "<|end_message|>", false, true)?;
+                    }
+                    if seg_idx < n_imgs {
+                        if img_cursor >= token_counts.len() {
+                            return Err("image count mismatch in Inkling prompt".into());
+                        }
+                        let n_toks = token_counts[img_cursor];
+                        let add_bos = prompt.is_empty();
+                        self.append(&mut prompt, &format!("{role_tok}<|content_image|>"), add_bos, true)?;
+                        if prompt.len() + n_toks + 8 >= self.context {
+                            return Err(format!(
+                                "multimodal prompt ({} tokens) exceeds the {}-token context",
+                                prompt.len() + n_toks,
+                                self.context
+                            ).into());
+                        }
+                        for t in 0..n_toks {
+                            inject.push((prompt.len(), img_cursor, t));
+                            prompt.push(0); // overwritten raw by image_embeds
+                        }
+                        self.append(&mut prompt, "<|end_message|>", false, true)?;
+                        img_cursor += 1;
+                    }
+                }
+            }
+        }
+        if img_cursor != token_counts.len() {
+            return Err("unused encoded images in Inkling prompt".into());
+        }
+        self.append(&mut prompt, "<|message_model|><|content_text|>", false, true)?;
+        Ok((prompt, inject))
+    }
+
     pub fn append_piece(&self, token: usize, pending: &mut Vec<u8>) -> Result<()> {
         self.piece_bytes(token, pending, false)
     }
@@ -575,16 +772,16 @@ mod tests {
     #[test]
     fn chatml_formats_multiturn_and_assistant_continue_prefix() {
         let msgs = vec![
-            Message { role: Role::System, content: "You are helpful.".into(), reasoning_content: None },
-            Message { role: Role::User, content: "Hi".into(), reasoning_content: None },
+            Message { role: Role::System, content: "You are helpful.".into(), reasoning_content: None, images: vec![] },
+            Message { role: Role::User, content: "Hi".into(), reasoning_content: None, images: vec![] },
         ];
         assert_eq!(
             format_chatml(&msgs).unwrap(),
             "<|im_start|>system\nYou are helpful.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n"
         );
         let cont = vec![
-            Message { role: Role::User, content: "Count".into(), reasoning_content: None },
-            Message { role: Role::Assistant, content: "1, 2, ".into(), reasoning_content: None },
+            Message { role: Role::User, content: "Count".into(), reasoning_content: None, images: vec![] },
+            Message { role: Role::Assistant, content: "1, 2, ".into(), reasoning_content: None, images: vec![] },
         ];
         assert_eq!(
             format_chatml(&cont).unwrap(),
@@ -595,7 +792,7 @@ mod tests {
     #[test]
     fn qwen_thinking_template_matches_jinja2_single_and_multiturn() {
         let msgs = vec![
-            Message { role: Role::User, content: "Hello".into(), reasoning_content: None },
+            Message { role: Role::User, content: "Hello".into(), reasoning_content: None, images: vec![] },
         ];
         let (s_think, split1) = format_qwen_thinking_chatml(&msgs, true).unwrap();
         assert_eq!(s_think, "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>\n");
@@ -606,9 +803,9 @@ mod tests {
         assert_eq!(&s_nothink[..split2.unwrap()], "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n");
 
         let turn2 = vec![
-            Message { role: Role::User, content: "Hello".into(), reasoning_content: None },
-            Message { role: Role::Assistant, content: "<think>\nhmm\n</think>\n\nHi there!".into(), reasoning_content: None },
-            Message { role: Role::User, content: "Next".into(), reasoning_content: None },
+            Message { role: Role::User, content: "Hello".into(), reasoning_content: None, images: vec![] },
+            Message { role: Role::Assistant, content: "<think>\nhmm\n</think>\n\nHi there!".into(), reasoning_content: None, images: vec![] },
+            Message { role: Role::User, content: "Next".into(), reasoning_content: None, images: vec![] },
         ];
         let (s_t2, _) = format_qwen_thinking_chatml(&turn2, false).unwrap();
         assert_eq!(
@@ -645,10 +842,21 @@ mod tests {
         .unwrap();
         assert_eq!(multi.content, "Part 1. Part 2.");
 
-        let err = serde_json::from_value::<Message>(serde_json::json!({
+        let img_msg: Message = serde_json::from_value(serde_json::json!({
             "role": "user",
-            "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]
+            "content": [
+                {"type": "text", "text": "Describe "},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(img_msg.images.len(), 1);
+        assert!(img_msg.content.contains(IMAGE_MARKER));
+
+        let remote_err = serde_json::from_value::<Message>(serde_json::json!({
+            "role": "user",
+            "content": [{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]
         }));
-        assert!(err.is_err());
+        assert!(remote_err.is_err());
     }
 }

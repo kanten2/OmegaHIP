@@ -12,6 +12,7 @@ LANGUAGES = (
     ("es", "Español"),
     ("pt-BR", "Português (Brasil)"),
     ("de", "Deutsch"),
+    ("fr", "Français"),
     ("en-AU", "English (Australia)"),
 )
 
