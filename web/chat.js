@@ -5,7 +5,18 @@ const input = $("input"), model = $("model"), scrollBox = $("scroll");
 const historyView = $("history"), submit = $("submit");
 const turns = [];
 let active = null, follow = true, editing = null;
-let settings = {temperature: 0.7, topP: 0.9, limit: "", seed: "", system: "", stops: ""};
+const defaultSettings = {temperature: 0.7, topP: 0.9, limit: "", seed: "", system: "", stops: ""};
+const settingsKey = "omegahip.settings.v1";
+let settings = {...defaultSettings};
+try {
+  const saved = JSON.parse(localStorage.getItem(settingsKey) || "null");
+  if (saved && typeof saved === "object") {
+    if (Number.isFinite(saved.temperature) && saved.temperature >= 0 && saved.temperature <= 2) settings.temperature = saved.temperature;
+    if (Number.isFinite(saved.topP) && saved.topP >= 0 && saved.topP <= 1) settings.topP = saved.topP;
+    if (typeof saved.system === "string") settings.system = saved.system;
+    if (typeof saved.stops === "string") settings.stops = saved.stops;
+  }
+} catch { /* Storage may be blocked. */ }
 
 const languageKey = "omegahip.ui.language";
 const supportedLanguages = Object.keys(messages);
@@ -326,7 +337,11 @@ for (const [key,slider] of [["temperature","tempRange"],["topP","pRange"]]) {
 $("settings").onclick = $("parameters").onclick = openSettings;
 $("close").onclick = () => $("drawer").close();
 $("greedy").onclick = () => $("temperature").value = $("tempRange").value = 0;
-$("seed").oninput = $("options").onreset = () => $("seed").setCustomValidity("");
+$("seed").oninput = () => $("seed").setCustomValidity("");
+$("options").onreset = () => {
+  $("seed").setCustomValidity("");
+  try { localStorage.removeItem(settingsKey); } catch {}
+};
 $("options").onsubmit = event => {
   event.preventDefault();
   const seed = $("seed").value;
@@ -339,6 +354,12 @@ $("options").onsubmit = event => {
     temperature: Number($("temperature").value), topP: Number($("topP").value),
     limit: $("limit").value, seed, system:$("system").value, stops:$("stops").value
   };
+  try {
+    localStorage.setItem(settingsKey, JSON.stringify({
+      temperature: settings.temperature, topP: settings.topP,
+      system: settings.system, stops: settings.stops
+    }));
+  } catch {}
   const nextCtx = $("ctxSelect") ? $("ctxSelect").value : "auto";
   const prevCtx = model.value ? savedCtx(model.value) : "auto";
   if (model.value && $("ctxSelect")) {
@@ -924,6 +945,7 @@ const phases={idle:"@idle",starting:"@starting",loading:"@loading",checking:"@ch
 function drawStatus(s) {
   const format=n=>Number.isFinite(n)?n.toFixed(1):"—";
   const sys=s.system||{}, last=s.last;
+  if (s.version && $("appVersion")) $("appVersion").textContent = "v" + s.version;
   $("runtimeState").dataset.state=s.state;
   setLabel($("runtimeState"),phases[s.state],s.model?" · "+s.model:"");
   if (!loading) showMode(s.model, s.state === "ready" ? s.prefill_mode : null);

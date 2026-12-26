@@ -553,6 +553,278 @@ impl Vocabulary {
         Ok((prompt, None))
     }
 
+    pub(crate) fn special_token_id(&self, piece: &str) -> Option<usize> {
+        let mut ids = Vec::new();
+        self.append(&mut ids, piece, false, true).ok()?;
+        (ids.len() == 1).then(|| ids[0])
+    }
+
+    /// Extract `data:` image URLs from raw OpenAI wire messages in exact appearance order,
+    /// rejecting non-`data:` remote URLs so Vision + Tool Calling matches `Message` safety rules.
+    pub(crate) fn extract_wire_image_urls(wire: &[serde_json::Value]) -> Result<Vec<String>> {
+        use serde_json::Value;
+        let mut urls = Vec::new();
+        for msg in wire {
+            if let Some(parts) = msg["content"].as_array() {
+                for p in parts {
+                    let is_img = p.get("type").and_then(Value::as_str) == Some("image_url")
+                        || p.get("image_url").is_some();
+                    if is_img {
+                        let url = p["image_url"]["url"]
+                            .as_str()
+                            .or_else(|| p["image_url"].as_str())
+                            .ok_or("image_url part requires a url string")?;
+                        if !url.starts_with("data:") {
+                            return Err("Only data: URLs are supported for image_url inputs".into());
+                        }
+                        urls.push(url.to_owned());
+                    }
+                }
+            }
+        }
+        Ok(urls)
+    }
+
+    /// Build token IDs (and optional multimodal image-injection offsets) for Inkling 2 Mini
+    /// native JSON tool calling, matching its GGUF chat_template.
+    pub(crate) fn chat_prompt_inkling_tools(
+        &self,
+        wire: &[serde_json::Value],
+        tools: &[serde_json::Value],
+        token_counts: &[usize],
+    ) -> Result<(Vec<usize>, Vec<(usize, usize, usize)>)> {
+        use serde_json::{Value, json};
+        const EFFORT: &str =
+            "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>";
+        let mut prompt = Vec::new();
+        let mut inject = Vec::new();
+        let mut img_cursor = 0usize;
+
+        if !tools.is_empty() {
+            let mut specs = Vec::with_capacity(tools.len());
+            for tool in tools {
+                let fn_obj = tool.get("function").unwrap_or(tool);
+                let name = fn_obj["name"].as_str().unwrap_or("");
+                let desc = fn_obj["description"].as_str().unwrap_or("");
+                let params = fn_obj.get("parameters").cloned().unwrap_or_else(|| json!({}));
+                let ty = tool["type"].as_str().unwrap_or("function");
+                // Sorted keys: description, name, parameters, type (matches GGUF template tojson(sort_keys=true))
+                let mut m = serde_json::Map::new();
+                m.insert("description".into(), json!(desc));
+                m.insert("name".into(), json!(name));
+                m.insert("parameters".into(), params);
+                m.insert("type".into(), json!(ty));
+                specs.push(Value::Object(m));
+            }
+            let spec_json = serde_json::to_string(&specs)?;
+            self.append(&mut prompt, "<|message_system|>tool_declare<|content_xml|>", true, true)?;
+            self.append(&mut prompt, &spec_json, false, false)?;
+            self.append(&mut prompt, "<|end_message|>", false, true)?;
+        }
+
+        // Map tool_call_id -> function.name from prior assistant messages for tool results.
+        // Reject conflicting duplicate tool_call_ids so tool results can never be misattributed.
+        let mut id_to_name: std::collections::HashMap<String, String> = Default::default();
+        let mut ambiguous_ids: std::collections::HashSet<String> = Default::default();
+        for msg in wire {
+            if msg["role"] == "assistant"
+                && let Some(tcs) = msg["tool_calls"].as_array()
+            {
+                for tc in tcs {
+                    if let (Some(id), Some(name)) = (tc["id"].as_str(), tc["function"]["name"].as_str()) {
+                        if let Some(prev) = id_to_name.get(id) {
+                            if prev != name {
+                                ambiguous_ids.insert(id.to_owned());
+                            }
+                        } else {
+                            id_to_name.insert(id.to_owned(), name.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut effort_written = false;
+        for msg in wire {
+            let role = msg["role"].as_str().unwrap_or("user");
+            if !effort_written && role != "system" {
+                let add_bos = prompt.is_empty();
+                self.append(&mut prompt, EFFORT, add_bos, true)?;
+                effort_written = true;
+            }
+            let role_tok = match role {
+                "system" => "<|message_system|>",
+                "user" => "<|message_user|>",
+                "assistant" => "<|message_model|>",
+                "tool" => "<|message_tool|>",
+                other => return Err(format!("Unknown message role: {other}").into()),
+            };
+            let mut header_name = String::new();
+            if role == "tool" {
+                if let Some(n) = msg["name"].as_str().or_else(|| msg["tool_name"].as_str()).filter(|s| !s.is_empty()) {
+                    header_name.push_str(n);
+                } else if let Some(id) = msg["tool_call_id"].as_str().filter(|s| !s.is_empty()) {
+                    if ambiguous_ids.contains(id) {
+                        return Err(format!("Ambiguous duplicate tool_call_id '{id}' in Inkling tool history").into());
+                    }
+                    let Some(n) = id_to_name.get(id) else {
+                        return Err(format!("Unknown tool_call_id '{id}' in Inkling tool history").into());
+                    };
+                    header_name.push_str(n);
+                } else {
+                    return Err("Tool message requires a matching tool_call_id or name".into());
+                }
+            } else if role == "assistant"
+                && let Some(n) = msg["name"].as_str().filter(|s| !s.is_empty())
+            {
+                header_name.push_str(n);
+            }
+
+            if role == "assistant"
+                && let Some(rc) = msg["reasoning_content"].as_str().filter(|s| !s.is_empty())
+            {
+                let add_bos = prompt.is_empty();
+                self.append(&mut prompt, role_tok, add_bos, true)?;
+                if !header_name.is_empty() {
+                    self.append(&mut prompt, &header_name, false, false)?;
+                }
+                self.append(&mut prompt, "<|content_thinking|>", false, true)?;
+                self.append(&mut prompt, rc, false, false)?;
+                self.append(&mut prompt, "<|end_message|>", false, true)?;
+            }
+
+            let has_tc = role == "assistant" && msg["tool_calls"].as_array().is_some_and(|a| !a.is_empty());
+            let has_rc = role == "assistant" && msg["reasoning_content"].as_str().is_some_and(|s| !s.is_empty());
+            match &msg["content"] {
+                Value::String(txt) => {
+                    if !txt.is_empty() || !(role == "assistant" && (has_tc || has_rc)) {
+                        let add_bos = prompt.is_empty();
+                        self.append(&mut prompt, role_tok, add_bos, true)?;
+                        if !header_name.is_empty() {
+                            self.append(&mut prompt, &header_name, false, false)?;
+                        }
+                        self.append(&mut prompt, "<|content_text|>", false, true)?;
+                        self.append(&mut prompt, txt, false, false)?;
+                        self.append(&mut prompt, "<|end_message|>", false, true)?;
+                    }
+                }
+                Value::Array(parts) => {
+                    let mut text_buf = String::new();
+                    let mut emitted_any = false;
+                    let flush_text = |prompt: &mut Vec<usize>, buf: &mut String, emitted: &mut bool| -> Result<()> {
+                        if !buf.is_empty() {
+                            let add_bos = prompt.is_empty();
+                            self.append(prompt, role_tok, add_bos, true)?;
+                            if !header_name.is_empty() {
+                                self.append(prompt, &header_name, false, false)?;
+                            }
+                            self.append(prompt, "<|content_text|>", false, true)?;
+                            self.append(prompt, buf, false, false)?;
+                            self.append(prompt, "<|end_message|>", false, true)?;
+                            buf.clear();
+                            *emitted = true;
+                        }
+                        Ok(())
+                    };
+                    for p in parts {
+                        if p.get("type").and_then(Value::as_str) == Some("image_url")
+                            || p.get("image_url").is_some()
+                        {
+                            flush_text(&mut prompt, &mut text_buf, &mut emitted_any)?;
+                            if img_cursor >= token_counts.len() {
+                                return Err("image count mismatch in Inkling tool prompt".into());
+                            }
+                            let n_toks = token_counts[img_cursor];
+                            let add_bos = prompt.is_empty();
+                            self.append(&mut prompt, &format!("{role_tok}<|content_image|>"), add_bos, true)?;
+                            if prompt.len() + n_toks + 8 >= self.context {
+                                return Err(format!(
+                                    "multimodal prompt ({} tokens) exceeds the {}-token context",
+                                    prompt.len() + n_toks,
+                                    self.context
+                                ).into());
+                            }
+                            for t in 0..n_toks {
+                                inject.push((prompt.len(), img_cursor, t));
+                                prompt.push(0);
+                            }
+                            self.append(&mut prompt, "<|end_message|>", false, true)?;
+                            img_cursor += 1;
+                            emitted_any = true;
+                        } else if let Some(s) = p.as_str() {
+                            text_buf.push_str(s);
+                        } else if let Some(s) = p["text"].as_str() {
+                            text_buf.push_str(s);
+                        }
+                    }
+                    flush_text(&mut prompt, &mut text_buf, &mut emitted_any)?;
+                    if !emitted_any && !(role == "assistant" && (has_tc || has_rc)) {
+                        let add_bos = prompt.is_empty();
+                        self.append(&mut prompt, role_tok, add_bos, true)?;
+                        if !header_name.is_empty() {
+                            self.append(&mut prompt, &header_name, false, false)?;
+                        }
+                        self.append(&mut prompt, "<|content_text|><|end_message|>", false, true)?;
+                    }
+                }
+                _ => {}
+            }
+
+            if role == "assistant"
+                && let Some(tcs) = msg["tool_calls"].as_array()
+            {
+                for tc in tcs {
+                    let fn_obj = &tc["function"];
+                    let Some(fname) = fn_obj["name"].as_str() else { continue };
+                    let args_val = match &fn_obj["arguments"] {
+                        Value::String(s) => serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!({})),
+                        Value::Object(_) => fn_obj["arguments"].clone(),
+                        _ => json!({}),
+                    };
+                    let mut sorted_args = serde_json::Map::new();
+                    if let Some(obj) = args_val.as_object() {
+                        let mut keys: Vec<&String> = obj.keys().collect();
+                        keys.sort();
+                        for k in keys {
+                            sorted_args.insert(k.clone(), obj[k].clone());
+                        }
+                    }
+                    let call_json = format!(
+                        "{{\"name\":{},\"args\":{}}}",
+                        serde_json::to_string(fname)?,
+                        serde_json::to_string(&Value::Object(sorted_args))?
+                    );
+                    let add_bos = prompt.is_empty();
+                    self.append(&mut prompt, "<|message_model|>", add_bos, true)?;
+                    self.append(&mut prompt, fname, false, false)?;
+                    self.append(&mut prompt, "<|content_invoke_tool_json|>", false, true)?;
+                    self.append(&mut prompt, &call_json, false, false)?;
+                    self.append(&mut prompt, "<|end_message|>", false, true)?;
+                }
+            }
+
+            if role == "assistant" {
+                self.append(&mut prompt, "<|content_model_end_sampling|>", false, true)?;
+            }
+        }
+
+        if !effort_written {
+            let add_bos = prompt.is_empty();
+            self.append(&mut prompt, EFFORT, add_bos, true)?;
+        }
+        if img_cursor != token_counts.len() {
+            return Err("unused encoded images in Inkling tool prompt".into());
+        }
+        // Leave block header open when tools are active so Inkling chooses text vs invoke_tool_json.
+        let open_tok = if tools.is_empty() {
+            "<|message_model|><|content_text|>"
+        } else {
+            "<|message_model|>"
+        };
+        self.append(&mut prompt, open_tok, false, true)?;
+        Ok((prompt, inject))
+    }
+
     /// Build token IDs, 3D Interleaved M-RoPE positions `[kv_pos, t, h, w]`,
     /// image-embedding injection offsets `(kv_pos, img_idx, token_in_img)`, and `mrope_delta`
     /// for Qwen3-VL / Qwen3.5 / Qwen3.6 / Qwen3.8 multimodal prompts.
@@ -858,5 +1130,19 @@ mod tests {
             "content": [{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]
         }));
         assert!(remote_err.is_err());
+
+        let wire_ok = vec![serde_json::json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Read this"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
+            ]
+        })];
+        assert_eq!(Vocabulary::extract_wire_image_urls(&wire_ok).unwrap().len(), 1);
+        let wire_remote = vec![serde_json::json!({
+            "role": "user",
+            "content": [{"type": "image_url", "image_url": {"url": "https://example.com/x.png"}}]
+        })];
+        assert!(Vocabulary::extract_wire_image_urls(&wire_remote).is_err());
     }
 }

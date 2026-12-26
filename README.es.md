@@ -7,10 +7,10 @@
 
 El motor HIP nativo incluye un chat en 10 idiomas. No necesitas instalar Python ni el SDK de ROCm.
 
-> **Generación de código 276,84 tok/s**　·　**Redacción 160,10 tok/s**<br>
+> **Generación de código 290,86 tok/s**　·　**Redacción 226,71 tok/s**<br>
 > RX 7900 XTX · Qwen4-35B-A3B UD-IQ4_XS · DFlash 2 Q8_0 · T = 0
 
-**[Descargar para Windows x64](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.6)** · [Notas de la versión · v0.1.6](release/v1/RELEASE_NOTES.es.md)
+**[Descargar para Windows x64](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.7)** · [Notas de la versión · v0.1.7](release/v1/RELEASE_NOTES.es.md)
 
 ## Primeros pasos
 
@@ -29,14 +29,21 @@ Qwen3.5-9B · Qwen3.5-27B · Qwen3.6-35B-A3B · Qwen3.8-27B · Qwen4-35B-A3B · 
 
 ## Rendimiento medido · RX 7900 XTX 24 GiB
 
-**Qwen4-35B-A3B** · UD-IQ4_XS · DFlash 2 Q8_0 · T = 0
+**Qwen4-35B-A3B · DFlash 2 Q8_0 · tok/s**<br>
+RX 7900 XTX · `ctx=4096` · `T=0` · ABBA (OFF → ON → ON → OFF) · `6222F619`
 
-| Tarea | Resultado |
-|---|---:|
-| Redacción (511 tokens) | **160,10 tok/s** |
-| Generación de código (255 tokens) | **276,84 tok/s** |
+| Cuantización | Phase 20 | Prosa (511) | Japonés (255) | Python (255) | Secuencias (95) |
+|---|---|---:|---:|---:|---:|
+| `UD-IQ4_XS` | OFF | 210,37 | 192,36 | 264,77 | 266,48 |
+| `UD-IQ4_XS` | ON | **226,71** | **207,10** | **290,86** | **286,69** |
+| `UD-IQ3_XXS` | OFF | 198,92 | 205,46 | 245,60 | 364,11 |
+| `UD-IQ3_XXS` | ON | **214,97** | **222,69** | **286,66** | **411,55** |
 
-**Vision Bench 1** · 7 × 250 · **1644 / 1750**<br>
+Phase 20 solo se activa si se detecta una RX 7900 XTX. Phase 20 aceleró las ocho pruebas en ambos órdenes. Si no se puede reservar memoria anclada, las transferencias pasan a ser síncronas. `QWEN4_PHASE20=0` tiene prioridad sobre los ajustes individuales.
+
+Las cifras entre paréntesis excluyen el primer token generado. Cada velocidad es la media de dos ejecuciones, sin incluir el procesamiento de la entrada.
+
+**Vision Bench 1 (v0.1.6)** · 7 × 250 · **1644 / 1750**<br>
 **Cambio de modelo** · v0.1.5 · mediana de 110 direcciones · **4,96 s**
 
 Solo se ha probado en una RX 7900 XTX física. El procesamiento de imágenes con FP16 WMMA puede alterar el OCR y las respuestas.
@@ -47,7 +54,8 @@ Guía completa · [English](README.md) · [日本語](README.ja.md)
 
 | Versión | Novedades |
 |---|---|
-| **[v0.1.6](release/v1/RELEASE_NOTES.es.md)** | Imágenes y documentos, caché persistente en NVMe y chat en 10 idiomas |
+| **[v0.1.7](release/v1/RELEASE_NOTES.es.md)** | Generación más rápida en Qwen4 con DFlash 2, caché KV de tres niveles y llamadas a herramientas con imágenes en Inkling |
+| [v0.1.6](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.6) | Imágenes y documentos, caché persistente en NVMe y chat en 10 idiomas |
 | [v0.1.5](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.5)<br>2026-12-24 | DFlash 2 y más formatos de 4 bits para Qwen4, mejoras en Open WebUI |
 | [v0.1.4](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.4)<br>2026-12-22 | Muse Glimmer 1.5 y modos de entrada estándar y rápido |
 | [v0.1.3](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.3)<br>2026-12-21 | MTP adaptativo y procesamiento más rápido de textos largos en Qwen4 |

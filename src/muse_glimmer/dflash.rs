@@ -252,16 +252,17 @@ impl MuseDraft {
     pub(crate) fn snapshot_ring(&self, hip: &QwenHip, len: usize) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let slots = len.min(self.window);
         let bytes = slots * self.kv * self.head_dim * 2;
-        let mut out = Vec::with_capacity(self.layers.len());
-        for l in 0..self.layers.len() {
-            let [hk, hv] = self.rings(l);
-            let mut kb = vec![0u8; bytes];
-            let mut vb = vec![0u8; bytes];
-            if bytes > 0 {
-                hip.copy_d2h_sync(&mut kb, hk)?;
-                hip.copy_d2h_sync(&mut vb, hv)?;
+        let mut out: Vec<(Vec<u8>, Vec<u8>)> = (0..self.layers.len())
+            .map(|_| (vec![0u8; bytes], vec![0u8; bytes]))
+            .collect();
+        if bytes > 0 {
+            let mut ops: Vec<(Ptr, &mut [u8])> = Vec::with_capacity(self.layers.len() * 2);
+            for (l, (kb, vb)) in out.iter_mut().enumerate() {
+                let [hk, hv] = self.rings(l);
+                ops.push((hk, kb.as_mut_slice()));
+                ops.push((hv, vb.as_mut_slice()));
             }
-            out.push((kb, vb));
+            hip.copy_d2h_batched(&mut ops)?;
         }
         Ok(out)
     }
@@ -270,14 +271,15 @@ impl MuseDraft {
         if data.len() != self.layers.len() {
             return Err("DFlash2 ring snapshot layer count mismatch".into());
         }
+        let mut ops: Vec<(Ptr, &[u8])> = Vec::with_capacity(self.layers.len() * 2);
         for (l, (kb, vb)) in data.iter().enumerate() {
             let [hk, hv] = self.rings(l);
             if !kb.is_empty() {
-                hip.copy_h2d_sync(hk, kb)?;
-                hip.copy_h2d_sync(hv, vb)?;
+                ops.push((hk, kb.as_slice()));
+                ops.push((hv, vb.as_slice()));
             }
         }
-        Ok(())
+        hip.copy_h2d_batched(&ops)
     }
 
     pub(crate) fn tap(&self, engine: &MuseEngine, layer_idx: usize, residual: Ptr, m: usize) -> Result<()> {

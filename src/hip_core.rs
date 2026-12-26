@@ -359,3 +359,114 @@ fn dispatch_matches_embedded_elf_and_suffixes() {
         assert!(msg.contains(raw) && TARGETS.iter().all(|name|msg.contains(name)));
     }
 }
+
+#[test]
+fn wmma_source_intrinsics_preserve_f32_or_i32_accumulation() {
+    const ALLOWED_BUILTINS: &[&str] = &[
+        "__builtin_amdgcn_wmma_f32_16x16x16_f16_w32",
+        "__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32",
+        "__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32",
+    ];
+    let kernels_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("kernels");
+    let mut checked_files = 0usize;
+    let mut found_builtins = 0usize;
+    for entry in std::fs::read_dir(&kernels_dir).expect("read kernels/") {
+        let path = entry.unwrap().path();
+        let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+        if ext != "hip" && ext != "h" {
+            continue;
+        }
+        checked_files += 1;
+        let text = std::fs::read_to_string(&path).expect("read kernel source");
+        let mut cur_fn = String::from("<file>");
+        let mut has_f16 = false;
+        let mut has_bf16 = false;
+        for (lineno, line) in text.lines().enumerate() {
+            if line.contains("__global__") {
+                assert!(
+                    !(has_f16 && has_bf16),
+                    "mixed FP16/BF16 WMMA in {} ({})",
+                    cur_fn,
+                    path.display()
+                );
+                cur_fn = line.trim().to_string();
+                has_f16 = false;
+                has_bf16 = false;
+            }
+            let mut rest = line;
+            while let Some(pos) = rest.find("__builtin_amdgcn_wmma_") {
+                let tail = &rest[pos..];
+                let end = tail
+                    .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .unwrap_or(tail.len());
+                let name = &tail[..end];
+                assert!(
+                    ALLOWED_BUILTINS.contains(&name),
+                    "disallowed WMMA builtin {name} at {}:{}; only F32/I32-accumulating Wave32 builtins are permitted",
+                    path.display(),
+                    lineno + 1
+                );
+                if name.ends_with("_f16_w32") {
+                    has_f16 = true;
+                } else if name.ends_with("_bf16_w32") {
+                    has_bf16 = true;
+                }
+                found_builtins += 1;
+                rest = &tail[end..];
+            }
+        }
+        assert!(
+            !(has_f16 && has_bf16),
+            "mixed FP16/BF16 WMMA in {} ({})",
+            cur_fn,
+            path.display()
+        );
+    }
+    assert!(checked_files >= 10, "expected kernel sources in kernels/");
+    assert!(found_builtins >= 10, "expected RDNA3 WMMA intrinsics in kernels/");
+}
+
+#[test]
+fn hip_targets_manifest_enforces_isa_wmma_and_zero_spills() {
+    const ALLOWED_OPS: &[&str] = &[
+        "v_wmma_f32_16x16x16_f16",
+        "v_wmma_f32_16x16x16_bf16",
+        "v_wmma_i32_16x16x16_iu8",
+    ];
+    const NON_WMMA_DEFAULT_MODULES: &[&str] = &[
+        "muse-glimmer",
+        "qwen35",
+    ];
+    let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("hip-targets.json");
+    let raw = std::fs::read_to_string(&manifest_path).expect("read hip-targets.json");
+    let parsed: serde_json::Value = serde_json::from_str(&raw).expect("parse hip-targets.json");
+    let modules = parsed.as_object().expect("hip-targets.json root object");
+    assert!(!modules.is_empty(), "hip-targets.json must not be empty");
+    for (mod_name, isa_map) in modules {
+        let isas = isa_map.as_object().expect("module ISA map");
+        for &arch in &TARGETS {
+            let rec = isas
+                .get(arch)
+                .unwrap_or_else(|| panic!("missing {arch} in {mod_name}"))
+                .as_object()
+                .expect("ISA record object");
+            let spills = rec["vgpr_spills"].as_u64().unwrap_or(1);
+            assert_eq!(spills, 0, "VGPR spills in {mod_name}-{arch}: {spills}");
+            let wmma = rec["wmma"].as_u64().unwrap_or(0);
+            if arch.starts_with("gfx12") {
+                assert_eq!(wmma, 0, "RDNA4 WMMA forbidden in {mod_name}-{arch}");
+            }
+            if NON_WMMA_DEFAULT_MODULES.contains(&mod_name.as_str()) {
+                assert_eq!(wmma, 0, "default non-WMMA module {mod_name}-{arch} must have 0 WMMA");
+            }
+            if let Some(ops) = rec.get("wmma_ops").and_then(|v| v.as_object()) {
+                for op in ops.keys() {
+                    assert!(
+                        ALLOWED_OPS.contains(&op.as_str()),
+                        "disallowed WMMA opcode {op} in {mod_name}-{arch}"
+                    );
+                }
+            }
+        }
+    }
+}

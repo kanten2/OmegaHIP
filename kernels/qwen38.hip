@@ -962,3 +962,614 @@ extern "C" __global__ void dense_decode_scores(
     }
 }
 #endif
+
+#ifndef QWEN4_FORWARD
+// Phase 15-D: 100% bit-exact 32-bit unaligned load (load_u32_unaligned) + Wave-per-row
+// decode kernels for Dense qwen35/qwen38 models (Q6_K, Q8_0, Q3_K, IQ4_NL, vocab Q6_K, controls).
+// Preserves exact IEEE-754 FMA & XOR reduction tree of dot_q6_ordered / dot_row_q8_0 / dense_ordered.
+
+__device__ static __forceinline__ float dot_q6_wave_u32(
+    const uint8_t* __restrict__ row,
+    const Q8ActBlock* __restrict__ x,
+    int blocks,
+    int lane
+) {
+    const int off = 2 * (lane & 3);
+    const int group = (lane >> 2) & 1;
+    const int half_idx = (lane >> 3) & 1;
+    float sum = 0.0f;
+    for (int wave = 0; wave < 2; ++wave) {
+        float local = 0.0f;
+        for (int b = 2 * wave + (lane >> 4); b < blocks; b += 4) {
+            const uint8_t* w = row + size_t(b) * 210;
+            float pair = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const int g = 4 * half_idx + group + 2 * i;
+                const int scale = int(int8_t(w[192 + 2 * g + (off >> 2)]));
+                const Q8ActBlock& a = x[8 * b + g];
+                int dot = 0;
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const uint32_t lo = load_u32_unaligned(w + 64 * half_idx + 32 * group + 4 * (off + j));
+                    const uint32_t hi = load_u32_unaligned(w + 128 + 32 * half_idx + 4 * (off + j));
+                    const uint32_t q = ((lo >> (4 * i)) & 0x0f0f0f0fu) | (((hi >> (2 * group + 4 * i)) & 0x03030303u) << 4);
+                    dot = __builtin_amdgcn_sudot4(true, u6x4_to_s8x4(q), true, a.qs[off + j], dot, false);
+                }
+                pair += a.d * float(dot * scale);
+            }
+            local += load_f16_align2(w + 208) * pair;
+        }
+        sum += local;
+    }
+    return wave_reduce_sum(sum);
+}
+
+extern "C" __global__ __launch_bounds__(128) void dense_q6_gemv_u32(
+    const uint8_t* __restrict__ w,
+    int fmt,
+    const Q8ActBlock* __restrict__ x,
+    float* __restrict__ out,
+    int cols,
+    int rows,
+    const float* __restrict__ residual,
+    int op
+) {
+    (void)fmt;
+    const int row = int(blockIdx.x) * 4 + (threadIdx.x >> 5);
+    if (row >= rows) return;
+    const int lane = threadIdx.x & 31;
+    const int blocks = cols >> 8;
+    const float value = dot_q6_wave_u32(w + size_t(row) * blocks * 210, x, blocks, lane);
+    if (lane == 0) dense_store(out, row, value, residual, op);
+}
+
+__device__ static __forceinline__ float dot_q8_wave_u32(
+    const uint8_t* __restrict__ w_row,
+    const Q8ActBlock* __restrict__ x,
+    int nb,
+    int lane
+) {
+    const int j = 2 * (lane & 3);
+    float sum = 0.0f;
+    for (int wave = 0; wave < 8; ++wave) {
+        float local = 0.0f;
+        for (int b = wave * 8 + (lane >> 2); b < nb; b += 64) {
+            const uint8_t* blk = w_row + size_t(b) * 34;
+            const uint32_t lo = load_u32_unaligned(blk + 2 + 4 * j);
+            const uint32_t hi = load_u32_unaligned(blk + 6 + 4 * j);
+            const Q8ActBlock& a = x[b];
+            int dot = __builtin_amdgcn_sudot4(true, lo, true, a.qs[j], 0, false);
+            dot = __builtin_amdgcn_sudot4(true, hi, true, a.qs[j + 1], dot, false);
+            local += (load_f16_align2(blk) * a.d) * float(dot);
+        }
+        sum += local;
+    }
+    return wave_reduce_sum(sum);
+}
+
+extern "C" __global__ __launch_bounds__(128) void dense_q8_gemv_u32(
+    const uint8_t* __restrict__ w,
+    int fmt,
+    const Q8ActBlock* __restrict__ x,
+    float* __restrict__ out,
+    int cols,
+    int rows,
+    const float* __restrict__ residual,
+    int op
+) {
+    (void)fmt;
+    const int row = int(blockIdx.x) * 4 + (threadIdx.x >> 5);
+    if (row >= rows) return;
+    const int lane = threadIdx.x & 31;
+    const int nb = cols >> 5;
+    const float value = dot_q8_wave_u32(w + size_t(row) * nb * 34, x, nb, lane);
+    if (lane == 0) dense_store(out, row, value, residual, op);
+}
+
+// Hoisted single-load Q4_K / Q5_K wave dot product (halves qs/qh global loads, 32-bit sc loads, bit-exact with dense_k_wave).
+template<bool Five>
+__device__ static __forceinline__ float dense_k_wave_u32(
+    const uint8_t* __restrict__ row,
+    const Q8ActBlock* __restrict__ x,
+    int blocks,
+    int lane
+) {
+    const int pair = (lane >> 2) & 3;
+    const int col = lane & 3;
+    float sum = 0.0f;
+    for (int b = lane >> 4; b < blocks; b += 2) {
+        const uint8_t* w = row + size_t(b) * (Five ? 176 : 144);
+        const uint32_t sc0 = load_u32_unaligned(w + 4);
+        const uint32_t sc1 = load_u32_unaligned(w + 8);
+        const uint32_t sc2 = load_u32_unaligned(w + 12);
+        const uint8_t* qbase = w + 16 + 4 * col;
+        const uint32_t qs0 = load_u32_unaligned(qbase + (Five ? 32 : 0) + pair * 32);
+        const uint32_t qs1 = load_u32_unaligned(qbase + 16 + (Five ? 32 : 0) + pair * 32);
+        const uint32_t qh0 = Five ? load_u32_unaligned(qbase) : 0u;
+        const uint32_t qh1 = Five ? load_u32_unaligned(qbase + 16) : 0u;
+        float weighted = 0.0f, correction = 0.0f;
+        #pragma unroll
+        for (int parity = 0; parity < 2; ++parity) {
+            const int g = 2 * pair + parity;
+            const int scale = (g < 4)
+                ? int((sc0 >> (g * 8)) & 63u)
+                : int(((sc2 >> ((g - 4) * 8)) & 15u) | (((sc0 >> ((g - 4) * 8 + 6)) & 3u) << 4));
+            const int minimum = (g < 4)
+                ? int((sc1 >> (g * 8)) & 63u)
+                : int(((sc2 >> ((g - 4) * 8 + 4)) & 15u) | (((sc1 >> ((g - 4) * 8 + 6)) & 3u) << 4));
+            const Q8ActBlock& a = x[8 * b + g];
+            uint32_t v0 = (qs0 >> (parity * 4)) & 0x0f0f0f0fu;
+            uint32_t v1 = (qs1 >> (parity * 4)) & 0x0f0f0f0fu;
+            if (Five) {
+                v0 |= ((qh0 >> g) & 0x01010101u) << 4;
+                v1 |= ((qh1 >> g) & 0x01010101u) << 4;
+            }
+            int dot = __builtin_amdgcn_sudot4(true, v0, true, a.qs[col], 0, false);
+            int sx  = __builtin_amdgcn_sudot4(true, 0x01010101, true, a.qs[col], 0, false);
+            dot = __builtin_amdgcn_sudot4(true, v1, true, a.qs[col + 4], dot, false);
+            sx  = __builtin_amdgcn_sudot4(true, 0x01010101, true, a.qs[col + 4], sx, false);
+            weighted += a.d * float(dot * scale);
+            correction += a.d * float(sx * minimum);
+        }
+        sum += fmaf(load_f16_align2(w), weighted, -load_f16_align2(w + 2) * correction);
+    }
+    return wave_reduce_sum(sum);
+}
+
+extern "C" __global__ __launch_bounds__(128) void dense_k_gemv_u32(
+    const uint8_t* __restrict__ w,
+    int fmt,
+    const Q8ActBlock* __restrict__ x,
+    float* __restrict__ out,
+    int cols,
+    int rows,
+    const float* __restrict__ residual,
+    int op
+) {
+    const int row = int(blockIdx.x) * 4 + (threadIdx.x >> 5);
+    if (row >= rows) return;
+    const int lane = threadIdx.x & 31;
+    const int blocks = cols >> 8;
+    const uint8_t* p = w + size_t(row) * blocks * (fmt == 13 ? 176 : 144);
+    const float value = (fmt == 13) ? dense_k_wave_u32<true>(p, x, blocks, lane) : dense_k_wave_u32<false>(p, x, blocks, lane);
+    if (lane == 0) dense_store(out, row, value, residual, op);
+}
+
+// Fused M=1 FFN Gate+Up+SwiGLU for Q4_K / Q5_K (reads x once, eliminates tmp VRAM write+read round-trip, bit-exact).
+extern "C" __global__ __launch_bounds__(128) void dense_k_ffn_gu_u32(
+    const uint8_t* __restrict__ wg,
+    int gate_fmt,
+    const uint8_t* __restrict__ wu,
+    int up_fmt,
+    const Q8ActBlock* __restrict__ x,
+    float* __restrict__ out,
+    int cols,
+    int rows
+) {
+    const int row = int(blockIdx.x) * 4 + (threadIdx.x >> 5);
+    if (row >= rows) return;
+    const int lane = threadIdx.x & 31;
+    const int blocks = cols >> 8;
+    const uint8_t* pg = wg + size_t(row) * blocks * (gate_fmt == 13 ? 176 : 144);
+    const uint8_t* pu = wu + size_t(row) * blocks * (up_fmt == 13 ? 176 : 144);
+    const float vg = (gate_fmt == 13) ? dense_k_wave_u32<true>(pg, x, blocks, lane) : dense_k_wave_u32<false>(pg, x, blocks, lane);
+    const float vu = (up_fmt == 13)   ? dense_k_wave_u32<true>(pu, x, blocks, lane) : dense_k_wave_u32<false>(pu, x, blocks, lane);
+    if (lane == 0) out[row] = silu_f32(vg) * vu;
+}
+
+__device__ static __forceinline__ float dense_ordered_wave_u32(
+    const uint8_t* __restrict__ w,
+    int fmt,
+    int row,
+    const Q8ActBlock* __restrict__ x,
+    int nb,
+    int lane
+) {
+    float sum = 0.0f;
+    if (fmt == 20) {
+        const int j = (lane & 1) * 2;
+        for (int wave = 0; wave < 8; ++wave) {
+            float part = 0.0f;
+            for (int g = wave * 16 + (lane >> 1); g < nb; g += 128) {
+                const uint8_t* b = w + (size_t(row) * nb + g) * 18;
+                const float d = load_f16_align2(b);
+                uint32_t v[4];
+                #pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    const uint32_t q = load_u32_unaligned(b + 2 + 4 * (j + i));
+                    v[i] = iq4_lookup(q);
+                    v[i + 2] = iq4_lookup(q >> 4);
+                }
+                const Q8ActBlock& a = x[g];
+                int dot = 0;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i)
+                    dot = __builtin_amdgcn_sudot4(true, v[i], true, a.qs[j + (i & 1) + 4 * (i >> 1)], dot, false);
+                part = fmaf(d * a.d, float(dot), part);
+            }
+            sum += part;
+        }
+    } else if (fmt == 11) {
+        // fmt == 11 (Q3_K): hoisted 4x-fewer global loads (qs0/qs1/hm0/hm1 loaded once per super-block).
+        const int j = 2 * (lane & 3);
+        const int half_idx = (lane >> 2) & 1;
+        const int n_sb = nb >> 3;
+        for (int block = lane >> 3; block < n_sb; block += 4) {
+            const uint8_t* b = w + (size_t(row) * n_sb + block) * 110;
+            const uint32_t qs0 = load_u32_unaligned(b + 32 + 32 * half_idx + 4 * j);
+            const uint32_t qs1 = load_u32_unaligned(b + 32 + 32 * half_idx + 4 * (j + 1));
+            const uint32_t hm0 = load_u32_unaligned(b + 4 * j);
+            const uint32_t hm1 = load_u32_unaligned(b + 4 * (j + 1));
+            const uint32_t sc_lo0 = load_u32_unaligned(b + 96);
+            const uint32_t sc_lo1 = load_u32_unaligned(b + 100);
+            const uint32_t sc_hi  = load_u32_unaligned(b + 104);
+            float part = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int g = half_idx * 4 + i;
+                const int k = 2 * g + (j >> 2);
+                const uint32_t lo_word = ((k & 7) < 4) ? sc_lo0 : sc_lo1;
+                const int lo_byte = int((lo_word >> (((k & 3) * 8))) & 0xffu);
+                const int hi_byte = int((sc_hi >> ((k & 3) * 8)) & 0xffu);
+                const int sc = ((lo_byte >> (4 * (k >> 3))) & 15) + 16 * ((hi_byte >> (2 * (k >> 2))) & 3) - 32;
+                const Q8ActBlock& a = x[8 * block + g];
+                const uint32_t v0 = ((qs0 >> (2 * i)) & 0x03030303u) | (((hm0 >> g) & 0x01010101u) << 2);
+                const uint32_t v1 = ((qs1 >> (2 * i)) & 0x03030303u) | (((hm1 >> g) & 0x01010101u) << 2);
+                int dot = __builtin_amdgcn_sudot4(true, v0, true, a.qs[j], 0, false);
+                dot = __builtin_amdgcn_sudot4(true, 0xfcfcfcfcu, true, a.qs[j], dot, false);
+                dot = __builtin_amdgcn_sudot4(true, v1, true, a.qs[j + 1], dot, false);
+                dot = __builtin_amdgcn_sudot4(true, 0xfcfcfcfcu, true, a.qs[j + 1], dot, false);
+                part = fmaf(a.d, float(dot * sc), part);
+            }
+            sum = fmaf(load_f16_align2(b + 108), part, sum);
+        }
+    } else {
+        // fmt == 23 (IQ4_XS): 64-bit aligned loads for 16-byte group data + 32-bit scales load.
+        const int g = lane & 7;
+        const int n_sb = nb >> 3;
+        for (int block = lane >> 3; block < n_sb; block += 4) {
+            const uint8_t* b = w + (size_t(row) * n_sb + block) * 136;
+            const float d = load_f16_align2(b);
+            const uint32_t scales = load_u32_unaligned(b + 4);
+            const int hi = int(b[2]) | (int(b[3]) << 8);
+            const int scale = int((scales >> (4 * g)) & 15u) + 16 * ((hi >> (2 * g)) & 3) - 32;
+            const uint2* qp = reinterpret_cast<const uint2*>(b + 8 + 16 * g);
+            const uint2 q01 = qp[0];
+            const uint2 q23 = qp[1];
+            const Q8ActBlock& a = x[8 * block + g];
+            int dot = __builtin_amdgcn_sudot4(true, iq4_lookup(q01.x), true, a.qs[0], 0, false);
+            dot = __builtin_amdgcn_sudot4(true, iq4_lookup(q01.y), true, a.qs[1], dot, false);
+            dot = __builtin_amdgcn_sudot4(true, iq4_lookup(q23.x), true, a.qs[2], dot, false);
+            dot = __builtin_amdgcn_sudot4(true, iq4_lookup(q23.y), true, a.qs[3], dot, false);
+            dot = __builtin_amdgcn_sudot4(true, iq4_lookup(q01.x >> 4), true, a.qs[4], dot, false);
+            dot = __builtin_amdgcn_sudot4(true, iq4_lookup(q01.y >> 4), true, a.qs[5], dot, false);
+            dot = __builtin_amdgcn_sudot4(true, iq4_lookup(q23.x >> 4), true, a.qs[6], dot, false);
+            dot = __builtin_amdgcn_sudot4(true, iq4_lookup(q23.y >> 4), true, a.qs[7], dot, false);
+            sum = fmaf(d * a.d, float(dot * scale), sum);
+        }
+    }
+    return wave_reduce_sum(sum);
+}
+
+extern "C" __global__ DENSE_BLOCK_LIMIT void dense_ordered_1_u32(
+    const uint8_t* __restrict__ w,
+    int fmt,
+    const Q8ActBlock* __restrict__ x,
+    float* __restrict__ out,
+    int cols,
+    int rows,
+    const float* __restrict__ residual,
+    int op
+) {
+    const int row = int(blockIdx.x) * (int(blockDim.x) >> 5) + (threadIdx.x >> 5);
+    if (row >= rows) return;
+    const int lane = threadIdx.x & 31;
+    const int nb = cols >> 5;
+    const float value = dense_ordered_wave_u32(w, fmt, row, x, nb, lane);
+    if (lane == 0) dense_store(out, row, value, residual, op);
+}
+
+// Fused M=1 FFN Gate+Up+SwiGLU for Q3_K / IQ4_NL / IQ4_XS (reads x once, eliminates tmp round-trip, bit-exact).
+extern "C" __global__ DENSE_BLOCK_LIMIT void dense_ordered_ffn_gu_u32(
+    const uint8_t* __restrict__ wg,
+    int gate_fmt,
+    const uint8_t* __restrict__ wu,
+    int up_fmt,
+    const Q8ActBlock* __restrict__ x,
+    float* __restrict__ out,
+    int cols,
+    int rows
+) {
+    const int row = int(blockIdx.x) * (int(blockDim.x) >> 5) + (threadIdx.x >> 5);
+    if (row >= rows) return;
+    const int lane = threadIdx.x & 31;
+    const int nb = cols >> 5;
+    const float vg = dense_ordered_wave_u32(wg, gate_fmt, row, x, nb, lane);
+    const float vu = dense_ordered_wave_u32(wu, up_fmt,   row, x, nb, lane);
+    if (lane == 0) out[row] = silu_f32(vg) * vu;
+}
+
+// Grid: ((vocab + 15)/16, 1, 1), Block: (128, 1, 1), Dynamic LDS: (cols/32) * 40
+extern "C" __global__ __launch_bounds__(128) void vocab_proj_q6_u32(
+    const uint8_t* __restrict__ w,
+    int fmt,
+    const Q8ActBlock* __restrict__ x_q8_in,
+    float* __restrict__ scores_out,
+    Choice* __restrict__ groups_out,
+    int vocab,
+    int cols
+) {
+    (void)fmt;
+    extern __shared__ unsigned char smem_raw[];
+    Q8ActBlock* x_lds = reinterpret_cast<Q8ActBlock*>(smem_raw);
+    __shared__ float row_vals[16];
+    __shared__ int row_ids[16];
+
+    const int n_blks32 = cols >> 5;
+    const uint32_t* src_u32 = reinterpret_cast<const uint32_t*>(x_q8_in);
+    uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(x_lds);
+    for (int i = threadIdx.x; i < n_blks32 * 10; i += 128) {
+        dst_u32[i] = src_u32[i];
+    }
+    __syncthreads();
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int blocks = cols >> 8;
+    const int base_row = int(blockIdx.x) * 16;
+
+    #pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const int local_row = p * 4 + warp;
+        const int row = base_row + local_row;
+        float val = -INFINITY;
+        if (row < vocab) {
+            val = dot_q6_wave_u32(w + size_t(row) * blocks * 210, x_lds, blocks, lane);
+            if (lane == 0 && scores_out) scores_out[row] = val;
+        }
+        if (lane == 0) {
+            row_vals[local_row] = val;
+            row_ids[local_row] = (row < vocab) ? row : -1;
+        }
+    }
+    __syncthreads();
+
+    if (threadIdx.x < 16) {
+        float best_v = row_vals[threadIdx.x];
+        int best_i = row_ids[threadIdx.x];
+        #pragma unroll
+        for (int offset = 8; offset >= 1; offset >>= 1) {
+            float ov = __shfl_xor(best_v, offset, 32);
+            int oi = __shfl_xor(best_i, offset, 32);
+            if (oi >= 0 && (best_i < 0 || ov > best_v || (ov == best_v && oi < best_i))) {
+                best_v = ov;
+                best_i = oi;
+            }
+        }
+        if (threadIdx.x == 0) {
+            groups_out[blockIdx.x] = Choice{best_v, best_i};
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256) void dense_decode_controls_u32(
+    const uint8_t* alpha, const uint8_t* beta, const Q8ActBlock* x,
+    const float* a, const float* dt, float* g, float* prob
+) {
+    const int h = blockIdx.x;
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    const int j = 2 * (lane & 3);
+    const uint8_t* row = (blockIdx.y ? beta : alpha) + h * 160 * 34;
+    float local = 0;
+    #pragma unroll
+    for (int b = wave * 8 + lane / 4; b < 160; b += 64) {
+        const auto* blk = row + b * 34;
+        int dot = 0;
+        #pragma unroll
+        for (int i = j; i < j + 2; ++i)
+            dot = __builtin_amdgcn_sudot4(true, load_u32_unaligned(blk + 2 + 4 * i), true, x[b].qs[i], dot, false);
+        local += (load_f16_align2(blk) * x[b].d) * float(dot);
+    }
+    __shared__ float partial[256];
+    partial[threadIdx.x] = local;
+    __syncthreads();
+    if (!wave) {
+        float sum = 0;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) sum += partial[i * 32 + lane];
+        const float val = wave_reduce_sum(sum);
+        if (!lane) {
+            if (blockIdx.y) prob[h] = sigmoid_f32(val);
+            else g[h] = a[h] * softplus_f32(val + dt[h]);
+        }
+    }
+}
+
+// Phase 18-B: 100% bit-exact single-launch alpha+beta+decay/sigmoid for Qwen3.5-9B (exact dot_q8_wave_u32 order).
+// Grid: ((2 * h_v + 3) / 4, 1, 1), Block: (128, 1, 1)
+extern "C" __global__ __launch_bounds__(128) void dense_decode_controls_wave_u32(
+    const uint8_t* __restrict__ alpha,
+    const uint8_t* __restrict__ beta,
+    const Q8ActBlock* __restrict__ x,
+    const float* __restrict__ a,
+    const float* __restrict__ dt,
+    float* __restrict__ g,
+    float* __restrict__ prob,
+    int cols,
+    int h_v
+) {
+    const int idx = int(blockIdx.x) * 4 + (threadIdx.x >> 5);
+    if (idx >= 2 * h_v) return;
+    const int lane = threadIdx.x & 31;
+    const int nb = cols >> 5;
+    const bool is_beta = (idx >= h_v);
+    const int h = is_beta ? (idx - h_v) : idx;
+    const uint8_t* row = (is_beta ? beta : alpha) + size_t(h) * nb * 34;
+    const float val = dot_q8_wave_u32(row, x, nb, lane);
+    if (lane == 0) {
+        if (is_beta) prob[h] = sigmoid_f32(val);
+        else g[h] = a[h] * softplus_f32(val + dt[h]);
+    }
+}
+
+// Phase 18-B: Exact 8-lane Q8 pack of 32 shared floats matching qwen_pack_q8 bit-for-bit.
+__device__ static __forceinline__ void pack_shared_32_exact(
+    const float* __restrict__ sh_vals,
+    Q8ActBlock* __restrict__ dst_blk,
+    int lane
+) {
+    if (lane < 8) {
+        const int base = lane * 4;
+        const float v0 = sh_vals[base + 0];
+        const float v1 = sh_vals[base + 1];
+        const float v2 = sh_vals[base + 2];
+        const float v3 = sh_vals[base + 3];
+        float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+        amax = fmaxf(amax, __shfl_xor(amax, 4, 32));
+        amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
+        amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
+        const float d = amax / 127.0f;
+        const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        int s4 = 0;
+        const int32_t packed = pack_s8x4(v0, v1, v2, v3, d, inv_d, s4);
+        s4 += __shfl_xor(s4, 4, 32);
+        s4 += __shfl_xor(s4, 2, 32);
+        s4 += __shfl_xor(s4, 1, 32);
+        dst_blk->qs[lane] = packed;
+        if (lane == 0) {
+            set_q8_meta(*dst_blk, d, s4);
+        }
+    }
+}
+
+// Phase 18-B: Fused M=1 FFN Gate+Up+SwiGLU+Q8ActBlock Pack for Q4_K / Q5_K (zero tmp VRAM traffic, zero pack launch).
+// Grid: (rows / 32, 1, 1), Block: (256, 1, 1)
+extern "C" __global__ __launch_bounds__(256) void dense_k_ffn_gu_pack_u32(
+    const uint8_t* __restrict__ wg,
+    int gate_fmt,
+    const uint8_t* __restrict__ wu,
+    int up_fmt,
+    const Q8ActBlock* __restrict__ x,
+    Q8ActBlock* __restrict__ out_q8,
+    int cols,
+    int rows
+) {
+    __shared__ float sh_vals[32];
+    const int base_row = int(blockIdx.x) * 32;
+    if (base_row >= rows) return;
+    const int wave = threadIdx.x >> 5; // 0..7
+    const int lane = threadIdx.x & 31;
+    const int blocks = cols >> 8;
+    const size_t sg = size_t(blocks) * (gate_fmt == 13 ? 176 : 144);
+    const size_t su = size_t(blocks) * (up_fmt == 13 ? 176 : 144);
+
+    #pragma unroll
+    for (int iter = 0; iter < 4; ++iter) {
+        const int local_r = iter * 8 + wave;
+        const int row = base_row + local_r;
+        const float vg = (gate_fmt == 13) ? dense_k_wave_u32<true>(wg + size_t(row) * sg, x, blocks, lane)
+                                          : dense_k_wave_u32<false>(wg + size_t(row) * sg, x, blocks, lane);
+        const float vu = (up_fmt == 13)   ? dense_k_wave_u32<true>(wu + size_t(row) * su, x, blocks, lane)
+                                          : dense_k_wave_u32<false>(wu + size_t(row) * su, x, blocks, lane);
+        if (lane == 0) sh_vals[local_r] = silu_f32(vg) * vu;
+    }
+    __syncthreads();
+    if (wave == 0) {
+        pack_shared_32_exact(sh_vals, out_q8 + blockIdx.x, lane);
+    }
+}
+
+// Phase 18-B: Fused M=1 FFN Gate+Up+SwiGLU+Q8ActBlock Pack for Q3_K / IQ4_NL / IQ4_XS (bit-exact).
+// Grid: (rows / 32, 1, 1), Block: (256, 1, 1)
+extern "C" __global__ __launch_bounds__(256) void dense_ordered_ffn_gu_pack_u32(
+    const uint8_t* __restrict__ wg,
+    int gate_fmt,
+    const uint8_t* __restrict__ wu,
+    int up_fmt,
+    const Q8ActBlock* __restrict__ x,
+    Q8ActBlock* __restrict__ out_q8,
+    int cols,
+    int rows
+) {
+    __shared__ float sh_vals[32];
+    const int base_row = int(blockIdx.x) * 32;
+    if (base_row >= rows) return;
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int nb = cols >> 5;
+
+    #pragma unroll
+    for (int iter = 0; iter < 4; ++iter) {
+        const int local_r = iter * 8 + wave;
+        const int row = base_row + local_r;
+        const float vg = dense_ordered_wave_u32(wg, gate_fmt, row, x, nb, lane);
+        const float vu = dense_ordered_wave_u32(wu, up_fmt,   row, x, nb, lane);
+        if (lane == 0) sh_vals[local_r] = silu_f32(vg) * vu;
+    }
+    __syncthreads();
+    if (wave == 0) {
+        pack_shared_32_exact(sh_vals, out_q8 + blockIdx.x, lane);
+    }
+}
+
+__device__ static __forceinline__ float dense_any_wave_u32(
+    const uint8_t* __restrict__ w,
+    int fmt,
+    int row,
+    const Q8ActBlock* __restrict__ x,
+    int cols,
+    int lane
+) {
+    if (fmt == 12) return dense_k_wave_u32<false>(w + size_t(row) * (cols >> 8) * 144, x, cols >> 8, lane);
+    if (fmt == 13) return dense_k_wave_u32<true>(w + size_t(row) * (cols >> 8) * 176, x, cols >> 8, lane);
+    if (fmt == 14) return dot_q6_wave_u32(w + size_t(row) * (cols >> 8) * 210, x, cols >> 8, lane);
+    if (fmt == 8)  return dot_q8_wave_u32(w + size_t(row) * (cols >> 5) * 34, x, cols >> 5, lane);
+    return dense_ordered_wave_u32(w, fmt, row, x, cols >> 5, lane);
+}
+
+// Phase 18-B: Fused M=1 2-projection input-sharing GEMV (DeltaNet qkv + gate, bit-exact).
+// Grid: ((rows0 + rows1 + 3) / 4, 1, 1), Block: (128, 1, 1)
+extern "C" __global__ __launch_bounds__(128) void dense_multi2_u32(
+    const uint8_t* __restrict__ w0, int fmt0, int rows0, float* __restrict__ y0,
+    const uint8_t* __restrict__ w1, int fmt1, int rows1, float* __restrict__ y1,
+    const Q8ActBlock* __restrict__ x,
+    int cols
+) {
+    const int g_row = int(blockIdx.x) * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (g_row < rows0) {
+        const float v = dense_any_wave_u32(w0, fmt0, g_row, x, cols, lane);
+        if (lane == 0) y0[g_row] = v;
+    } else if (g_row < rows0 + rows1) {
+        const int r = g_row - rows0;
+        const float v = dense_any_wave_u32(w1, fmt1, r, x, cols, lane);
+        if (lane == 0) y1[r] = v;
+    }
+}
+
+// Phase 18-B: Fused M=1 3-projection input-sharing GEMV (Attention Q + K + V, bit-exact).
+// Grid: ((rows0 + rows1 + rows2 + 3) / 4, 1, 1), Block: (128, 1, 1)
+extern "C" __global__ __launch_bounds__(128) void dense_multi3_u32(
+    const uint8_t* __restrict__ w0, int fmt0, int rows0, float* __restrict__ y0,
+    const uint8_t* __restrict__ w1, int fmt1, int rows1, float* __restrict__ y1,
+    const uint8_t* __restrict__ w2, int fmt2, int rows2, float* __restrict__ y2,
+    const Q8ActBlock* __restrict__ x,
+    int cols
+) {
+    const int g_row = int(blockIdx.x) * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (g_row < rows0) {
+        const float v = dense_any_wave_u32(w0, fmt0, g_row, x, cols, lane);
+        if (lane == 0) y0[g_row] = v;
+    } else if (g_row < rows0 + rows1) {
+        const int r = g_row - rows0;
+        const float v = dense_any_wave_u32(w1, fmt1, r, x, cols, lane);
+        if (lane == 0) y1[r] = v;
+    } else if (g_row < rows0 + rows1 + rows2) {
+        const int r = g_row - rows0 - rows1;
+        const float v = dense_any_wave_u32(w2, fmt2, r, x, cols, lane);
+        if (lane == 0) y2[r] = v;
+    }
+}
+#endif

@@ -7,10 +7,10 @@
 
 原生 HIP 引擎，内置聊天界面支持 10 种语言。无需安装 Python 或 ROCm SDK。
 
-> **代码生成 276.84 tok/s**　·　**文本生成 160.10 tok/s**<br>
+> **代码生成 290.86 tok/s**　·　**文本生成 226.71 tok/s**<br>
 > RX 7900 XTX · Qwen4-35B-A3B UD-IQ4_XS · DFlash 2 Q8_0 · T = 0
 
-**[下载 Windows x64 版](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.6)** · [发行说明 · v0.1.6](release/v1/RELEASE_NOTES.zh-Hans.md)
+**[下载 Windows x64 版](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.7)** · [发行说明 · v0.1.7](release/v1/RELEASE_NOTES.zh-Hans.md)
 
 ## 快速入门
 
@@ -29,14 +29,21 @@ Qwen3.5-9B · Qwen3.5-27B · Qwen3.6-35B-A3B · Qwen3.8-27B · Qwen4-35B-A3B · 
 
 ## 实测性能 · RX 7900 XTX 24 GiB
 
-**Qwen4-35B-A3B** · UD-IQ4_XS · DFlash 2 Q8_0 · T = 0
+**Qwen4-35B-A3B · DFlash 2 Q8_0 · tok/s**<br>
+RX 7900 XTX · `ctx=4096` · `T=0` · ABBA (OFF → ON → ON → OFF) · `6222F619`
 
-| 任务 | 结果 |
-|---|---:|
-| 文本生成 (511 tokens) | **160.10 tok/s** |
-| 代码生成 (255 tokens) | **276.84 tok/s** |
+| 量化 | Phase 20 | 普通文章 (511) | 日语 (255) | Python (255) | 数列 (95) |
+|---|---|---:|---:|---:|---:|
+| `UD-IQ4_XS` | OFF | 210.37 | 192.36 | 264.77 | 266.48 |
+| `UD-IQ4_XS` | ON | **226.71** | **207.10** | **290.86** | **286.69** |
+| `UD-IQ3_XXS` | OFF | 198.92 | 205.46 | 245.60 | 364.11 |
+| `UD-IQ3_XXS` | ON | **214.97** | **222.69** | **286.66** | **411.55** |
 
-**Vision Bench 1** · 7 × 250 · **1644 / 1750**<br>
+仅在确认显卡为 RX 7900 XTX 时启用 Phase 20。两种测试顺序下，全部 8 项任务均有提速。若无法分配锁页内存，则回退到同步传输。`QWEN4_PHASE20=0` 优先于各项单独设置。
+
+括号内为不含首个输出词元的生成数量。生成速度取两次运行的平均值，不计输入处理时间。
+
+**Vision Bench 1 (v0.1.6)** · 7 × 250 · **1644 / 1750**<br>
 **切换模型** · v0.1.5 · 110 个方向的中位数 · **4.96 s**
 
 实际硬件仅测试了 RX 7900 XTX。图片处理采用 FP16 WMMA，可能影响 OCR 和回答。
@@ -47,7 +54,8 @@ Qwen3.5-9B · Qwen3.5-27B · Qwen3.6-35B-A3B · Qwen3.8-27B · Qwen4-35B-A3B · 
 
 | 版本 | 主要变化 |
 |---|---|
-| **[v0.1.6](release/v1/RELEASE_NOTES.zh-Hans.md)** | 图片和文档输入、NVMe 持久缓存及 10 种界面语言 |
+| **[v0.1.7](release/v1/RELEASE_NOTES.zh-Hans.md)** | 加快 Qwen4 DFlash 2 生成速度，支持三级 KV 缓存和 Inkling 图像与工具调用并用 |
+| [v0.1.6](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.6) | 图片和文档输入、NVMe 持久缓存及 10 种界面语言 |
 | [v0.1.5](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.5)<br>2026-12-24 | Qwen4 支持 DFlash 2 和更多 4 位量化格式，改进 Open WebUI 集成 |
 | [v0.1.4](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.4)<br>2026-12-22 | 支持 Muse Glimmer 1.5，可切换标准和快速输入模式 |
 | [v0.1.3](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.3)<br>2026-12-21 | Qwen4 自适应 MTP 与长文本输入加速 |

@@ -245,12 +245,82 @@ pub(crate) struct Qwen35State {
     pub mm_key: u64,
 }
 
-/// Host-RAM parked copy of a conversation.
+/// Backing host memory for a parked Qwen3.5/3.6/3.8 state: either a single contiguous
+/// pinned slab (zero-copy direct async DMA) or pageable host RAM (for overflow / demoted / disk slots).
+enum Q35Storage {
+    Pinned { buf: hip_ctx::PinnedBytes, len: usize },
+    Pageable(Vec<u8>),
+    #[cfg(test)]
+    MockPinned(Vec<u8>),
+}
+
+impl Q35Storage {
+    fn len(&self) -> usize {
+        match self {
+            Self::Pinned { len, .. } => *len,
+            Self::Pageable(v) => v.len(),
+            #[cfg(test)]
+            Self::MockPinned(v) => v.len(),
+        }
+    }
+
+    fn is_pinned(&self) -> bool {
+        match self {
+            Self::Pinned { .. } => true,
+            Self::Pageable(_) => false,
+            #[cfg(test)]
+            Self::MockPinned(_) => true,
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Pinned { buf, len } => &buf.as_slice()[..*len],
+            Self::Pageable(v) => v.as_slice(),
+            #[cfg(test)]
+            Self::MockPinned(v) => v.as_slice(),
+        }
+    }
+
+    fn demote_to_pageable(&mut self) {
+        if !self.is_pinned() {
+            return;
+        }
+        let copied = self.as_slice().to_vec();
+        *self = Self::Pageable(copied);
+    }
+}
+
+/// Host-RAM parked copy of a conversation (contiguous `conv || ssm || kv` slab).
 struct ParkedState {
-    conv: Vec<u8>,
-    ssm: Vec<u8>,
-    kv: Vec<u8>,
+    storage: Q35Storage,
+    conv_len: usize,
+    ssm_len: usize,
+    kv_len: usize,
     tokens: Vec<usize>,
+}
+
+impl ParkedState {
+    fn bytes(&self) -> usize {
+        self.storage.len()
+    }
+
+    fn is_pinned(&self) -> bool {
+        self.storage.is_pinned()
+    }
+
+    fn conv_slice(&self) -> &[u8] {
+        &self.storage.as_slice()[..self.conv_len]
+    }
+
+    fn ssm_slice(&self) -> &[u8] {
+        &self.storage.as_slice()[self.conv_len..self.conv_len + self.ssm_len]
+    }
+
+    fn kv_slice(&self) -> &[u8] {
+        let off = self.conv_len + self.ssm_len;
+        &self.storage.as_slice()[off..off + self.kv_len]
+    }
 }
 
 /// Device snapshot of recurrent state at a token boundary (KV cache is append-only and shared).
@@ -327,6 +397,7 @@ pub(crate) struct Qwen35Engine {
     active: Option<Qwen35State>,
     parked: Vec<CacheEntry>,
     max_slots: usize,
+    pinned_budget_bytes: usize,
     pub vision: Option<crate::vision::qwen3vl::Qwen3VlVision>,
     pos_3d_buf: Option<DeviceBuffer>,
     decode_fast: u8,
@@ -340,6 +411,8 @@ pub(crate) struct Qwen35Engine {
     graph_sample: Option<CapturedGraph>,
     graph_full: Option<CapturedGraph>,
     draft: Option<draft::Draft>,
+    disk: Option<crate::kv_disk_cache::KvDiskCache>,
+    last_disk_tokens: Vec<usize>,
     pub load_ms: f64,
 }
 
@@ -382,7 +455,7 @@ const GEMM_MIN: usize = 192;
 const GEMM_ROWS: usize = 512;
 
 fn chunk_len(n: usize, width: usize) -> usize {
-    if width == GEMM_ROWS && n >= GEMM_MIN { n.min(width) } else { n.min(width).min(MAX_BATCH) }
+    if width >= GEMM_MIN && n >= GEMM_MIN { n.min(width) } else { n.min(width).min(MAX_BATCH) }
 }
 
 #[test]
@@ -432,10 +505,13 @@ fn attention_groups_own_each_row_once(){
 struct DenseGemm {
     parts:u8,
     attention:u8,
+    tile_m:usize,
+    b_cap_bytes:usize,
     _module: hip_ctx::LoadedModule,
     input: *mut c_void,
     product: *mut c_void,
-    finish: *mut c_void,
+    product_res: *mut c_void,
+    product_swiglu: *mut c_void,
     expand: [*mut c_void;24],
 }
 
@@ -443,9 +519,15 @@ impl DenseGemm {
     fn new(hip:&QwenHip) -> Result<Self> {
         let module=hip_ctx::LoadedModule::from_image(&hip.api,crate::hip_core::hip_images!("rdna3-fp16-gemm"))?;
         let mut expand=[std::ptr::null_mut();24];
-        for fmt in [8,11,12,13,23] {
+        for fmt in [8,11,12,13,14,23] {
             expand[fmt]=module.func(&std::ffi::CString::new(format!("dequant_{fmt}"))?)?;
         }
+        let tile_m = if std::env::var("QWEN35_GEMM_TILE").as_deref() == Ok("64") { 64 } else { 128 };
+        let (product, product_res, product_swiglu) = if tile_m == 128 {
+            (module.func(c"gemm_128x128")?, module.func(c"gemm_128x128_res")?, module.func(c"gemm_128x128_swiglu")?)
+        } else {
+            (module.func(c"gemm_64x128")?, module.func(c"gemm_64x128_res")?, module.func(c"gemm_64x128_swiglu")?)
+        };
         Ok(Self {
             parts:match std::env::var("QWEN35_GEMM_DIAG").as_deref(){
                 Ok("ffn")=>FFN_GEMM,Ok("delta")=>DELTA_GEMM,Ok("full")=>FULL_GEMM,
@@ -458,9 +540,18 @@ impl DenseGemm {
                 ),
                 GEMM_ROWS, 256,
             ),
+            tile_m,
+            b_cap_bytes: std::env::var("QWEN35_GEMM_B_MIB")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(64)
+                .clamp(16, 256)
+                * 1024
+                * 1024,
             input: module.func(c"gemm_input")?,
-            product: module.func(c"gemm_128x128")?,
-            finish: module.func(c"gemm_finish")?,
+            product,
+            product_res,
+            product_swiglu,
             expand, _module:module,
         })
     }
@@ -469,31 +560,40 @@ impl DenseGemm {
         self.expand.get(fmt as usize).is_some_and(|p| !p.is_null())
     }
 
-    // The GQA score allocation is idle during linear projections. Reserve
-    // two FP32 FFN planes (gate, up) followed by a reusable half stripe.
+    // Phase 18-A: fused residual-add / SwiGLU epilogues eliminate temp FP32 plane & gemm_finish launch,
+    // allowing single-stripe weight dequantization inside idle split_acc across 27B, 9B, and Qwen3.6.
     fn project(&self,hip:&QwenHip,s:&Scratch,stream:*mut c_void,m:usize,w:*mut c_void,
                fmt:i32,x:*mut c_void,y:*mut c_void,k:usize,n:usize,res:*mut c_void,op:i32) -> Result<()> {
         debug_assert!((GEMM_MIN..=GEMM_ROWS).contains(&m));
-        let plane=GEMM_ROWS*17408*4;
-        let stripe=if k==17408 {2560} else {6144};
         let a=s.half_input.as_ref().ok_or("missing half input")?;
-        if k%1024!=0 || k>17408 || n%128!=0 || n>17408 || s.split_acc.len()<2*plane+stripe.min(n)*k*2 ||
-            a.len()<m*k*2 || !matches!(op,0|2) { return Err("invalid GEMM workspace or shape".into()); }
-        let b=s.split_acc.offset(2*plane);
-        let post=op==2 || !res.is_null();
-        let c=if post {s.split_acc.offset(plane)} else {y};
+        let y_in_split = y == s.split_acc.ptr();
+        let b_off = if y_in_split { (m * n * 4 + 255) & !255 } else { 0 };
+        let avail = s.split_acc.len().saturating_sub(b_off).min(self.b_cap_bytes);
+        let stripe = ((avail / (k * 2)) / 128 * 128).min(n).min(8192);
+        if k%256!=0 || n%128!=0 || stripe==0 || a.len()<m*k*2 || !matches!(op,0|2) {
+            return Err(format!("invalid GEMM workspace or shape m={m} k={k} n={n} avail={avail}").into());
+        }
+        let b=s.split_acc.offset(b_off);
+        let total_packs = (m * k / 8) as i32;
         if op!=2 {
-            launch!(hip,self.input,((m*k/1024) as u32,1,1),(128,1,1),0,stream;x,a.ptr())?;
+            launch!(hip,self.input,((total_packs as u32).div_ceil(128),1,1),(128,1,1),0,stream;
+                x,a.ptr(),total_packs)?;
         }
         for start in (0..n).step_by(stripe) {
             let rows=stripe.min(n-start);
-            launch!(hip,self.expand[fmt as usize],((rows*k).div_ceil(1024) as u32,1,1),(128,1,1),0,stream;
+            launch!(hip,self.expand[fmt as usize],((rows*k/8).div_ceil(128) as u32,1,1),(128,1,1),0,stream;
                 w,b,k as i32,start as i32,rows as i32)?;
-            launch!(hip,self.product,(rows.div_ceil(128) as u32,m.div_ceil(128) as u32,1),(128,1,1),0,stream;
-                a.ptr(),b,c,m as i32,rows as i32,k as i32,n as i32,start as i32)?;
-        }
-        if post {
-            launch!(hip,self.finish,((m*n/128) as u32,1,1),(128,1,1),0,stream;y,c,res)?;
+            let grid = (rows.div_ceil(128) as u32, m.div_ceil(self.tile_m) as u32, 1);
+            if !res.is_null() {
+                launch!(hip,self.product_res,grid,(128,1,1),0,stream;
+                    a.ptr(),b,y,res,m as i32,rows as i32,k as i32,n as i32,start as i32)?;
+            } else if op == 2 {
+                launch!(hip,self.product_swiglu,grid,(128,1,1),0,stream;
+                    a.ptr(),b,y,m as i32,rows as i32,k as i32,n as i32,start as i32)?;
+            } else {
+                launch!(hip,self.product,grid,(128,1,1),0,stream;
+                    a.ptr(),b,y,m as i32,rows as i32,k as i32,n as i32,start as i32)?;
+            }
         }
         Ok(())
     }
@@ -554,31 +654,156 @@ impl Qwen35State {
         n_tokens * d.n_head_kv * d.head_dim * 2
     }
 
-    fn park(&self, hip: &QwenHip, d: &Dims) -> Result<ParkedState> {
+    fn park(&self, hip: &QwenHip, d: &Dims, try_pinned: bool) -> Result<ParkedState> {
+        let t0 = Instant::now();
         hip.sync()?;
         let used = self.kv_used_bytes(d, self.tokens.len());
-        let mut conv = vec![0u8; self.recurrent_bytes[0]];
-        let mut ssm = vec![0u8; self.recurrent_bytes[1]];
-        let mut kv = vec![0u8; used * self.n_attn * 2];
-        hip.copy_d2h_sync(&mut conv, self.conv.ptr())?;
-        hip.copy_d2h_sync(&mut ssm, self.ssm.ptr())?;
-        for l in 0..self.n_attn {
-            let off = l * self.kv_layer_bytes;
-            hip.copy_d2h_sync(&mut kv[(2 * l) * used..(2 * l + 1) * used], self.k_cache.offset(off))?;
-            hip.copy_d2h_sync(&mut kv[(2 * l + 1) * used..(2 * l + 2) * used], self.v_cache.offset(off))?;
+        let conv_len = self.recurrent_bytes[0];
+        let ssm_len = self.recurrent_bytes[1];
+        let kv_len = used * self.n_attn * 2;
+        let total = conv_len + ssm_len + kv_len;
+
+        let pinned_opt = if try_pinned && total > 0 && QwenHip::pinned_kv_enabled() {
+            hip.pinned_bytes(total).ok()
+        } else {
+            None
+        };
+
+        let storage = if let Some(mut pb) = pinned_opt {
+            let base = pb.as_mut_ptr().cast::<u8>();
+            let mut ops: Vec<(*mut c_void, *const c_void, usize)> = Vec::with_capacity(2 + self.n_attn * 2);
+            let mut off = 0usize;
+            if conv_len > 0 {
+                ops.push((unsafe { base.add(off).cast() }, self.conv.ptr().cast_const(), conv_len));
+                off += conv_len;
+            }
+            if ssm_len > 0 {
+                ops.push((unsafe { base.add(off).cast() }, self.ssm.ptr().cast_const(), ssm_len));
+                off += ssm_len;
+            }
+            if used > 0 {
+                for l in 0..self.n_attn {
+                    let dev_off = l * self.kv_layer_bytes;
+                    ops.push((unsafe { base.add(off).cast() }, self.k_cache.offset(dev_off).cast_const(), used));
+                    off += used;
+                    ops.push((unsafe { base.add(off).cast() }, self.v_cache.offset(dev_off).cast_const(), used));
+                    off += used;
+                }
+            }
+            hip.copy_d2h_pinned_direct(&ops)?;
+            Q35Storage::Pinned { buf: pb, len: total }
+        } else {
+            let mut slab = vec![0u8; total];
+            let mut ops: Vec<(*mut c_void, &mut [u8])> = Vec::with_capacity(2 + self.n_attn * 2);
+            let (c_slice, rest) = slab.split_at_mut(conv_len);
+            let (s_slice, mut kv_rem) = rest.split_at_mut(ssm_len);
+            if !c_slice.is_empty() {
+                ops.push((self.conv.ptr(), c_slice));
+            }
+            if !s_slice.is_empty() {
+                ops.push((self.ssm.ptr(), s_slice));
+            }
+            if used > 0 {
+                for l in 0..self.n_attn {
+                    let dev_off = l * self.kv_layer_bytes;
+                    let (k_slice, r1) = kv_rem.split_at_mut(used);
+                    let (v_slice, r2) = r1.split_at_mut(used);
+                    ops.push((self.k_cache.offset(dev_off), k_slice));
+                    ops.push((self.v_cache.offset(dev_off), v_slice));
+                    kv_rem = r2;
+                }
+            }
+            let avg_bytes = total / ops.len().max(1);
+            if avg_bytes >= 2 * 1024 * 1024 {
+                for (src, dst) in ops.iter_mut() {
+                    if !dst.is_empty() {
+                        hip.copy_d2h_sync(dst, *src)?;
+                    }
+                }
+            } else {
+                hip.copy_d2h_batched(&mut ops)?;
+            }
+            Q35Storage::Pageable(slab)
+        };
+
+        if std::env::var("OMEGA_KV_TIMING").as_deref() == Ok("1") {
+            eprintln!(
+                "KV_TIMING qwen35 park tokens={} bytes={} pinned={} ms={:.3}",
+                self.tokens.len(),
+                total,
+                usize::from(storage.is_pinned()),
+                t0.elapsed().as_secs_f64() * 1000.0
+            );
         }
-        Ok(ParkedState { conv, ssm, kv, tokens: self.tokens.clone() })
+        Ok(ParkedState { storage, conv_len, ssm_len, kv_len, tokens: self.tokens.clone() })
     }
 
     fn unpark(&mut self, hip: &QwenHip, d: &Dims, p: &ParkedState) -> Result<()> {
+        let t0 = Instant::now();
         hip.sync()?;
         let used = self.kv_used_bytes(d, p.tokens.len());
-        hip.copy_h2d_sync(self.conv.ptr(), &p.conv)?;
-        hip.copy_h2d_sync(self.ssm.ptr(), &p.ssm)?;
-        for l in 0..self.n_attn {
-            let off = l * self.kv_layer_bytes;
-            hip.copy_h2d_sync(self.k_cache.offset(off), &p.kv[(2 * l) * used..(2 * l + 1) * used])?;
-            hip.copy_h2d_sync(self.v_cache.offset(off), &p.kv[(2 * l + 1) * used..(2 * l + 2) * used])?;
+        match &p.storage {
+            Q35Storage::Pinned { buf, .. } => {
+                let base = buf.ptr().cast::<u8>();
+                let mut ops: Vec<(*mut c_void, *const c_void, usize)> = Vec::with_capacity(2 + self.n_attn * 2);
+                let mut off = 0usize;
+                if p.conv_len > 0 {
+                    ops.push((self.conv.ptr(), unsafe { base.add(off).cast() }, p.conv_len));
+                    off += p.conv_len;
+                }
+                if p.ssm_len > 0 {
+                    ops.push((self.ssm.ptr(), unsafe { base.add(off).cast() }, p.ssm_len));
+                    off += p.ssm_len;
+                }
+                if used > 0 {
+                    for l in 0..self.n_attn {
+                        let dev_off = l * self.kv_layer_bytes;
+                        ops.push((self.k_cache.offset(dev_off), unsafe { base.add(off).cast() }, used));
+                        off += used;
+                        ops.push((self.v_cache.offset(dev_off), unsafe { base.add(off).cast() }, used));
+                        off += used;
+                    }
+                }
+                hip.copy_h2d_pinned_direct(&ops)?;
+            }
+            Q35Storage::Pageable(_) => {
+                let mut ops: Vec<(*mut c_void, &[u8])> = Vec::with_capacity(2 + self.n_attn * 2);
+                if p.conv_len > 0 {
+                    ops.push((self.conv.ptr(), p.conv_slice()));
+                }
+                if p.ssm_len > 0 {
+                    ops.push((self.ssm.ptr(), p.ssm_slice()));
+                }
+                if used > 0 {
+                    let kv = p.kv_slice();
+                    for l in 0..self.n_attn {
+                        let dev_off = l * self.kv_layer_bytes;
+                        ops.push((self.k_cache.offset(dev_off), &kv[(2 * l) * used..(2 * l + 1) * used]));
+                        ops.push((self.v_cache.offset(dev_off), &kv[(2 * l + 1) * used..(2 * l + 2) * used]));
+                    }
+                }
+                let avg_bytes = p.bytes() / ops.len().max(1);
+                if avg_bytes >= 2 * 1024 * 1024 {
+                    for &(dst, src) in &ops {
+                        if !src.is_empty() {
+                            hip.copy_h2d_sync(dst, src)?;
+                        }
+                    }
+                } else {
+                    hip.copy_h2d_batched(&ops)?;
+                }
+            }
+            #[cfg(test)]
+            Q35Storage::MockPinned(_) => unreachable!("MockPinned is test-only"),
+        }
+        if std::env::var("OMEGA_KV_TIMING").as_deref() == Ok("1") {
+            eprintln!(
+                "KV_TIMING qwen35 restore tokens={} bytes={} pinned={} ms={:.3}",
+                p.tokens.len(),
+                p.bytes(),
+                usize::from(p.is_pinned()),
+                t0.elapsed().as_secs_f64() * 1000.0
+            );
         }
         self.tokens = p.tokens.clone();
         Ok(())
@@ -735,17 +960,25 @@ impl Qwen35Engine {
             eprintln!("QWEN35 decode fast mask={mode}");
             mode
         } else { 0 };
-        let gemm = if dense && d.n_layer==64 && !compact && hip.kernels.pack_half.is_some()
-            && hip.kernels.gqa_batch.is_some() && hip.api.target==crate::hip_core::Target::parse("gfx1100")?
+        let is_gfx1100 = hip.api.target == crate::hip_core::Target::parse("gfx1100")?;
+        let gemm = if dense && matches!(d.n_layer, 32 | 64) && !compact && hip.kernels.pack_half.is_some()
+            && hip.kernels.gqa_batch.is_some() && is_gfx1100
             && std::env::var("QWEN35_GEMM_PREFILL").as_deref()==Ok("1") {
             Some(DenseGemm::new(&hip)?)
+        } else if !dense && !compact && is_gfx1100
+            && std::env::var("QWEN35_MOE_GEMM").as_deref()==Ok("1") {
+            Some(DenseGemm::new(&hip)?)
         } else { None };
-        let prefill_width=if compact{32}else if gemm.is_some(){GEMM_ROWS}else{MAX_BATCH};
-        if dense && d.n_layer==64 {
-            if let Some(g)=&gemm {eprintln!("QWEN35 dense attention={} parts={}",g.attention,g.parts);}
+        let prefill_width = if compact { 32 }
+            else if gemm.is_some() { if dense { GEMM_ROWS } else { 256 } }
+            else { MAX_BATCH };
+        if dense && matches!(d.n_layer, 32 | 64) {
+            if let Some(g)=&gemm {eprintln!("QWEN35 dense attention={} parts={} tile_m={}",g.attention,g.parts,g.tile_m);}
             eprintln!("QWEN35_GEMM_PREFILL={} min={GEMM_MIN} max={prefill_width}", gemm.is_some() as u8);
+        } else if !dense && gemm.is_some() {
+            if let Some(g)=&gemm {eprintln!("QWEN35_MOE_GEMM=1 parts={} tile_m={} min={GEMM_MIN} max={prefill_width}",g.parts,g.tile_m);}
         }
-        let scratch = Self::alloc_scratch(&hip, &d,prefill_width)?;
+        let scratch = Self::alloc_scratch(&hip, &d, prefill_width, gemm.is_some())?;
         let ctrl_host = hip.pinned(DecodeControl {
             token_id: 0,
             pos: 0,
@@ -765,6 +998,15 @@ impl Qwen35Engine {
             context,
             load_ms
         );
+        let pinned_mib = if !QwenHip::pinned_kv_enabled() {
+            0
+        } else {
+            std::env::var("OMEGA_PINNED_KV_MIB")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(512)
+                .min(4096)
+        };
         Ok(Self {
             token_embd: dev("token_embd.weight")?,
             output_norm: dev("output_norm.weight")?,
@@ -780,6 +1022,7 @@ impl Qwen35Engine {
             parked: Vec::new(),
             decode_fast, decode_attn_v2, gemm, prefill_width,
             max_slots: cache_slots.clamp(1, 16),
+            pinned_budget_bytes: pinned_mib * 1024 * 1024,
             vision: None,
             pos_3d_buf: None,
             clock: 0,
@@ -789,11 +1032,43 @@ impl Qwen35Engine {
             graph_sample: None,
             graph_full: None,
             draft: None,
+            disk: None,
+            last_disk_tokens: Vec::new(),
             load_ms,
         })
     }
 
-    fn alloc_scratch(hip: &QwenHip, d: &Dims,m:usize) -> Result<Scratch> {
+    pub(crate) fn set_disk_cache(&mut self, disk: Option<crate::kv_disk_cache::KvDiskCache>) {
+        self.disk = disk;
+    }
+
+    pub(crate) fn mode_tag(&self) -> String {
+        let dense = self.layers.first().is_some_and(|l| l.dense_formats.is_some());
+        let env_or = |k: &str| std::env::var(k).unwrap_or_default();
+        let gemm_parts = self.gemm.as_ref().map_or(0, |g| g.parts);
+        let gemm_attn = self.gemm.as_ref().map_or(0, |g| g.attention);
+        let gemm_tile = self.gemm.as_ref().map_or(0, |g| g.tile_m);
+        format!(
+            "ctx={}|dense={}|gemm={}:{}:{}:{}|df={}|q8={}|wmma={}|q3k={}:{}|ord={}|topk={}|gdn={}|gqa={}",
+            self.context,
+            dense,
+            self.gemm.is_some(),
+            gemm_parts,
+            gemm_attn,
+            gemm_tile,
+            self.draft.is_some(),
+            env_or("QWEN35_Q8_1"),
+            env_or("QWEN35_DENSE_WMMA"),
+            env_or("QWEN35_Q3K_PREFILL_FAST"),
+            env_or("QWEN35_Q3K_MIXER"),
+            env_or("QWEN35_DENSE_ORDER"),
+            env_or("QWEN35_TOPK_WAVE"),
+            env_or("QWEN35_GDN_ORDER"),
+            env_or("QWEN35_GQA_HALF_V"),
+        )
+    }
+
+    fn alloc_scratch(hip: &QwenHip, d: &Dims, m: usize, need_half: bool) -> Result<Scratch> {
         let f = 4usize;
         let groups = d.vocab.div_ceil(16);
         let split_batch = std::env::var("QWEN35_SPLIT_PREFILL").as_deref() == Ok("1");
@@ -818,10 +1093,10 @@ impl Qwen35Engine {
             q: hip.alloc(m * d.n_head * d.head_dim * f)?,
             gate: hip.alloc(m * d.n_head * d.head_dim * f)?,
             split_meta: hip.alloc(splits * 2 * f)?,
-            half_input: if hip.kernels.pack_half.is_some() {
+            half_input: if hip.kernels.pack_half.is_some() || need_half {
                 Some(hip.alloc(m*d.n_embd.max(d.ffn).max(d.val_dim).max(d.n_head*d.head_dim)*2)?)
             }else{None},
-            split_acc: hip.alloc((splits * d.head_dim).max(m*d.ffn) * f)?,
+            split_acc: hip.alloc(((splits * d.head_dim).max(m*d.ffn) * f).max(if need_half { 32 * 1024 * 1024 } else { 0 }))?,
             scores_moe: hip.alloc(m * (d.n_expert + 1) * f)?,
             top_ids: hip.alloc(m * d.top_k.max(1) * 4)?,
             top_w: hip.alloc(m * (d.top_k + 1) * f)?,
@@ -893,9 +1168,13 @@ impl Qwen35Engine {
             .unwrap_or(k.rmsnorm_q8);
         let eps = d.eps;
 
-        let events = (m > 1).then(|| std::env::var("QWEN35_PREFILL_EVENTS").ok()).flatten();
+        let events = if m > 1 {
+            std::env::var("QWEN35_PREFILL_EVENTS").ok()
+        } else {
+            std::env::var("QWEN35_DECODE_EVENTS").ok()
+        };
         let coarse = events.as_deref() == Some("coarse");
-        let mut profile = if coarse || events.as_deref() == Some("1") {
+        let mut profile = if (coarse || events.as_deref() == Some("1")) && (m > 1 || d_tokens != s.ctrl.ptr()) {
             // Start, embedding, up to twelve boundaries per layer, and final head.
             Some(hip_ctx::PrefillEvents::new(&hip.api, stream, 18*self.layers.len()+5)?)
         } else { None };
@@ -990,9 +1269,12 @@ impl Qwen35Engine {
                         (128,1,1), 0, stream;
                         $w, $fmt, $x, $y, ($cols) as i32, ($rows) as i32, $res, $op as i32, mi as i32)?;
                 } else {
-                    let (func, lanes) = match (m, $fmt, ($cols)%256, k.dense_gemv) {
-                        (1, 20 | 23, 0, [Some(f), _]) => (f,8),
-                        (1, 12 | 13, 0, [_, Some(f)]) => (f,32),
+                    let (func, lanes) = match (m, $fmt, ($cols)%256, k.dense_gemv, &k.dense_u32) {
+                        (1, 14, 0, _, Some(u32k)) => (u32k.q6_gemv, 32),
+                        (1, 8, _, _, Some(u32k)) if ($cols)%32 == 0 => (u32k.q8_gemv, 32),
+                        (1, 12 | 13, 0, [_, Some(_)], Some(u32k)) => (u32k.k_gemv, 32),
+                        (1, 20 | 23, 0, [Some(f), _], _) => (f,8),
+                        (1, 12 | 13, 0, [_, Some(f)], _) => (f,32),
                         _ => (k.dense.unwrap()[1],8),
                     };
                     let (func, grid_y) = match (k.dense_tile, $fmt, ($cols)%256) {
@@ -1009,7 +1291,12 @@ impl Qwen35Engine {
                         (Some((ordered, mask)), fmt @ (11 | 20 | 21 | 23), 0)
                             if mask & (1u32 << fmt) != 0 => {
                             let tile = (mi / grid_y).min(4);
-                            (ordered[tile.trailing_zeros() as usize], 32, mi/tile)
+                            let f = if m == 1 && tile == 1 && matches!(fmt, 11 | 20 | 23) {
+                                k.dense_u32.as_ref().map_or(ordered[0], |u| u.ordered_1)
+                            } else {
+                                ordered[tile.trailing_zeros() as usize]
+                            };
+                            (f, 32, mi/tile)
                         }
                         _ => (func, lanes, grid_y),
                     };
@@ -1087,19 +1374,56 @@ impl Qwen35Engine {
             match &layer.mixer {
                 Mixer::Delta { qkv, gate, alpha, beta, dt_bias, ssm_a, conv_w, ssm_norm, ssm_out, slot } => {
                     if let Some(f) = layer.dense_formats {
-                        mix_project!(*qkv,f[0],s.xq8.ptr(),s.qkv.ptr(),d.n_embd,d.conv_dim,null,0);
-                        mark!("delta_qkv");
-                        mix_project!(*gate,f[1],s.xq8.ptr(),s.z.ptr(),d.n_embd,d.val_dim,null,0);
-                        mark!("delta_gate");
+                        let u32_fmt_ok = |fmt: i32| {
+                            matches!(fmt, 8 | 14)
+                                || (matches!(fmt, 12 | 13) && k.dense_gemv[1].is_some())
+                                || (matches!(fmt, 11 | 20 | 23) && k.dense_ordered.is_some_and(|(_, mask)| mask & (1u32 << fmt) != 0))
+                        };
+                        if let Some(u32k) = k.dense_u32.as_ref().filter(|_| m == 1 && d.n_embd % 256 == 0 && u32_fmt_ok(f[0]) && u32_fmt_ok(f[1])) {
+                            launch!(hip, u32k.multi2, ((d.conv_dim + d.val_dim).div_ceil(4) as u32, 1, 1), (128, 1, 1), 0, stream;
+                                *qkv, f[0], d.conv_dim as i32, s.qkv.ptr(),
+                                *gate, f[1], d.val_dim as i32, s.z.ptr(),
+                                s.xq8.ptr(), ne)?;
+                            mark!("delta_qkv");
+                            mark!("delta_gate");
+                        } else {
+                            mix_project!(*qkv,f[0],s.xq8.ptr(),s.qkv.ptr(),d.n_embd,d.conv_dim,null,0);
+                            mark!("delta_qkv");
+                            mix_project!(*gate,f[1],s.xq8.ptr(),s.z.ptr(),d.n_embd,d.val_dim,null,0);
+                            mark!("delta_gate");
+                        }
                         if let Some(ctrl) = k.decode_controls.filter(|_| fast & 1 != 0 && f[2] == 8 && f[3] == 8) {
                             launch!(hip,ctrl,(d.h_v as u32,2,1),(256,1,1),0,stream;
                                 *alpha,*beta,s.xq8.ptr(),*ssm_a,*dt_bias,s.g.ptr(),s.beta.ptr())?;
+                        } else if let Some(u32k) = k.dense_u32.as_ref().filter(|_| m == 1 && d.n_embd % 32 == 0 && f[2] == 8 && f[3] == 8) {
+                            launch!(hip, u32k.controls_wave, ((2 * d.h_v).div_ceil(4) as u32, 1, 1), (128, 1, 1), 0, stream;
+                                *alpha, *beta, s.xq8.ptr(), *ssm_a, *dt_bias, s.g.ptr(), s.beta.ptr(), ne, d.h_v as i32)?;
                         } else {
                             mix_project!(*alpha,f[2],s.xq8.ptr(),s.g.ptr(),d.n_embd,d.h_v,null,0);
                             mix_project!(*beta,f[3],s.xq8.ptr(),s.beta.ptr(),d.n_embd,d.h_v,null,1);
                             launch!(hip,k.dense.unwrap()[2],(1,mi,1),(d.h_v as u32,1,1),0,stream;
                                 s.g.ptr(),*ssm_a,*dt_bias,d.h_v as i32)?;
                         }
+                    } else if let Some(g) = gemm.filter(|g| g.parts & DELTA_GEMM != 0 && d.n_embd % 256 == 0 && d.conv_dim % 128 == 0 && d.val_dim % 128 == 0) {
+                        mark!("delta_norm");
+                        g.project(hip, s, stream, m, *qkv, 8, s.xq8.ptr(), s.qkv.ptr(), d.n_embd, d.conv_dim, null, 0)?;
+                        g.project(hip, s, stream, m, *gate, 8, s.xq8.ptr(), s.z.ptr(), d.n_embd, d.val_dim, null, 0)?;
+                        mark!("delta_q8");
+                        let control_wgs = if k.parallel_controls { 2 * d.h_v as u32 } else { 2 };
+                        let controls = k.gdn_tile.map(|[_, c]| c).unwrap_or(k.deltanet_in_proj);
+                        let lds = if k.gdn_tile.is_some() { 0 } else { lds_embd };
+                        launch!(hip, controls, (control_wgs, mi, 1), (128, 1, 1), lds, stream;
+                            *qkv, *gate, *alpha, *beta, *dt_bias, *ssm_a, s.xq8.ptr(), s.xnorm.ptr(),
+                            s.qkv.ptr(), s.z.ptr(), s.g.ptr(), s.beta.ptr(),
+                            ne, d.conv_dim as i32, d.val_dim as i32, d.h_v as i32)?;
+                    } else if let Some(mf) = k.moe_fast.as_ref().filter(|_| m == 1) {
+                        mark!("delta_norm");
+                        let q8_wgs = (d.conv_dim + d.val_dim).div_ceil(4) as u32;
+                        let ctrl_wgs = (2 * d.h_v).div_ceil(4) as u32;
+                        launch!(hip, mf.deltanet_in_proj_w1, (q8_wgs + ctrl_wgs, 1, 1), (128, 1, 1), lds_embd, stream;
+                            *qkv, *gate, *alpha, *beta, *dt_bias, *ssm_a, s.xq8.ptr(), s.xnorm.ptr(),
+                            s.qkv.ptr(), s.z.ptr(), s.g.ptr(), s.beta.ptr(),
+                            ne, d.conv_dim as i32, d.val_dim as i32, d.h_v as i32)?;
                     } else {
                         let q8_wgs = (d.conv_dim + d.val_dim).div_ceil(16) as u32;
                         let control_wgs = if k.parallel_controls { 2 * d.h_v as u32 } else { 2 };
@@ -1169,6 +1493,12 @@ impl Qwen35Engine {
                     if let Some(f) = layer.dense_formats {
                         mark!("delta_pack");
                         mix_project!(*ssm_out,f[4],s.mix_q8.ptr(),s.hidden_attn.ptr(),d.val_dim,d.n_embd,s.hidden.ptr(),0);
+                    } else if let Some(g) = gemm.filter(|g| g.parts & DELTA_GEMM != 0 && d.val_dim % 256 == 0 && d.n_embd % 128 == 0) {
+                        g.project(hip, s, stream, m, *ssm_out, 8, s.mix_q8.ptr(), s.hidden_attn.ptr(), d.val_dim, d.n_embd, s.hidden.ptr(), 0)?;
+                    } else if let Some(mf) = k.moe_fast.as_ref().filter(|_| m == 1) {
+                        launch!(hip, mf.q8_0_proj_w1, (d.n_embd.div_ceil(4) as u32, 1, 1), (128, 1, 1),
+                            (d.val_dim / 32 * Q8_BLOCK_BYTES) as u32, stream;
+                            *ssm_out, s.mix_q8.ptr(), s.hidden.ptr(), s.hidden_attn.ptr(), ne, d.val_dim as i32)?;
                     } else {
                     launch!(hip, k.q8_0_proj, ((d.n_embd / 16) as u32, mi, 1), (128, 1, 1),
                         (d.val_dim / 32 * Q8_BLOCK_BYTES) as u32, stream;
@@ -1179,12 +1509,36 @@ impl Qwen35Engine {
                     let qgd = d.n_head * d.head_dim * 2;
                     let kvd = d.n_head_kv * d.head_dim;
                     if let Some(f) = layer.dense_formats {
-                        mix_project!(*q,f[0],s.xq8.ptr(),s.qg.ptr(),d.n_embd,qgd,null,0);
-                        mark!("full_q");
-                        mix_project!(*wk,f[1],s.xq8.ptr(),s.k.ptr(),d.n_embd,kvd,null,0);
-                        mark!("full_k");
-                        mix_project!(*wv,f[2],s.xq8.ptr(),s.v.ptr(),d.n_embd,kvd,null,0);
-                        mark!("full_v");
+                        let u32_fmt_ok = |fmt: i32| {
+                            matches!(fmt, 8 | 14)
+                                || (matches!(fmt, 12 | 13) && k.dense_gemv[1].is_some())
+                                || (matches!(fmt, 11 | 20 | 23) && k.dense_ordered.is_some_and(|(_, mask)| mask & (1u32 << fmt) != 0))
+                        };
+                        if let Some(u32k) = k.dense_u32.as_ref().filter(|_| m == 1 && d.n_embd % 256 == 0 && u32_fmt_ok(f[0]) && u32_fmt_ok(f[1]) && u32_fmt_ok(f[2])) {
+                            launch!(hip, u32k.multi3, ((qgd + 2 * kvd).div_ceil(4) as u32, 1, 1), (128, 1, 1), 0, stream;
+                                *q, f[0], qgd as i32, s.qg.ptr(),
+                                *wk, f[1], kvd as i32, s.k.ptr(),
+                                *wv, f[2], kvd as i32, s.v.ptr(),
+                                s.xq8.ptr(), ne)?;
+                            mark!("full_q");
+                            mark!("full_k");
+                            mark!("full_v");
+                        } else {
+                            mix_project!(*q,f[0],s.xq8.ptr(),s.qg.ptr(),d.n_embd,qgd,null,0);
+                            mark!("full_q");
+                            mix_project!(*wk,f[1],s.xq8.ptr(),s.k.ptr(),d.n_embd,kvd,null,0);
+                            mark!("full_k");
+                            mix_project!(*wv,f[2],s.xq8.ptr(),s.v.ptr(),d.n_embd,kvd,null,0);
+                            mark!("full_v");
+                        }
+                    } else if let Some(g) = gemm.filter(|g| g.parts & FULL_GEMM != 0 && d.n_embd % 256 == 0 && qgd % 128 == 0 && kvd % 128 == 0) {
+                        g.project(hip, s, stream, m, *q, 8, s.xq8.ptr(), s.qg.ptr(), d.n_embd, qgd, null, 0)?;
+                        g.project(hip, s, stream, m, *wk, 8, s.xq8.ptr(), s.k.ptr(), d.n_embd, kvd, null, 0)?;
+                        g.project(hip, s, stream, m, *wv, 8, s.xq8.ptr(), s.v.ptr(), d.n_embd, kvd, null, 0)?;
+                    } else if let Some(mf) = k.moe_fast.as_ref().filter(|_| m == 1) {
+                        launch!(hip, mf.gqa_qkv_proj_w1, ((qgd + 2 * kvd).div_ceil(4) as u32, 1, 1), (128, 1, 1), lds_embd, stream;
+                            *q, *wk, *wv, s.xq8.ptr(), s.qg.ptr(), s.k.ptr(), s.v.ptr(),
+                            ne, qgd as i32, kvd as i32)?;
                     } else {
                         launch!(hip, k.gqa_qkv_proj, ((qgd + 2 * kvd).div_ceil(16) as u32, mi, 1), (128, 1, 1), lds_embd, stream;
                             *q, *wk, *wv, s.xq8.ptr(), s.qg.ptr(), s.k.ptr(), s.v.ptr(),
@@ -1295,6 +1649,12 @@ impl Qwen35Engine {
                     }
                     if let Some(f) = layer.dense_formats {
                         mix_project!(*out,f[4],s.mix_q8.ptr(),s.hidden_attn.ptr(),in_dim,d.n_embd,s.hidden.ptr(),0);
+                    } else if let Some(g) = gemm.filter(|g| g.parts & FULL_GEMM != 0 && in_dim % 256 == 0 && d.n_embd % 128 == 0) {
+                        g.project(hip, s, stream, m, *out, 8, s.mix_q8.ptr(), s.hidden_attn.ptr(), in_dim, d.n_embd, s.hidden.ptr(), 0)?;
+                    } else if let Some(mf) = k.moe_fast.as_ref().filter(|_| m == 1) {
+                        launch!(hip, mf.q8_0_proj_w1, (d.n_embd.div_ceil(4) as u32, 1, 1), (128, 1, 1),
+                            (in_dim / 32 * Q8_BLOCK_BYTES) as u32, stream;
+                            *out, s.mix_q8.ptr(), s.hidden.ptr(), s.hidden_attn.ptr(), ne, in_dim as i32)?;
                     } else {
                     launch!(hip, k.q8_0_proj, ((d.n_embd / 16) as u32, mi, 1), (128, 1, 1),
                         (in_dim / 32 * Q8_BLOCK_BYTES) as u32, stream;
@@ -1319,6 +1679,7 @@ impl Qwen35Engine {
                 let inputs=shared.filter(|v| (v.mask&1!=0 && g && u) || (v.mask&2!=0 && (g || u)));
                 let gate=wmma(layer.gate_fmt,d.n_embd,d.ffn,false);
                 let up=wmma(layer.up_fmt,d.n_embd,d.ffn,false);
+                let mut ffn_already_packed = false;
                 if let Some(v)=gemm.filter(|v| v.parts&FFN_GEMM!=0 && v.supports(layer.gate_fmt) && v.supports(layer.up_fmt)) {
                     v.project(hip,s,stream,m,layer.gate_exps,layer.gate_fmt,s.xq8.ptr(),tmp,d.n_embd,d.ffn,null,0)?;
                     mark!("ffn_gate");
@@ -1344,6 +1705,35 @@ impl Qwen35Engine {
                         launch!(hip,f[1],(d.ffn.div_ceil(4) as u32,mi.div_ceil(t),1),(128,1,1),0,stream;
                             layer.gate_exps,layer.up_exps,s.xq8.ptr(),tmp,ne,d.ffn as i32,null,0i32,mi as i32)?;
                         mark!("ffn_fused");
+                    } else if let Some(u32k) = k.dense_u32.as_ref().filter(|_| m == 1 && d.n_embd % 256 == 0
+                        && k.dense_gemv[1].is_some()
+                        && matches!(layer.gate_fmt, 12 | 13) && matches!(layer.up_fmt, 12 | 13)) {
+                        if d.ffn % 32 == 0 && (d.ffn / 32) % 96 == 0 {
+                            launch!(hip, u32k.k_ffn_gu_pack, ((d.ffn / 32) as u32, 1, 1), (256, 1, 1), 0, stream;
+                                layer.gate_exps, layer.gate_fmt, layer.up_exps, layer.up_fmt,
+                                s.xq8.ptr(), s.inter_q8.ptr(), ne, d.ffn as i32)?;
+                            ffn_already_packed = true;
+                        } else {
+                            launch!(hip, u32k.k_ffn_gu, (d.ffn.div_ceil(4) as u32, 1, 1), (128, 1, 1), 0, stream;
+                                layer.gate_exps, layer.gate_fmt, layer.up_exps, layer.up_fmt,
+                                s.xq8.ptr(), tmp, ne, d.ffn as i32)?;
+                        }
+                        mark!("ffn_fused");
+                    } else if let Some(u32k) = k.dense_u32.as_ref().filter(|_| m == 1 && d.n_embd % 256 == 0
+                        && k.dense_ordered.is_some_and(|(_, mask)|
+                            (mask & (1u32 << layer.gate_fmt) != 0) && (mask & (1u32 << layer.up_fmt) != 0))
+                        && matches!(layer.gate_fmt, 11 | 20 | 23) && matches!(layer.up_fmt, 11 | 20 | 23)) {
+                        if d.ffn % 32 == 0 && (d.ffn / 32) % 96 == 0 {
+                            launch!(hip, u32k.ordered_ffn_gu_pack, ((d.ffn / 32) as u32, 1, 1), (256, 1, 1), 0, stream;
+                                layer.gate_exps, layer.gate_fmt, layer.up_exps, layer.up_fmt,
+                                s.xq8.ptr(), s.inter_q8.ptr(), ne, d.ffn as i32)?;
+                            ffn_already_packed = true;
+                        } else {
+                            launch!(hip, u32k.ordered_ffn_gu, (d.ffn.div_ceil(4) as u32, 1, 1), (128, 1, 1), 0, stream;
+                                layer.gate_exps, layer.gate_fmt, layer.up_exps, layer.up_fmt,
+                                s.xq8.ptr(), tmp, ne, d.ffn as i32)?;
+                        }
+                        mark!("ffn_fused");
                     } else {
                         for (w,fmt,op,label) in [(layer.gate_exps,layer.gate_fmt,0i32,"ffn_gate"),
                                                   (layer.up_exps,layer.up_fmt,2i32,"ffn_up")] {
@@ -1361,8 +1751,10 @@ impl Qwen35Engine {
                         }
                     }
                 }
-                launch!(hip,pack,(d.ffn.div_ceil(1024) as u32,mi,1),(256,1,1),0,stream;
-                    tmp,s.inter_q8.ptr(),d.ffn as i32)?;
+                if !ffn_already_packed {
+                    launch!(hip,pack,(d.ffn.div_ceil(1024) as u32,mi,1),(256,1,1),0,stream;
+                        tmp,s.inter_q8.ptr(),d.ffn as i32)?;
+                }
                 mark!("ffn_pack");
                 if let Some(v)=gemm.filter(|v| v.parts&FFN_GEMM!=0 && v.supports(layer.down_fmt)) {
                     v.project(hip,s,stream,m,layer.down_exps,layer.down_fmt,s.inter_q8.ptr(),s.hidden.ptr(),d.ffn,d.n_embd,s.hidden_attn.ptr(),0)?;
@@ -1386,10 +1778,17 @@ impl Qwen35Engine {
                 dump(index,"l_out",&s.hidden,d.n_embd)?;
                 continue;
             }
-            launch!(hip, k.moe_router_scores, ((d.n_expert + 1).div_ceil(4) as u32, mi, 1), (128, 1, 1), 0, stream;
-                layer.router, layer.sh_gate_inp, s.xnorm.ptr(), s.scores_moe.ptr(), ne, d.n_expert as i32)?;
-            launch!(hip, k.moe_top8_select, (mi, 1, 1), (256, 1, 1), 0, stream;
-                s.scores_moe.ptr(), s.top_ids.ptr(), s.top_w.ptr(), 1.0f32)?;
+            if let Some(mf) = k.moe_fast.as_ref().filter(|_| m == 1) {
+                launch!(hip, mf.moe_router_scores_w1, ((d.n_expert + 1) as u32, 1, 1), (32, 1, 1), 0, stream;
+                    layer.router, layer.sh_gate_inp, s.xnorm.ptr(), s.scores_moe.ptr(), ne, d.n_expert as i32)?;
+                launch!(hip, mf.moe_top8_select_w1, (1, 1, 1), (256, 1, 1), 0, stream;
+                    s.scores_moe.ptr(), s.top_ids.ptr(), s.top_w.ptr(), 1.0f32)?;
+            } else {
+                launch!(hip, k.moe_router_scores, ((d.n_expert + 1).div_ceil(4) as u32, mi, 1), (128, 1, 1), 0, stream;
+                    layer.router, layer.sh_gate_inp, s.xnorm.ptr(), s.scores_moe.ptr(), ne, d.n_expert as i32)?;
+                launch!(hip, k.moe_top8_select, (mi, 1, 1), (256, 1, 1), 0, stream;
+                    s.scores_moe.ptr(), s.top_ids.ptr(), s.top_w.ptr(), 1.0f32)?;
+            }
             dump(index, "moe_input", &s.xnorm, d.n_embd)?;
             if packs {
                 dump(index, "moe_in_q8", &s.xq8, lds_embd as usize / 4)?;
@@ -1422,6 +1821,10 @@ impl Qwen35Engine {
                     launch!(hip, gate, ((d.ffn / 32) as u32, (d.top_k + 1) as u32, mi), (256, 1, 1), 2 * lds_embd, stream;
                         layer.gate_exps, layer.gate_fmt, layer.up_exps, layer.up_fmt, layer.gate_sh, layer.up_sh,
                         s.xq8.ptr(), s.top_ids.ptr(), s.inter_q8.ptr(), ne, d.ffn as i32, s.split_acc.ptr(), d.top_k as i32)?;
+                } else if let Some(mf) = k.moe_fast.as_ref().filter(|_| m == 1) {
+                    launch!(hip, mf.moe_gate_up_silu_pack_w1, ((d.ffn / 32) as u32, (d.top_k + 1) as u32, 1), (256, 1, 1), lds_embd, stream;
+                        layer.gate_exps, layer.gate_fmt, layer.up_exps, layer.up_fmt, layer.gate_sh, layer.up_sh,
+                        s.xq8.ptr(), s.top_ids.ptr(), s.inter_q8.ptr(), ne, d.ffn as i32)?;
                 } else {
                     launch!(hip, k.moe_gate_up_silu_pack, ((d.ffn / 32) as u32, (d.top_k + 1) as u32, mi), (256, 1, 1), lds_embd, stream;
                         layer.gate_exps, layer.gate_fmt, layer.up_exps, layer.up_fmt, layer.gate_sh, layer.up_sh,
@@ -1443,6 +1846,11 @@ impl Qwen35Engine {
                     launch!(hip, fold, (blocks, mi, 1), (256, 1, 1), 0, stream;
                         layer.down_sh, s.inter_q8.ptr(), tmp, s.top_w.ptr(),
                         s.hidden_attn.ptr(), s.hidden.ptr(), ne, d.ffn as i32, d.top_k as i32)?;
+                } else if let Some(mf) = k.moe_fast.as_ref().filter(|_| m == 1) {
+                    launch!(hip, mf.moe_down_accum_add_w1, (d.n_embd.div_ceil(8) as u32, 1, 1), (64, 1, 1),
+                        ((d.top_k + 1) * d.ffn / 32 * Q8_BLOCK_BYTES) as u32, stream;
+                        layer.down_exps, layer.down_fmt, layer.down_sh, s.inter_q8.ptr(), s.top_ids.ptr(), s.top_w.ptr(),
+                        s.hidden_attn.ptr(), s.hidden.ptr(), ne, d.ffn as i32)?;
                 } else {
                     launch!(hip, k.moe_down_accum_add, ((d.n_embd / 16) as u32, mi, 1), (128, 1, 1),
                         ((d.top_k + 1) * d.ffn / 32 * Q8_BLOCK_BYTES) as u32, stream;
@@ -1466,9 +1874,19 @@ impl Qwen35Engine {
             }
             let groups = d.vocab.div_ceil(16) as u32;
             mark!("head_norm");
-            launch!(hip, k.vocab_proj, (groups, 1, 1), (128, 1, 1), lds_embd.max(128), stream;
-                self.output, self.output_fmt, s.final_q8.ptr(), s.logits.ptr(), s.groups.ptr(),
-                d.vocab as i32, ne)?;
+            if let Some(mf) = k.moe_fast.as_ref() {
+                launch!(hip, mf.vocab_proj_w1, (groups, 1, 1), (128, 1, 1), lds_embd, stream;
+                    self.output, self.output_fmt, s.final_q8.ptr(), s.logits.ptr(), s.groups.ptr(),
+                    d.vocab as i32, ne)?;
+            } else if let Some(u32k) = k.dense_u32.as_ref().filter(|_| self.output_fmt == 14 && d.n_embd % 256 == 0) {
+                launch!(hip, u32k.vocab_q6, (groups, 1, 1), (128, 1, 1), lds_embd, stream;
+                    self.output, self.output_fmt, s.final_q8.ptr(), s.logits.ptr(), s.groups.ptr(),
+                    d.vocab as i32, ne)?;
+            } else {
+                launch!(hip, k.vocab_proj, (groups, 1, 1), (128, 1, 1), lds_embd.max(128), stream;
+                    self.output, self.output_fmt, s.final_q8.ptr(), s.logits.ptr(), s.groups.ptr(),
+                    d.vocab as i32, ne)?;
+            }
             mark!("vocab");
             if sample && self.ctrl_host.get().sample.top_p==1. {
                 self.full_sample(stream)?;
@@ -1600,6 +2018,28 @@ impl Qwen35Engine {
             sampler.gpu_sample_params()
         };
         self.ctrl_host.set(DecodeControl { token_id: token as i32, pos: pos as i32, sample });
+        if std::env::var("QWEN35_DECODE_EVENTS").as_deref() == Ok("1") {
+            let st = self.active.take().ok_or("no active state")?;
+            let id_bytes = (token as i32).to_le_bytes();
+            self.hip.copy_h2d_sync(self.scratch.tokens.ptr(), &id_bytes)?;
+            self.hip.copy_h2d_async(self.scratch.ctrl.ptr(), self.ctrl_host.ptr(), 32)?;
+            let res = self.record_forward(
+                &st,
+                self.hip.stream,
+                1,
+                self.scratch.tokens.ptr(),
+                self.scratch.ctrl.offset(4),
+                Some(sampler.qwen_gpu()),
+                None,
+                self.draft.as_ref().map(|df| (df, false)),
+                None,
+            );
+            self.active = Some(st);
+            res?;
+            if let Some(df) = &self.draft { df.inject(&self.hip, pos, 1)?; }
+            let id = self.read_out_id()?;
+            return self.finish_pick(id, sampler, sample.u);
+        }
         self.ensure_graph(sampler.qwen_gpu())?;
         self.hip.copy_h2d_async(self.scratch.ctrl.ptr(), self.ctrl_host.ptr(), 32)?;
         let g = if sampler.qwen_gpu() && sample.top_p==1. { self.graph_full.as_ref() } else if sampler.qwen_gpu() { self.graph_sample.as_ref() } else { self.graph_greedy.as_ref() };
@@ -1656,24 +2096,259 @@ impl Qwen35Engine {
         Ok(Snapshot { conv, ssm, len, ring:self.save_ring(len)? })
     }
 
-    fn restore_snapshot_into_parked(&self, snap: &Snapshot, prompt: &[usize]) -> Result<ParkedState> {
-        let active = self.active.as_ref().ok_or("no active state")?;
-        self.hip.sync()?;
-        let mut conv = vec![0u8; active.recurrent_bytes[0]];
-        let mut ssm = vec![0u8; active.recurrent_bytes[1]];
-        self.hip.copy_d2h_sync(&mut conv, snap.conv.ptr())?;
-        self.hip.copy_d2h_sync(&mut ssm, snap.ssm.ptr())?;
-        let used = active.kv_used_bytes(&self.d, snap.len);
-        let mut kv = vec![0u8; used * active.n_attn * 2];
-        for l in 0..active.n_attn {
-            let off = l * active.kv_layer_bytes;
-            self.hip.copy_d2h_sync(&mut kv[(2 * l) * used..(2 * l + 1) * used], active.k_cache.offset(off))?;
-            self.hip.copy_d2h_sync(&mut kv[(2 * l + 1) * used..(2 * l + 2) * used], active.v_cache.offset(off))?;
-        }
-        Ok(ParkedState { conv, ssm, kv, tokens: prompt[..snap.len].to_vec() })
+    fn used_pinned_bytes(&self) -> usize {
+        self.parked
+            .iter()
+            .filter(|e| e.parked.is_pinned())
+            .map(|e| e.parked.bytes())
+            .sum()
     }
 
-    /// Choose the state to continue from: active (exact prefix) or a parked entry, else reset.
+    fn reserve_pinned_budget(&mut self, incoming_bytes: usize) -> bool {
+        self.reserve_pinned_budget_with_reserved(incoming_bytes, 0)
+    }
+
+    fn reserve_pinned_budget_with_reserved(&mut self, incoming_bytes: usize, extra_reserved: usize) -> bool {
+        if self.pinned_budget_bytes == 0
+            || incoming_bytes == 0
+            || incoming_bytes.saturating_add(extra_reserved) > self.pinned_budget_bytes
+        {
+            return false;
+        }
+        while self.used_pinned_bytes().saturating_add(extra_reserved).saturating_add(incoming_bytes)
+            > self.pinned_budget_bytes
+        {
+            let Some((lru_idx, _)) = self
+                .parked
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.parked.is_pinned())
+                .min_by_key(|(_, e)| e.last_used)
+            else {
+                break;
+            };
+            self.parked[lru_idx].parked.storage.demote_to_pageable();
+        }
+        self.used_pinned_bytes().saturating_add(extra_reserved).saturating_add(incoming_bytes)
+            <= self.pinned_budget_bytes
+    }
+
+    fn enforce_pinned_budget(&mut self) {
+        while self.used_pinned_bytes() > self.pinned_budget_bytes {
+            let Some((lru_idx, _)) = self
+                .parked
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.parked.is_pinned())
+                .min_by_key(|(_, e)| e.last_used)
+            else {
+                break;
+            };
+            self.parked[lru_idx].parked.storage.demote_to_pageable();
+        }
+    }
+
+    fn restore_snapshot_into_parked(&self, snap: &Snapshot, prompt: &[usize], try_pinned: bool) -> Result<ParkedState> {
+        let active = self.active.as_ref().ok_or("no active state")?;
+        self.hip.sync()?;
+        let conv_len = active.recurrent_bytes[0];
+        let ssm_len = active.recurrent_bytes[1];
+        let used = active.kv_used_bytes(&self.d, snap.len);
+        let kv_len = used * active.n_attn * 2;
+        let total = conv_len + ssm_len + kv_len;
+
+        let pinned_opt = if try_pinned && total > 0 && QwenHip::pinned_kv_enabled() {
+            self.hip.pinned_bytes(total).ok()
+        } else {
+            None
+        };
+
+        let storage = if let Some(mut pb) = pinned_opt {
+            let base = pb.as_mut_ptr().cast::<u8>();
+            let mut ops: Vec<(*mut c_void, *const c_void, usize)> = Vec::with_capacity(2 + active.n_attn * 2);
+            let mut off = 0usize;
+            if conv_len > 0 {
+                ops.push((unsafe { base.add(off).cast() }, snap.conv.ptr().cast_const(), conv_len));
+                off += conv_len;
+            }
+            if ssm_len > 0 {
+                ops.push((unsafe { base.add(off).cast() }, snap.ssm.ptr().cast_const(), ssm_len));
+                off += ssm_len;
+            }
+            if used > 0 {
+                for l in 0..active.n_attn {
+                    let dev_off = l * active.kv_layer_bytes;
+                    ops.push((unsafe { base.add(off).cast() }, active.k_cache.offset(dev_off).cast_const(), used));
+                    off += used;
+                    ops.push((unsafe { base.add(off).cast() }, active.v_cache.offset(dev_off).cast_const(), used));
+                    off += used;
+                }
+            }
+            self.hip.copy_d2h_pinned_direct(&ops)?;
+            Q35Storage::Pinned { buf: pb, len: total }
+        } else {
+            let mut slab = vec![0u8; total];
+            let mut ops: Vec<(*mut c_void, &mut [u8])> = Vec::with_capacity(2 + active.n_attn * 2);
+            let (c_slice, rest) = slab.split_at_mut(conv_len);
+            let (s_slice, mut kv_rem) = rest.split_at_mut(ssm_len);
+            if !c_slice.is_empty() {
+                ops.push((snap.conv.ptr(), c_slice));
+            }
+            if !s_slice.is_empty() {
+                ops.push((snap.ssm.ptr(), s_slice));
+            }
+            if used > 0 {
+                for l in 0..active.n_attn {
+                    let dev_off = l * active.kv_layer_bytes;
+                    let (k_slice, r1) = kv_rem.split_at_mut(used);
+                    let (v_slice, r2) = r1.split_at_mut(used);
+                    ops.push((active.k_cache.offset(dev_off), k_slice));
+                    ops.push((active.v_cache.offset(dev_off), v_slice));
+                    kv_rem = r2;
+                }
+            }
+            let avg_bytes = total / ops.len().max(1);
+            if avg_bytes >= 2 * 1024 * 1024 {
+                for (src, dst) in ops.iter_mut() {
+                    if !dst.is_empty() {
+                        self.hip.copy_d2h_sync(dst, *src)?;
+                    }
+                }
+            } else {
+                self.hip.copy_d2h_batched(&mut ops)?;
+            }
+            Q35Storage::Pageable(slab)
+        };
+        Ok(ParkedState { storage, conv_len, ssm_len, kv_len, tokens: prompt[..snap.len].to_vec() })
+    }
+
+    fn encode_q35_disk(parked: &ParkedState, ring: &[u8]) -> crate::kv_disk_cache::DiskKvEntry {
+        let mut live_mutable = Vec::with_capacity(8 + parked.conv_len + parked.ssm_len);
+        live_mutable.extend_from_slice(&(parked.conv_len as u32).to_le_bytes());
+        live_mutable.extend_from_slice(&(parked.ssm_len as u32).to_le_bytes());
+        live_mutable.extend_from_slice(parked.conv_slice());
+        live_mutable.extend_from_slice(parked.ssm_slice());
+        let tokens: Vec<u32> = parked.tokens.iter().map(|&t| t as u32).collect();
+        let live_dflash = if ring.is_empty() {
+            None
+        } else {
+            Some((ring.to_vec(), parked.tokens.len()))
+        };
+        crate::kv_disk_cache::DiskKvEntry {
+            tokens,
+            checkpoint: 0,
+            live_mutable,
+            checkpoint_mutable: None,
+            kv_slices: vec![parked.kv_slice().to_vec()],
+            live_dflash,
+        }
+    }
+
+    fn decode_q35_disk(
+        entry: crate::kv_disk_cache::DiskKvEntry,
+        expected_conv: usize,
+        expected_ssm: usize,
+        expected_kv: usize,
+        expected_draft: Option<(usize, usize)>,
+    ) -> Option<(ParkedState, Vec<u8>)> {
+        if entry.live_mutable.len() < 8 || entry.kv_slices.len() != 1 {
+            return None;
+        }
+        let conv_len = u32::from_le_bytes(entry.live_mutable[0..4].try_into().ok()?) as usize;
+        let ssm_len = u32::from_le_bytes(entry.live_mutable[4..8].try_into().ok()?) as usize;
+        if conv_len != expected_conv
+            || ssm_len != expected_ssm
+            || entry.live_mutable.len() != 8 + conv_len + ssm_len
+        {
+            return None;
+        }
+        let kv = entry.kv_slices.into_iter().next()?;
+        if kv.len() != expected_kv {
+            return None;
+        }
+        let ring = match (expected_draft, entry.live_dflash) {
+            (Some((exp_len, exp_bytes)), Some((r, saved_len))) => {
+                if exp_bytes == 0 || saved_len != exp_len || r.len() != exp_bytes {
+                    return None;
+                }
+                r
+            }
+            (Some(_), None) => return None,
+            (None, Some(_)) => return None,
+            (None, None) => Vec::new(),
+        };
+        let mut slab = Vec::with_capacity(conv_len + ssm_len + expected_kv);
+        slab.extend_from_slice(&entry.live_mutable[8..8 + conv_len + ssm_len]);
+        slab.extend_from_slice(&kv);
+        let tokens: Vec<usize> = entry.tokens.into_iter().map(|t| t as usize).collect();
+        Some((
+            ParkedState {
+                storage: Q35Storage::Pageable(slab),
+                conv_len,
+                ssm_len,
+                kv_len: expected_kv,
+                tokens,
+            },
+            ring,
+        ))
+    }
+
+    fn persist_parked_to_disk(&self, parked: &ParkedState, ring: &[u8]) {
+        let Some(disk) = &self.disk else { return };
+        if parked.tokens.len() < disk.min_tokens() {
+            return;
+        }
+        let t0 = Instant::now();
+        let entry = Self::encode_q35_disk(parked, ring);
+        let bytes = parked.bytes() + ring.len();
+        match disk.save(&entry) {
+            Ok(()) => eprintln!(
+                "Qwen35 disk KV saved: {} tokens ({:.1} MiB) in {:.1} ms",
+                parked.tokens.len(),
+                bytes as f64 / (1024.0 * 1024.0),
+                t0.elapsed().as_secs_f64() * 1000.0
+            ),
+            Err(e) => eprintln!("Qwen35 disk KV save skipped: {e}"),
+        }
+    }
+
+    pub(crate) fn maybe_persist_active(&mut self) {
+        let Some(disk) = &self.disk else { return };
+        let Some(st) = self.active.as_ref() else { return };
+        if st.mm_key != 0 {
+            return;
+        }
+        let n = st.tokens.len();
+        if n < disk.min_tokens() {
+            return;
+        }
+        let same_prefix = !self.last_disk_tokens.is_empty() && st.tokens.starts_with(&self.last_disk_tokens);
+        if same_prefix && n.saturating_sub(self.last_disk_tokens.len()) < disk.min_tokens() {
+            return;
+        }
+        match st.park(&self.hip, &self.d, false).and_then(|p| Ok((p, self.save_ring(n)?))) {
+            Ok((parked, ring)) => {
+                self.persist_parked_to_disk(&parked, &ring);
+                self.last_disk_tokens = parked.tokens;
+            }
+            Err(e) => eprintln!("Qwen35 disk KV persist skipped: {e}"),
+        }
+    }
+
+    pub(crate) fn flush_active_to_disk(&self) {
+        let Some(disk) = &self.disk else { return };
+        let Some(st) = self.active.as_ref() else { return };
+        if st.mm_key != 0 || st.tokens.len() < disk.min_tokens() {
+            return;
+        }
+        let n = st.tokens.len();
+        match st.park(&self.hip, &self.d, false).and_then(|p| Ok((p, self.save_ring(n)?))) {
+            Ok((parked, ring)) => self.persist_parked_to_disk(&parked, &ring),
+            Err(e) => eprintln!("Qwen35 disk KV flush skipped: {e}"),
+        }
+    }
+
+    /// Choose the state to continue from: active (exact prefix), parked RAM, or Tier-3 NVMe disk, else reset.
     /// Returns the number of reusable cached tokens.
     fn checkout(&mut self, prompt: &[usize]) -> Result<usize> {
         self.checkout_mm(prompt, 0)
@@ -1694,12 +2369,66 @@ impl Qwen35Engine {
             .filter(|(_, e)| e.mm_key == mm_key && usable(&e.tokens))
             .max_by_key(|(_, e)| e.tokens.len())
             .map(|(i, e)| (i, e.tokens.len()));
+        let ram_or_active_best = active_len.max(parked_best.map_or(0, |p| p.1));
+
+        // Check Tier-3 NVMe disk cache only if text-only (mm_key == 0) and it beats GPU+RAM.
+        if mm_key == 0 {
+            if let Some(disk) = &self.disk {
+                let t0 = Instant::now();
+                let disk_hit = disk.load_best(|toks, _, _| {
+                    let u = toks.len();
+                    if u > ram_or_active_best
+                        && u < prompt.len()
+                        && toks.iter().zip(prompt).all(|(&a, &b)| a as usize == b)
+                    {
+                        Some((u, false))
+                    } else {
+                        None
+                    }
+                });
+                if let Some((entry, d_len, _)) = disk_hit {
+                    let expected = self.active.as_ref().map(|st| {
+                        (
+                            st.recurrent_bytes[0],
+                            st.recurrent_bytes[1],
+                            st.kv_used_bytes(&self.d, d_len) * st.n_attn * 2,
+                        )
+                    });
+                    let expected_draft = self.draft.as_ref().map(|df| (d_len, df.expected_ring_bytes(d_len)));
+                    if let Some((ec, es, ekv)) = expected {
+                        if let Some((parked, ring)) = Self::decode_q35_disk(entry, ec, es, ekv, expected_draft) {
+                            self.park_active()?;
+                            let st = self.active.as_mut().ok_or("no active state")?;
+                            st.tokens.clear();
+                            st.mm_key = 0;
+                            st.unpark(&self.hip, &self.d, &parked)?;
+                            st.mm_key = 0;
+                            if let Some(df) = &self.draft {
+                                df.restore_ring(&self.hip, d_len, &ring)?;
+                            }
+                            self.last_disk_tokens = parked.tokens;
+                            eprintln!(
+                                "Qwen35 disk KV hit: restored {d_len} tokens in {:.1} ms",
+                                t0.elapsed().as_secs_f64() * 1000.0
+                            );
+                            return Ok(d_len);
+                        }
+                    }
+                }
+            }
+        }
+
         if active_len > 0 && active_len >= parked_best.map_or(0, |p| p.1) {
             return Ok(active_len);
         }
-        // Parking can evict or shift any index. Reserve the exact match first.
+        // Parking can evict or shift any index. Reserve the exact match first,
+        // and count its pinned slab against the pinned budget while parking active.
         let selected = parked_best.map(|(idx, _)| self.parked.remove(idx));
-        self.park_active()?;
+        let selected_pinned = selected
+            .as_ref()
+            .filter(|e| e.parked.is_pinned())
+            .map_or(0, |e| e.parked.bytes());
+        self.park_active_with_reserved(selected_pinned)?;
         let st = self.active.as_mut().ok_or("no active state")?;
         // A failed transfer must never leave a reusable token tag.
         st.tokens.clear();
@@ -1716,6 +2445,7 @@ impl Qwen35Engine {
             entry.last_used = self.clock;
             self.parked.push(entry);
             self.trim_parked();
+            self.enforce_pinned_budget();
             return Ok(len);
         }
         st.reset(&self.hip)?;
@@ -1723,23 +2453,46 @@ impl Qwen35Engine {
     }
 
     fn park_active(&mut self) -> Result<()> {
-        let Some(st) = self.active.as_ref() else { return Ok(()) };
-        if self.max_slots <= 1 || st.tokens.is_empty() {
+        self.park_active_with_reserved(0)
+    }
+
+    fn park_active_with_reserved(&mut self, extra_reserved: usize) -> Result<()> {
+        let (want_disk, needed, n_tokens, already_parked, mm_key) = {
+            let Some(st) = self.active.as_ref() else { return Ok(()) };
+            let want_disk = st.mm_key == 0
+                && self.disk.as_ref().is_some_and(|d| st.tokens.len() >= d.min_tokens());
+            if (self.max_slots <= 1 && !want_disk) || st.tokens.is_empty() {
+                return Ok(());
+            }
+            let already = self.parked.iter().any(|e| e.mm_key == st.mm_key && e.tokens == st.tokens);
+            let used = st.kv_used_bytes(&self.d, st.tokens.len());
+            let needed = st.recurrent_bytes[0] + st.recurrent_bytes[1] + used * st.n_attn * 2;
+            (want_disk, needed, st.tokens.len(), already, st.mm_key)
+        };
+        if already_parked {
             return Ok(());
         }
-        if self.parked.iter().any(|e| e.mm_key == st.mm_key && e.tokens == st.tokens) {
-            return Ok(());
+        let try_pinned = self.max_slots > 1 && self.reserve_pinned_budget_with_reserved(needed, extra_reserved);
+        let parked = {
+            let st = self.active.as_ref().unwrap();
+            st.park(&self.hip, &self.d, try_pinned)?
+        };
+        let ring = self.save_ring(n_tokens)?;
+        if want_disk {
+            self.persist_parked_to_disk(&parked, &ring);
         }
-        let parked = st.park(&self.hip, &self.d)?;
-        self.parked.push(CacheEntry {
-            ring:self.save_ring(st.tokens.len())?,
-            tokens: parked.tokens.clone(),
-            mm_key: st.mm_key,
-            parked,
-            hits: 1,
-            last_used: self.clock,
-        });
-        self.trim_parked();
+        if self.max_slots > 1 {
+            self.parked.push(CacheEntry {
+                ring,
+                tokens: parked.tokens.clone(),
+                mm_key,
+                parked,
+                hits: 1,
+                last_used: self.clock,
+            });
+            self.trim_parked();
+            self.enforce_pinned_budget();
+        }
         Ok(())
     }
 
@@ -1756,6 +2509,7 @@ impl Qwen35Engine {
                 .unwrap();
             self.parked.remove(victim);
         }
+        self.enforce_pinned_budget();
     }
 
     /// Full chat generation with prompt-cache reuse.
@@ -1882,20 +2636,31 @@ impl Qwen35Engine {
             return Ok(None);
         }
 
-        // Keep the pre-think snapshot as an extra parked slot so Turn 2 hits it.
+        // Keep the pre-think snapshot as an extra parked slot so Turn 2 hits it,
+        // and persist it to Tier-3 NVMe disk if long enough so Turn 2 survives server restarts!
         if let Some(snap) = snap {
-            if self.max_slots > 1 {
-                let parked = self.restore_snapshot_into_parked(&snap, prompt)?;
-                self.parked.retain(|e| !(e.mm_key == 0 && e.tokens == parked.tokens));
-                self.parked.push(CacheEntry {
-                    ring:snap.ring,
-                    tokens: parked.tokens.clone(),
-                    mm_key: 0,
-                    parked,
-                    hits: 2,
-                    last_used: self.clock,
+            let want_disk = self.disk.as_ref().is_some_and(|d| snap.len >= d.min_tokens());
+            if self.max_slots > 1 || want_disk {
+                let needed = self.active.as_ref().map_or(0, |a| {
+                    a.recurrent_bytes[0] + a.recurrent_bytes[1] + a.kv_used_bytes(&self.d, snap.len) * a.n_attn * 2
                 });
-                self.trim_parked();
+                let try_pinned = self.max_slots > 1 && self.reserve_pinned_budget(needed);
+                let parked = self.restore_snapshot_into_parked(&snap, prompt, try_pinned)?;
+                if want_disk {
+                    self.persist_parked_to_disk(&parked, &snap.ring);
+                }
+                if self.max_slots > 1 {
+                    self.parked.retain(|e| !(e.mm_key == 0 && e.tokens == parked.tokens));
+                    self.parked.push(CacheEntry {
+                        ring: snap.ring,
+                        tokens: parked.tokens.clone(),
+                        mm_key: 0,
+                        parked,
+                        hits: 2,
+                        last_used: self.clock,
+                    });
+                    self.trim_parked();
+                }
             }
         }
         Ok(finish)
@@ -2109,7 +2874,11 @@ impl Qwen35Engine {
         }
         if let Some(snap) = snap {
             if self.max_slots > 1 {
-                let parked = self.restore_snapshot_into_parked(&snap, prompt)?;
+                let needed = self.active.as_ref().map_or(0, |a| {
+                    a.recurrent_bytes[0] + a.recurrent_bytes[1] + a.kv_used_bytes(&self.d, snap.len) * a.n_attn * 2
+                });
+                let try_pinned = self.reserve_pinned_budget(needed);
+                let parked = self.restore_snapshot_into_parked(&snap, prompt, try_pinned)?;
                 self.parked.retain(|e| !(e.mm_key == mm_key && e.tokens == parked.tokens));
                 self.parked.push(CacheEntry {
                     ring: snap.ring,
@@ -2251,4 +3020,45 @@ fn dense_wmma_dispatch() {
     }
     assert!(!wmma_eligible(64,128,64,false,64));
     assert!(!wmma_eligible(64,5120,15,false,64));
+}
+
+#[cfg(test)]
+#[test]
+fn q35_disk_kv_roundtrip_and_size_guards() {
+    let mut slab = Vec::new();
+    slab.extend_from_slice(&[1, 2, 3, 4]);
+    slab.extend_from_slice(&[10, 20, 30, 40, 50, 60]);
+    slab.extend_from_slice(&[7u8; 32]);
+    let parked = ParkedState {
+        storage: Q35Storage::MockPinned(slab),
+        conv_len: 4,
+        ssm_len: 6,
+        kv_len: 32,
+        tokens: vec![100, 200, 300],
+    };
+    assert!(parked.is_pinned());
+    let ring = vec![9u8; 16];
+    let entry = Qwen35Engine::encode_q35_disk(&parked, &ring);
+    let (dec, dec_ring) = Qwen35Engine::decode_q35_disk(entry, 4, 6, 32, Some((3, 16))).unwrap();
+    assert_eq!(dec.conv_slice(), parked.conv_slice());
+    assert_eq!(dec.ssm_slice(), parked.ssm_slice());
+    assert_eq!(dec.kv_slice(), parked.kv_slice());
+    assert_eq!(dec.tokens, parked.tokens);
+    assert_eq!(dec_ring, ring);
+    // Size and DFlash ring mismatches must be rejected cleanly before GPU restore.
+    assert!(Qwen35Engine::decode_q35_disk(Qwen35Engine::encode_q35_disk(&parked, &ring), 8, 6, 32, Some((3, 16))).is_none());
+    assert!(Qwen35Engine::decode_q35_disk(Qwen35Engine::encode_q35_disk(&parked, &ring), 4, 8, 32, Some((3, 16))).is_none());
+    assert!(Qwen35Engine::decode_q35_disk(Qwen35Engine::encode_q35_disk(&parked, &ring), 4, 6, 64, Some((3, 16))).is_none());
+    assert!(Qwen35Engine::decode_q35_disk(Qwen35Engine::encode_q35_disk(&parked, &ring), 4, 6, 32, Some((4, 16))).is_none());
+    assert!(Qwen35Engine::decode_q35_disk(Qwen35Engine::encode_q35_disk(&parked, &ring), 4, 6, 32, Some((3, 32))).is_none());
+    assert!(Qwen35Engine::decode_q35_disk(Qwen35Engine::encode_q35_disk(&parked, &ring), 4, 6, 32, None).is_none());
+    // Empty draft ring roundtrip + rejection when draft is active + pinned demotion.
+    let entry_no_ring = Qwen35Engine::encode_q35_disk(&parked, &[]);
+    assert!(Qwen35Engine::decode_q35_disk(Qwen35Engine::encode_q35_disk(&parked, &[]), 4, 6, 32, Some((3, 16))).is_none());
+    let (_, empty_ring) = Qwen35Engine::decode_q35_disk(entry_no_ring, 4, 6, 32, None).unwrap();
+    assert!(empty_ring.is_empty());
+    let mut demotable = parked;
+    demotable.storage.demote_to_pageable();
+    assert!(!demotable.is_pinned());
+    assert_eq!(demotable.conv_slice(), &[1, 2, 3, 4]);
 }

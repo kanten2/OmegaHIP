@@ -466,9 +466,13 @@ pub(crate) struct ToolNameState {
 
 impl ToolNameState {
     pub(crate) fn new(names: &[String]) -> Self {
+        Self::with_suffix(names, ">\n")
+    }
+
+    pub(crate) fn with_suffix(names: &[String], suffix: &str) -> Self {
         let targets = names
             .iter()
-            .map(|n| format!("{n}>\n").into_bytes())
+            .map(|n| format!("{n}{suffix}").into_bytes())
             .collect();
         Self {
             targets,
@@ -525,6 +529,17 @@ impl TokenConstraint {
         Self {
             table,
             kind: ConstraintKind::ToolName(ToolNameState::new(names)),
+        }
+    }
+
+    pub(crate) fn tool_name_with_suffix(
+        table: Arc<PieceTable>,
+        names: &[String],
+        suffix: &str,
+    ) -> Self {
+        Self {
+            table,
+            kind: ConstraintKind::ToolName(ToolNameState::with_suffix(names, suffix)),
         }
     }
 
@@ -598,5 +613,18 @@ mod tests {
         st.advance(b"weather>\n");
         // Released after `>\n`: arbitrary parameter tokens are allowed.
         assert!(st.allows(b"<parameter=city>\nTokyo\n</parameter>", false));
+    }
+
+    #[test]
+    fn tool_name_constraint_with_json_quote_suffix_for_inkling() {
+        let mut st = ToolNameState::with_suffix(
+            &["get_omegahip_status".into(), "list_omegahip_models".into()],
+            "\"",
+        );
+        assert!(st.allows(b"get_", false));
+        assert!(st.allows(b"list_", false));
+        assert!(!st.allows(b"unload_", false));
+        st.advance(b"get_omegahip_status\"");
+        assert!(st.allows(b",\"args\":{}}", false));
     }
 }

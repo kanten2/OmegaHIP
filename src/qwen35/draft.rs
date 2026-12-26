@@ -130,6 +130,10 @@ impl Draft {
         Ok(bytes)
     }
 
+    pub(super) fn expected_ring_bytes(&self, len: usize) -> usize {
+        2 * self.layers * self.plane_bytes(len)
+    }
+
     pub(super) fn restore_ring(&self, hip:&QwenHip, len:usize, bytes:&[u8])->Result<()> {
         let n=self.plane_bytes(len);
         if n==0 || bytes.len()!=2*self.layers*n { return Err("invalid parked draft ring".into()) }

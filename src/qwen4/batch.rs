@@ -3,6 +3,10 @@
 //! path to keep the pre-generation checkpoint at exactly n-1.
 use super::*;
 
+const HEAD_GROUPS: i32 = 1024;
+#[cfg(feature="qwen4-logits-test")]
+const AUDIT_OFFSET: usize = 8 * HEAD_GROUPS as usize * 8;
+
 #[derive(Clone,Copy,Default,Debug,PartialEq,Eq)]
 struct B3Config {
     hc_tile:usize,
@@ -73,6 +77,7 @@ pub(super) struct Batch<'a> {
     gathered:DeviceBuffer,
     attention:DeviceBuffer,
     value_pairs:Option<DeviceBuffer>,
+    io_ids:Option<crate::qwen35::hip_ctx::PinnedBox<[u32; 8]>>,
     journal:Option<Journal<'a>>,
 }
 // The last row stays live. Earlier rows are saved directly by the
@@ -94,6 +99,8 @@ struct Journal<'a> {
     delta:Vec<(Saved<'a>,Saved<'a>)>,
     ple:DeviceBuffer,
     width:usize,
+    gdn_s0:bool,
+    gdn_descs:Option<DeviceBuffer>,
 }
 // No shared/routed experts, BF16 indexer, or MTP journal enter this path.
 struct Gemm {
@@ -515,12 +522,34 @@ impl<'a> Batch<'a>{
         Ok(Saved::Owned(hip.alloc(bytes)?))
     };
     let mut delta=Vec::new();
+    let mut desc_words: Vec<u64> = Vec::new();
     for l in layers {
         if let Mixer::Delta{history,state,..}=&l.mix{
-            delta.push((save(history.len())?,save(state.len())?));
+            let h_saved = save(history.len())?;
+            let s_saved = save(state.len())?;
+            desc_words.push(history.ptr() as usize as u64);
+            desc_words.push(h_saved.offset(0) as usize as u64);
+            desc_words.push(state.ptr() as usize as u64);
+            desc_words.push(s_saved.offset(0) as usize as u64);
+            delta.push((h_saved, s_saved));
         }
     }
-    Self::allocate(hip,x,64,stride,Some(Journal{fast,delta,ple:hip.alloc(pl.history.len())?,width}),false,false,false,false,decode_bw)
+    let gdn_s0 = phase20_flag(hip, "QWEN4_P20_GDN_JOURNAL")
+        && decode_bw != 0
+        && width >= 3
+        && x.kh <= x.vh
+        && x.vh % 4 == 0
+        && x.vd == 128
+        && !delta.is_empty();
+    let gdn_descs = if gdn_s0 {
+        let bytes: Vec<u8> = desc_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let buf = hip.alloc(bytes.len())?;
+        hip.copy_h2d_sync(buf.ptr(), &bytes)?;
+        Some(buf)
+    } else {
+        None
+    };
+    Self::allocate(hip,x,64,stride,Some(Journal{fast,delta,ple:hip.alloc(pl.history.len())?,width,gdn_s0,gdn_descs}),false,false,false,false,decode_bw)
  }
  fn allocate(hip:&'a QwenHip,x:&'a Dims,width:usize,stride:usize,journal:Option<Journal<'a>>,fast:bool,wave:bool,wide_auto:bool,xtx:bool,decode_bw:u8)->Result<Self>{
     let module=LoadedModule::from_image(&hip.api,if journal.is_some(){crate::hip_core::hip_images!("qwen4-mtp")}else{crate::hip_core::hip_images!("qwen4-batch")})?;
@@ -598,12 +627,21 @@ impl<'a> Batch<'a>{
                 funcs.insert(name,module.func(&CString::new(name)?)?);
             }
             for name in BW_MTP_SYMBOLS {
-                funcs.insert(name,module.func(&CString::new(name)?)?);
+                #[cfg(feature="qwen4-logits-test")]
+                let symbol = name.replace("q4_bw_q6_argmax_", "q4_audit_argmax_");
+                #[cfg(not(feature="qwen4-logits-test"))]
+                let symbol = name;
+                funcs.insert(name,module.func(&CString::new(symbol)?)?);
             }
         }
     }
     let stride=stride*width;
-    let arena=hip.alloc(23*stride)?;
+    let arena_bytes = 23 * stride;
+    #[cfg(feature="qwen4-logits-test")]
+    let arena_bytes = arena_bytes + if journal.is_some() {
+        AUDIT_OFFSET + 8 * 248_320 * 4
+    } else { 0 };
+    let arena=hip.alloc(arena_bytes)?;
     let [packed,normed,low,gates,mixed]=std::array::from_fn(|i|arena.offset(i*stride));
     let qsa_scores=if x.limit>65536 {Some(hip.alloc(width*(x.limit/POOL)*4)?)}else{None};
     let ops=Ops{hip,x,hc_fused:true,compact_sparse,qsa_scores,funcs,_module:module,packed,normed,low,gates,mixed};
@@ -617,7 +655,8 @@ impl<'a> Batch<'a>{
         ops.funcs.insert("q4_scores_wave",image.func(c"q4_scores_wave")?);
     }
     let trace_experts=journal.is_none() && std::env::var("QWEN4_EXPERT_TRACE").as_deref()==Ok("1");
-    let detail_profile=journal.is_none() && std::env::var("QWEN4_PROFILE").as_deref()==Ok("detail");
+    let detail_profile=(journal.is_none() && std::env::var("QWEN4_PROFILE").as_deref()==Ok("detail"))
+        || (journal.is_some() && std::env::var("QWEN4_DFLASH_PROF_DETAIL").as_deref()==Ok("1"));
     let gemm=if fast && width>128 && journal.is_none() {
         match std::env::var("QWEN4_GEMM_PREFILL").as_deref() {
             Ok(mode @ ("1"|"hc"|"delta"|"attn"|"hc+delta"|"hc+attn"|"delta+attn"))=>Some(Gemm::load(&mut ops,mode)?),
@@ -634,7 +673,11 @@ impl<'a> Batch<'a>{
             _ => 3u8,
         }
     } else { 0u8 };
-    Ok(Self{b3c:WideKernels::default(),full:0,decode_bw,dedup_moe,int8:None,moe_width:0,journal,value_pairs,score_wave,trace_experts,detail_profile,b3,gemm,tiles:std::env::var("QWEN4_PREFILL_TILES").as_deref()!=Ok("0"),ops,width,arena,stride,groups:hip.alloc((4*slots+2)*4)?,
+    let io_ids = optional_pinned(
+        journal.is_some() && phase20_flag(hip, "QWEN4_P20_PINNED_READ"),
+        "verify IDs", || hip.pinned([0u32; 8]),
+    );
+    Ok(Self{b3c:WideKernels::default(),full:0,decode_bw,dedup_moe,int8:None,moe_width:0,io_ids,journal,value_pairs,score_wave,trace_experts,detail_profile,b3,gemm,tiles:std::env::var("QWEN4_PREFILL_TILES").as_deref()!=Ok("0"),ops,width,arena,stride,groups:hip.alloc((4*slots+2)*4)?,
         paired:hip.alloc((2*slots+width)*x.d.max(x.ff)*4)?,
         gathered:hip.alloc((2*slots+width)*x.d.max(x.ff)/32*40)?,
         attention:hip.alloc((x.heads*attn_stride*width*4).max(min_attention))?})
@@ -722,15 +765,24 @@ impl<'a> Batch<'a>{
         Ok(())
     };
     let gemm=self.gemm.as_ref().filter(|_|m>=128);
+    let p20_q6_lds_m8 = phase20_flag(o.hip, "QWEN4_P20_Q6_LDS_M8");
+    let p20_router_fuse = phase20_flag(o.hip, "QWEN4_P20_ROUTER_FUSE");
+    let p20_down_fuse = phase20_flag(o.hip, "QWEN4_P20_DOWN_FUSE");
+    let p20_merge_fuse = phase20_flag(o.hip, "QWEN4_P20_MERGE_FUSE");
+    let p20_hc_up_wide = phase20_flag(o.hip, "QWEN4_P20_HC_UP_WIDE");
     let dense=|w:Matrix,out:Ptr,delta:bool|{
         if bw&BW_DENSE!=0 {
             if delta && (w.fmt,w.k,w.n)==(14,2048,12288) {
-                match m {
-                    2 => { go!(o,"q4_bw_q6_m2",(grid(w.n,4).0,1,1),128,0;w.w,packed,packed.wrapping_byte_add((w.k/32)*40),out,out.wrapping_byte_add(w.n*4),w.k,w.n); }
-                    3 => { go!(o,"q4_bw_q6_m3",(grid(w.n,4).0,1,1),128,0;w.w,packed,out,w.k,w.n); }
-                    4 => { go!(o,"q4_bw_q6_m4",(grid(w.n,4).0,1,1),128,0;w.w,packed,out,w.k,w.n); }
-                    8 => { go!(o,"q4_bw_q6_m8",(grid(w.n,4).0,1,1),128,0;w.w,packed,out,w.k,w.n); }
-                    _ => unreachable!(),
+                if m == 8 && p20_q6_lds_m8 && o.funcs.contains_key("q4_bw_q6_lds_m8") {
+                    go!(o,"q4_bw_q6_lds_m8",(384,1,1),128,0;w.w,packed,out,w.k as i32,w.n as i32);
+                } else {
+                    match m {
+                        2 => { go!(o,"q4_bw_q6_m2",(grid(w.n,4).0,1,1),128,0;w.w,packed,packed.wrapping_byte_add((w.k/32)*40),out,out.wrapping_byte_add(w.n*4),w.k,w.n); }
+                        3 => { go!(o,"q4_bw_q6_m3",(grid(w.n,4).0,1,1),128,0;w.w,packed,out,w.k,w.n); }
+                        4 => { go!(o,"q4_bw_q6_m4",(grid(w.n,4).0,1,1),128,0;w.w,packed,out,w.k,w.n); }
+                        8 => { go!(o,"q4_bw_q6_m8",(grid(w.n,4).0,1,1),128,0;w.w,packed,out,w.k,w.n); }
+                        _ => unreachable!(),
+                    }
                 }
                 return Ok(())
             } else if delta && (w.fmt,w.k,w.n)==(13,2048,12288) {
@@ -776,13 +828,15 @@ impl<'a> Batch<'a>{
         }else{matrix(w,packed,out)}
     };
     let detail=self.detail_profile;
-    let hc=|a:&Hc,events:&mut Option<PrefillEvents>,add:bool|->Result<()>{
-        if add{
-            go!(o,"hc_add_norm_pack",gz(x.h,1),d/4,d*4;state,branch,inject,a.norm,normed,packed,d,x.eps.to_bits());
-        }else{
-            go!(o,"hc_norm_pack",gz(x.h,1),d/4,d*4;state,a.norm,normed,packed,d,x.eps.to_bits());
+    let hc=|a:&Hc,events:&mut Option<PrefillEvents>,add:bool,skip_norm:bool|->Result<()>{
+        if !skip_norm {
+            if add{
+                go!(o,"hc_add_norm_pack",gz(x.h,1),d/4,d*4;state,branch,inject,a.norm,normed,packed,d,x.eps.to_bits());
+            }else{
+                go!(o,"hc_norm_pack",gz(x.h,1),d/4,d*4;state,a.norm,normed,packed,d,x.eps.to_bits());
+            }
+            if detail { if let Some(ev)=events.as_mut(){ev.mark("hc_norm_pack")?;} }
         }
-        if detail { if let Some(ev)=events.as_mut(){ev.mark("hc_norm_pack")?;} }
         let fast=gemm.is_some_and(|g|g.hc);
         if self.full&HC!=0 && m>=256 && (a.down.fmt,h,a.down.n)==(8,8192,260){
             if o.funcs.contains_key("i8_full64_q8_splitk") {
@@ -815,17 +869,34 @@ impl<'a> Batch<'a>{
         }
         if detail { if let Some(ev)=events.as_mut(){ev.mark("hc_down")?;} }
         if bw&BW_DENSE!=0 && matches!(m,2|3|4|8) && (x.r,x.h,h)==(256,4,8192)
-            && a.up.fmt==14 && std::env::var("QWEN4_HC_UP_FUSED").as_deref()!=Ok("0")
-            && o.funcs.contains_key("q4_bw_hc_up_mix_q6_m2") {
-            let kname=match m {
-                2=>"q4_bw_hc_up_mix_q6_m2",
-                3=>"q4_bw_hc_up_mix_q6_m3",
-                4=>"q4_bw_hc_up_mix_q6_m4",
-                _=>"q4_bw_hc_up_mix_q6_m8",
-            };
-            go!(o,kname,((d/32) as u32,1,1),256,0;a.up.w,low,normed,mixed,packed,d);
-            if detail { if let Some(ev)=events.as_mut(){ev.mark("hc_up_mix_pack")?;} }
-            return Ok(());
+            && std::env::var("QWEN4_HC_UP_FUSED").as_deref()!=Ok("0") {
+            if p20_hc_up_wide && a.up.fmt==14 && o.funcs.contains_key("q4_bw_hc_up_mix_q6_wide") {
+                go!(o,"q4_bw_hc_up_mix_q6_wide",((d/32) as u32,m as u32,1),256,0;a.up.w,low,normed,mixed,packed,d);
+                if detail { if let Some(ev)=events.as_mut(){ev.mark("hc_up_mix_pack")?;} }
+                return Ok(());
+            } else if a.up.fmt==14 && o.funcs.contains_key("q4_bw_hc_up_mix_q6_m2") {
+                let kname=match m {
+                    2=>"q4_bw_hc_up_mix_q6_m2",
+                    3=>"q4_bw_hc_up_mix_q6_m3",
+                    4=>"q4_bw_hc_up_mix_q6_m4",
+                    _=>"q4_bw_hc_up_mix_q6_m8",
+                };
+                go!(o,kname,((d/32) as u32,1,1),256,0;a.up.w,low,normed,mixed,packed,d);
+                if detail { if let Some(ev)=events.as_mut(){ev.mark("hc_up_mix_pack")?;} }
+                return Ok(());
+            } else if a.up.fmt==8
+                && std::env::var("QWEN4_HC_UP_Q8_FUSED").as_deref()==Ok("1")
+                && o.funcs.contains_key("q4_bw_hc_up_mix_q8_m8") {
+                let kname=match m {
+                    2=>"q4_bw_hc_up_mix_q8_m2",
+                    3=>"q4_bw_hc_up_mix_q8_m3",
+                    4=>"q4_bw_hc_up_mix_q8_m4",
+                    _=>"q4_bw_hc_up_mix_q8_m8",
+                };
+                go!(o,kname,((d/32) as u32,1,1),256,0;a.up.w,low,normed,mixed,packed,d);
+                if detail { if let Some(ev)=events.as_mut(){ev.mark("hc_up_mix_pack")?;} }
+                return Ok(());
+            }
         }
         go!(o,"qwen_pack_q8",gy(x.r,1024),256,0;low,packed,x.r);
         if detail { if let Some(ev)=events.as_mut(){ev.mark("hc_pack_low")?;} }
@@ -998,7 +1069,7 @@ impl<'a> Batch<'a>{
         Ok(())
     };
     if let Some(ev)=events.as_mut(){ev.mark("ple_upload_unpack")?;}
-    let tok=if graph{position.wrapping_byte_add(8)}else{
+    let tok=if graph{position.wrapping_byte_add(decode_graph::TOK_OFFSET)}else{
         o.hip.copy_h2d_sync(tok,&tokens.iter().flat_map(|t|t.to_le_bytes()).collect::<Vec<_>>())?;
         tok
     };
@@ -1017,6 +1088,7 @@ impl<'a> Batch<'a>{
     }
     macro_rules! stage {($s:expr)=>{if let Some(ev)=events.as_mut(){ev.mark($s)?;}}}
     stage!("tokens_embed");
+    let mut skip_attn_norm = false;
     for (idx,l) in layers.iter().enumerate(){
         if idx==pl.layer{
             if m>=64 && o.funcs.contains_key("ple_bf16_wmma") {
@@ -1038,7 +1110,8 @@ impl<'a> Batch<'a>{
             go!(o,if graph{"graph_ple_conv"}else{"batch_ple_conv"},grid(h,256),256,0;state,normed,gate,pl.conv,pl.history.ptr(),h,x.kern,x.dil,step.map_or(pos,|p|p as usize),m);
             stage!(if detail{"ple_gate_conv"}else{"ple"});
         }
-        hc(&l.attn,events,false)?;
+        hc(&l.attn,events,false,skip_attn_norm)?;
+        skip_attn_norm = false;
         if let Some(t)=tap { t.record_batch(o.hip,idx,mixed,m)?; }
         if let Some(dir)=audit.filter(|_|pos==0 && idx<4){
             audit_row(o.hip,dir,pos,idx,"low",low,m*x.r)?;
@@ -1063,7 +1136,10 @@ impl<'a> Batch<'a>{
                     let (hist,states)=&j.delta[delta_idx];
                     delta_idx+=1;
                     go!(o,"qwen_gdn_conv_silu_l2",grid(x.conv,128),128,0;qkv,*conv,history.ptr(),v,x.conv,2*x.kh*x.vd,m,x.eps.to_bits(),hist.offset(0));
-                    go!(o,"qwen_gdn_state_step",(x.vh as u32,8,1),128,0;v,controls.wrapping_byte_add(m*x.vh*4),controls,memory.ptr(),qn,x.conv,x.kh,x.vh,m,states.offset(0));
+                    if detail { stage!("delta_conv"); }
+                    let gdn_k = if j.gdn_s0 && o.funcs.contains_key("q4_gdn_state_step_s0") { "q4_gdn_state_step_s0" } else { "qwen_gdn_state_step" };
+                    go!(o,gdn_k,(x.vh as u32,8,1),128,0;v,controls.wrapping_byte_add(m*x.vh*4),controls,memory.ptr(),qn,x.conv,x.kh,x.vh,m,states.offset(0));
+                    if detail { stage!("delta_state"); }
                 }else{
                 if m>=16 && o.funcs.contains_key("q4_gdn_conv_parallel") {
                     go!(o,"q4_gdn_conv_parallel",(grid(x.conv,128).0,z,1),128,0;qkv,*conv,history.ptr(),v,x.conv,2*x.kh*x.vd,m,x.eps.to_bits());
@@ -1153,8 +1229,8 @@ impl<'a> Batch<'a>{
                     let v_k=if o.funcs.contains_key("qsa_gqa_values_wmma_v2"){"qsa_gqa_values_wmma_v2"}else{"qsa_gqa_values_wmma"};
                     go!(o,v_k,((x.hd/32) as u32,x.kv as u32,z),128,0;buf,gate,vc.ptr(),position,ids,packed,x.kv,x.hd);
                     stage!("value_reduce");
-                }else if o.compact_sparse && !graph {
-                    if m>=16 && x.heads==x.kv*8 && o.funcs.contains_key("qsa_gqa_scores_compact_v2") {
+                }else if o.compact_sparse {
+                    if !graph && m>=16 && x.heads==x.kv*8 && o.funcs.contains_key("qsa_gqa_scores_compact_v2") {
                         let parts=(pos+m).min(2051).div_ceil(32).min(16) as u32;
                         go!(o,"qsa_gqa_scores_compact_v2",(z,x.kv as u32,parts),128,0;qn,kc.ptr(),position,buf,ids,x.kv,x.hd,scale);
                         stage!("score_dot");
@@ -1164,7 +1240,7 @@ impl<'a> Batch<'a>{
                         go!(o,"qsa_gqa_values_compact_v2",(z,x.kv as u32,(x.hd/32) as u32),256,0;buf,gate,vc.ptr(),position,ids,packed,x.kv,x.hd);
                         stage!("value_reduce");
                     }else{
-                        let parts=(pos+m).min(2051).div_ceil(4).min(128) as u32;
+                        let parts=if graph { 128u32 } else { (pos+m).min(2051).div_ceil(4).min(128) as u32 };
                         go!(o,"qsa_gqa_scores_compact",(parts,heads/4,z),128,0;qn,kc.ptr(),position,buf,ids,x.kv,x.hd,scale);
                         stage!("score_dot");
                         stage!("score_mask");
@@ -1206,43 +1282,65 @@ impl<'a> Batch<'a>{
             }
         }
         if !fused{go!(o,"hc_add",(grid(d,256).0,x.h as u32,z),256,0;state,branch,inject,d);}
-        hc(&l.ffn,events,fused)?;
+        hc(&l.ffn,events,fused,false)?;
         if !detail { stage!("hc"); }
-        if m>=64 && o.funcs.contains_key("q4_router_wmma_bf16") {
-            go!(o,"q4_router_wmma_bf16",(grid(x.ne+1,32).0,grid(m,64).0,1),128,0;l.router,l.shared_router,mixed,scores,d,x.ne,m);
-        }else if b3.router_tile>0 && m>=b3.router_tile {
-            let name=if b3.router_tile==16{"q4_router_tile_16"}else{"q4_router_tile_8"};
-            go!(o,name,((x.ne+1) as u32,grid(m,b3.router_tile).0,1),256,0;l.router,l.shared_router,mixed,scores,d,x.ne,m);
-        }else if bw&BW_MOE!=0 && self.dedup_moe&1!=0 {
-            let kname=match m { 2=>"q4_bw_router_m2", 3=>"q4_bw_router_m3", 4=>"q4_bw_router_m4", _=>"q4_bw_router_m8" };
-            go!(o,kname,((x.ne+1) as u32,1,1),256,0;l.router,l.shared_router,mixed,scores,d,x.ne);
-        }else{
-            go!(o,"q4_router_rows",gz(x.ne+1,1),256,0;l.router,l.shared_router,mixed,scores,d,x.ne);
-        }
         let route=fused && verify_fast && bw&BW_SMALL==0 && (l.sg.fmt,l.su.fmt)==(8,8);
-        if route{
-            go!(o,"q4_route_shared",gz(1+2*x.ff/16,1),128,0;scores,ids,weights,x.ne,x.top,l.sg.w,l.su.w,packed,gate,up,d,x.ff);
-        }else{
-            go!(o,"q4_router_select",gz(1,1),32,0;scores,ids,weights,x.ne,x.top);
-        }
-        if let Some(dir)=audit {audit_row(o.hip,dir,pos,idx,"ids",ids,m*x.top)?;}
-        stage!("router_top8");
-        if self.trace_experts {
-            // Separate untimed capture: do not insert readbacks into event runs.
-            o.hip.sync()?;
-            let mut bytes=vec![0u8;slots*4];
-            o.hip.copy_d2h_sync(&mut bytes,ids)?;
-            let mut counts=vec![0u32;x.ne];
-            for word in bytes.chunks_exact(4) {
-                let e=u32::from_le_bytes(word.try_into().unwrap()) as usize;
-                *counts.get_mut(e).ok_or("bad expert ID")?+=1;
-            }
-            eprintln!("Q4_EXPERT {pos} {m} {idx} {} {} {} {counts:?}",l.gate.fmt,l.up.fmt,l.down.fmt);
-        }
         let bw_moe=bw&BW_MOE!=0 && l.gate.fmt==l.up.fmt && matches!(l.gate.fmt,12|13|18|21|23)
             && l.gate.stride==l.up.stride && l.down.k==512 && matches!(l.down.fmt,12|13|14|21|23);
+        let use_moe_dedup = bw_moe && self.dedup_moe & 2 != 0 && slots <= 64
+            && matches!(l.gate.fmt, 18 | 21 | 23) && matches!(l.down.fmt, 12 | 21 | 23)
+            && (self.dedup_moe == 2 || m >= 3 || matches!(l.gate.fmt, 18 | 21));
+        let fuse_router_shared = p20_router_fuse
+            && use_moe_dedup
+            && !route
+            && bw & BW_SMALL != 0
+            && self.dedup_moe & 1 != 0
+            && (l.sg.fmt, l.su.fmt) == (8, 8)
+            && !self.trace_experts
+            && audit.is_none()
+            && m < 64
+            && o.funcs.contains_key("q4_bw_router_shared_gu_m8")
+            && o.funcs.contains_key("q4_router_select_dedup");
+        if fuse_router_shared {
+            let rk = match m { 2=>"q4_bw_router_shared_gu_m2", 3=>"q4_bw_router_shared_gu_m3", 4=>"q4_bw_router_shared_gu_m4", _=>"q4_bw_router_shared_gu_m8" };
+            go!(o,rk,((x.ne + 1 + 2 * x.ff) as u32,1,1),256,0;
+                l.router,l.shared_router,mixed,scores,l.sg.w,l.su.w,packed,gate,up,d as i32,x.ne as i32,x.ff as i32,x.top as i32);
+            go!(o,"q4_router_select_dedup",(1,1,1),m*32,0;scores,ids,weights,groups,x.ne as i32,x.top as i32,m as i32);
+            stage!("router_top8");
+        } else {
+            if m>=64 && o.funcs.contains_key("q4_router_wmma_bf16") {
+                go!(o,"q4_router_wmma_bf16",(grid(x.ne+1,32).0,grid(m,64).0,1),128,0;l.router,l.shared_router,mixed,scores,d,x.ne,m);
+            }else if b3.router_tile>0 && m>=b3.router_tile {
+                let name=if b3.router_tile==16{"q4_router_tile_16"}else{"q4_router_tile_8"};
+                go!(o,name,((x.ne+1) as u32,grid(m,b3.router_tile).0,1),256,0;l.router,l.shared_router,mixed,scores,d,x.ne,m);
+            }else if bw&BW_MOE!=0 && self.dedup_moe&1!=0 {
+                let kname=match m { 2=>"q4_bw_router_m2", 3=>"q4_bw_router_m3", 4=>"q4_bw_router_m4", _=>"q4_bw_router_m8" };
+                go!(o,kname,((x.ne+1) as u32,1,1),256,0;l.router,l.shared_router,mixed,scores,d,x.ne);
+            }else{
+                go!(o,"q4_router_rows",gz(x.ne+1,1),256,0;l.router,l.shared_router,mixed,scores,d,x.ne);
+            }
+            if route{
+                go!(o,"q4_route_shared",gz(1+2*x.ff/16,1),128,0;scores,ids,weights,x.ne,x.top,l.sg.w,l.su.w,packed,gate,up,d,x.ff);
+            }else{
+                go!(o,"q4_router_select",gz(1,1),32,0;scores,ids,weights,x.ne,x.top);
+            }
+            if let Some(dir)=audit {audit_row(o.hip,dir,pos,idx,"ids",ids,m*x.top)?;}
+            stage!("router_top8");
+            if self.trace_experts {
+                // Separate untimed capture: do not insert readbacks into event runs.
+                o.hip.sync()?;
+                let mut bytes=vec![0u8;slots*4];
+                o.hip.copy_d2h_sync(&mut bytes,ids)?;
+                let mut counts=vec![0u32;x.ne];
+                for word in bytes.chunks_exact(4) {
+                    let e=u32::from_le_bytes(word.try_into().unwrap()) as usize;
+                    *counts.get_mut(e).ok_or("bad expert ID")?+=1;
+                }
+                eprintln!("Q4_EXPERT {pos} {m} {idx} {} {} {} {counts:?}",l.gate.fmt,l.up.fmt,l.down.fmt);
+            }
+        }
         if bw_moe {
-            if !route {
+            if !route && !fuse_router_shared {
                 if bw&BW_SMALL!=0 && (l.sg.fmt,l.su.fmt)==(8,8) {
                     if self.dedup_moe&1!=0 {
                         let kname=match m { 2=>"q4_bw_q8_pair_m2", 3=>"q4_bw_q8_pair_m3", 4=>"q4_bw_q8_pair_m4", _=>"q4_bw_q8_pair_m8" };
@@ -1257,14 +1355,15 @@ impl<'a> Batch<'a>{
                     go!(o,"batch_shared",gy(x.ff,16),128,0;l.su.w,l.su.fmt,packed,up,d,x.ff,x.top,false);
                 }
             }
-            let use_moe_dedup = self.dedup_moe & 2 != 0 && slots <= 64
-                && matches!(l.gate.fmt, 18 | 21 | 23) && matches!(l.down.fmt, 12 | 21 | 23)
-                && (self.dedup_moe == 2 || m == 8 || matches!(l.gate.fmt, 18 | 21));
+            if !fuse_router_shared { stage!("bw_shared_gu"); }
+            let mut down_shared_fused = false;
             if use_moe_dedup {
-                if slots <= 32 {
-                    go!(o,"q4_bw_moe_dedup_small",(1,1,1),32,0;ids,groups,slots);
-                } else {
-                    go!(o,"q4_bw_moe_dedup_64",(1,1,1),64,0;ids,groups,slots);
+                if !fuse_router_shared {
+                    if slots <= 32 {
+                        go!(o,"q4_bw_moe_dedup_small",(1,1,1),32,0;ids,groups,slots);
+                    } else {
+                        go!(o,"q4_bw_moe_dedup_64",(1,1,1),64,0;ids,groups,slots);
+                    }
                 }
                 let gu_name=match l.gate.fmt {
                     18=>"q4_bw_moe_gu_dedup_iq3xxs",
@@ -1273,26 +1372,55 @@ impl<'a> Batch<'a>{
                 };
                 go!(o,gu_name,(grid(x.ff,4).0,1,slots as u32),128,0;
                     l.gate.w,l.up.w,packed,gate,up,d,x.ff,groups,l.gate.stride,x.top);
+                stage!("bw_moe_gu");
                 go!(o,"q4_product_pack",grid(m*(x.top+1)*x.ff,256),256,0;gate,up,packed);
-                match l.down.fmt {
-                    23 => {
-                        go!(o,"q4_bw_moe_down_sub16_dedup_iq4xs",(grid(l.down.n,8).0,1,slots as u32),128,0;
-                            l.down.w,packed,down,l.down.k,l.down.n,groups,l.down.stride,x.top);
-                    }
-                    21 => {
-                        go!(o,"q4_bw_moe_down_sub16_dedup_iq3s",(grid(l.down.n,8).0,1,slots as u32),128,0;
-                            l.down.w,packed,down,l.down.k,l.down.n,groups,l.down.stride,x.top);
-                    }
-                    _ => {
-                        go!(o,"q4_bw_moe_down_q4k_dedup",(grid(l.down.n,16).0,1,slots as u32),128,0;
-                            l.down.w,packed,down,l.down.k,l.down.n,groups,l.down.stride,x.top);
+                stage!("bw_moe_pack");
+                if p20_down_fuse && bw&BW_SMALL!=0 && l.sd.fmt==8
+                    && matches!(l.down.fmt, 12 | 21 | 23)
+                    && l.sd.k==l.down.k && l.sd.n==l.down.n
+                    && o.funcs.contains_key("q4_bw_moe_down_shared_iq4xs_m8") {
+                    let (dname, moe_gx) = match (l.down.fmt, m) {
+                        (23, 2) => ("q4_bw_moe_down_shared_iq4xs_m2", grid(l.down.n, 8).0),
+                        (23, 3) => ("q4_bw_moe_down_shared_iq4xs_m3", grid(l.down.n, 8).0),
+                        (23, 4) => ("q4_bw_moe_down_shared_iq4xs_m4", grid(l.down.n, 8).0),
+                        (23, _) => ("q4_bw_moe_down_shared_iq4xs_m8", grid(l.down.n, 8).0),
+                        (21, 2) => ("q4_bw_moe_down_shared_iq3s_m2", grid(l.down.n, 8).0),
+                        (21, 3) => ("q4_bw_moe_down_shared_iq3s_m3", grid(l.down.n, 8).0),
+                        (21, 4) => ("q4_bw_moe_down_shared_iq3s_m4", grid(l.down.n, 8).0),
+                        (21, _) => ("q4_bw_moe_down_shared_iq3s_m8", grid(l.down.n, 8).0),
+                        (_, 2) => ("q4_bw_moe_down_shared_q4k_m2", grid(l.down.n, 16).0),
+                        (_, 3) => ("q4_bw_moe_down_shared_q4k_m3", grid(l.down.n, 16).0),
+                        (_, 4) => ("q4_bw_moe_down_shared_q4k_m4", grid(l.down.n, 16).0),
+                        (_, _) => ("q4_bw_moe_down_shared_q4k_m8", grid(l.down.n, 16).0),
+                    };
+                    let extra_z = grid(l.sd.n, 4).0.div_ceil(moe_gx);
+                    go!(o,dname,(moe_gx,1,slots as u32 + extra_z),128,0;
+                        l.down.w,l.sd.w,packed,down,l.down.k as i32,l.down.n as i32,groups,l.down.stride as i32,x.top as i32,slots as i32);
+                    down_shared_fused = true;
+                } else {
+                    match l.down.fmt {
+                        23 => {
+                            go!(o,"q4_bw_moe_down_sub16_dedup_iq4xs",(grid(l.down.n,8).0,1,slots as u32),128,0;
+                                l.down.w,packed,down,l.down.k,l.down.n,groups,l.down.stride,x.top);
+                        }
+                        21 => {
+                            go!(o,"q4_bw_moe_down_sub16_dedup_iq3s",(grid(l.down.n,8).0,1,slots as u32),128,0;
+                                l.down.w,packed,down,l.down.k,l.down.n,groups,l.down.stride,x.top);
+                        }
+                        _ => {
+                            go!(o,"q4_bw_moe_down_q4k_dedup",(grid(l.down.n,16).0,1,slots as u32),128,0;
+                                l.down.w,packed,down,l.down.k,l.down.n,groups,l.down.stride,x.top);
+                        }
                     }
                 }
+                stage!("bw_moe_down");
             } else {
                 let gu_k=if matches!(l.gate.fmt,12|13){"q4_bw_moe_gu_fused_k"}else{"q4_bw_moe_gu_fused"};
                 go!(o,gu_k,(grid(x.ff,4).0,1,slots as u32),128,0;
                     l.gate.w,l.up.w,l.gate.fmt,packed,gate,up,d,x.ff,ids,l.gate.stride,x.top);
+                stage!("bw_moe_gu");
                 go!(o,"q4_product_pack",grid(m*(x.top+1)*x.ff,256),256,0;gate,up,packed);
+                stage!("bw_moe_pack");
                 if matches!(l.down.fmt,21|23) {
                     go!(o,"q4_bw_moe_down_sub16",(grid(l.down.n,8).0,1,slots as u32),128,0;
                         l.down.w,l.down.fmt,packed,down,l.down.k,l.down.n,ids,l.down.stride,x.top);
@@ -1306,15 +1434,19 @@ impl<'a> Batch<'a>{
                     go!(o,"q4_bw_moe_down_q6k",(grid(l.down.n,4).0,1,slots as u32),128,0;
                         l.down.w,packed,down,l.down.k,l.down.n,ids,l.down.stride,x.top);
                 }
+                stage!("bw_moe_down");
             }
-            if bw&BW_SMALL!=0 && l.sd.fmt==8 {
-                let kname=match m { 2=>"q4_bw_q8_m2", 3=>"q4_bw_q8_m3", 4=>"q4_bw_q8_m4", _=>"q4_bw_q8_m8" };
-                go!(o,kname,(grid(l.sd.n,4).0,1,1),128,0;
-                    l.sd.w,packed.wrapping_byte_add(x.top*(l.sd.k/32)*40),
-                    down.wrapping_byte_add(x.top*l.sd.n*4),
-                    l.sd.k,l.sd.n,(x.top+1)*(l.sd.k/32),(x.top+1)*l.sd.n);
-            }else{
-                go!(o,"batch_shared",gy(l.sd.n,16),128,0;l.sd.w,l.sd.fmt,packed,down,l.sd.k,l.sd.n,x.top,true);
+            if !down_shared_fused {
+                if bw&BW_SMALL!=0 && l.sd.fmt==8 {
+                    let kname=match m { 2=>"q4_bw_q8_m2", 3=>"q4_bw_q8_m3", 4=>"q4_bw_q8_m4", _=>"q4_bw_q8_m8" };
+                    go!(o,kname,(grid(l.sd.n,4).0,1,1),128,0;
+                        l.sd.w,packed.wrapping_byte_add(x.top*(l.sd.k/32)*40),
+                        down.wrapping_byte_add(x.top*l.sd.n*4),
+                        l.sd.k,l.sd.n,(x.top+1)*(l.sd.k/32),(x.top+1)*l.sd.n);
+                }else{
+                    go!(o,"batch_shared",gy(l.sd.n,16),128,0;l.sd.w,l.sd.fmt,packed,down,l.sd.k,l.sd.n,x.top,true);
+                }
+                stage!("bw_shared_down");
             }
         }else{
             let gate16=hybrid(l.gate.fmt) && hybrid(l.up.fmt);
@@ -1431,6 +1563,11 @@ impl<'a> Batch<'a>{
         }
         if !bw_moe && direct_merge {
             go!(o,"q4_merge_add_direct",gz(d,128),128,0;branch,paired,inverse,weights,state,inject,d,x.top,x.h,slots);
+        }else if p20_merge_fuse && bw_moe && idx + 1 < layers.len() && idx + 1 != pl.layer
+            && o.funcs.contains_key("q4_merge_add_norm_pack") {
+            go!(o,"q4_merge_add_norm_pack",gz(x.h,1),d/4,d*4;
+                down,weights,state,inject,layers[idx + 1].attn.norm,normed,packed,d as i32,x.top as i32,x.eps.to_bits());
+            skip_attn_norm = true;
         }else{
             go!(o,"q4_merge_add",gz(d,128),128,0;branch,down,weights,state,inject,d,x.top,x.h);
         }
@@ -1443,13 +1580,24 @@ impl<'a> Batch<'a>{
     let j=self.journal.as_ref().ok_or("missing journal")?;
     if keep==0 || keep>=m || m>j.width{return Err("invalid accepted prefix".into())}
     let hip=self.ops.hip;
-    let mut idx=0;
-    for l in layers{
-        if let Mixer::Delta{history,state,..}=&l.mix{
-            let (hist,states)=&j.delta[idx];
-            mtp::copy(hip,history.ptr(),hist.offset((keep-1)*history.len()),history.len())?;
-            mtp::copy(hip,state.ptr(),states.offset((keep-1)*state.len()),state.len())?;
-            idx+=1;
+    if j.gdn_s0 {
+        if let (Some(descs), true) = (&j.gdn_descs, self.ops.funcs.contains_key("q4_gdn_restore_all")) {
+            let o = &self.ops;
+            let x = o.x;
+            go!(o,"q4_gdn_restore_all",(x.vh as u32,8,j.delta.len() as u32),128,0;
+                descs.ptr(),x.conv as i32,x.kh as i32,x.vh as i32,keep as i32);
+        } else {
+            return Err("missing q4_gdn_restore_all".into());
+        }
+    } else {
+        let mut idx=0;
+        for l in layers{
+            if let Mixer::Delta{history,state,..}=&l.mix{
+                let (hist,states)=&j.delta[idx];
+                mtp::copy(hip,history.ptr(),hist.offset((keep-1)*history.len()),history.len())?;
+                mtp::copy(hip,state.ptr(),states.offset((keep-1)*state.len()),state.len())?;
+                idx+=1;
+            }
         }
     }
     // Only discarded positions overwrite these ring slots (width <= 4, ring = 9).
@@ -1462,6 +1610,43 @@ impl<'a> Batch<'a>{
     Ok(())
  }
 
+ // Phase 20-B2: Batched 0-ULP output-head HC for DFlash 2 verify (replaces 36-72 scalar ops + 4-8 copies).
+ pub fn dflash_head_hc(&self,head:&Hc,dst_q8:Ptr,m:usize)->Result<bool>{
+    let o=&self.ops;
+    let x=o.x;
+    if !matches!(m,2|3|4|8)
+        || self.decode_bw&BW_DENSE==0
+        || head.down.fmt!=8
+        || !matches!(head.up.fmt,8|14)
+        || head.down.k!=8192
+        || head.down.n!=256
+        || (x.r,x.h,x.d)!=(256,4,2048)
+        || !phase20_flag(o.hip, "QWEN4_P20_HEAD_HC_BATCH")
+        || !o.funcs.contains_key("q4_bw_hc_head_mix_pack")
+    {
+        return Ok(false);
+    }
+    let z = m as u32;
+    let state = self.residual();
+    go!(o,"hc_norm_pack",(x.h as u32,1,z),x.d/4,x.d*4;state,head.norm,o.normed,o.packed,x.d,x.eps.to_bits());
+    let down_k = match m { 2=>"q4_bw_hc_down_m2", 3=>"q4_bw_hc_down_m3", 4=>"q4_bw_hc_down_m4", _=>"q4_bw_hc_down_m8" };
+    go!(o,down_k,(head.down.n as u32,1,1),256,0;head.down.w,o.packed,o.low,x.hidden,x.r,x.h);
+    go!(o,"qwen_pack_q8",(1,z,1),256,0;o.low,o.packed,x.r);
+    if head.up.fmt == 14 {
+        match m {
+            2 => { go!(o,"q4_bw_q6_m2",(grid(x.hidden,4).0,1,1),128,0;head.up.w,o.packed,o.packed.wrapping_byte_add((x.r/32)*40),o.gates,o.gates.wrapping_byte_add(x.hidden*4),x.r,x.hidden); }
+            3 => { go!(o,"q4_bw_q6_m3",(grid(x.hidden,4).0,1,1),128,0;head.up.w,o.packed,o.gates,x.r,x.hidden); }
+            4 => { go!(o,"q4_bw_q6_m4",(grid(x.hidden,4).0,1,1),128,0;head.up.w,o.packed,o.gates,x.r,x.hidden); }
+            _ => { go!(o,"q4_bw_q6_m8",(grid(x.hidden,4).0,1,1),128,0;head.up.w,o.packed,o.gates,x.r,x.hidden); }
+        }
+    } else {
+        let up_k = match m { 2=>"q4_bw_q8_m2", 3=>"q4_bw_q8_m3", 4=>"q4_bw_q8_m4", _=>"q4_bw_q8_m8" };
+        go!(o,up_k,(grid(x.hidden,4).0,1,1),128,0;head.up.w,o.packed,o.gates,x.r,x.hidden,x.r/32,x.hidden);
+    }
+    go!(o,"q4_bw_hc_head_mix_pack",(grid(x.d,256).0,1,z),256,0;o.normed,o.gates,dst_q8,x.d as i32,x.h as i32);
+    Ok(true)
+ }
+
  // Slot 22 is unused by run(). Keep all target IDs on device until the whole
  // verification batch is complete. Both reductions prefer the lowest ID.
  pub fn reduce(&self,logits:Ptr,vocab:usize,slot:usize)->Result<()>{
@@ -1472,11 +1657,55 @@ impl<'a> Batch<'a>{
     go!(o,"qwen_vocab_argmax",(1,1,1),256,0;groups,256,result);
     Ok(())
  }
+
+ // Phase 19-D: 100% 0-ULP bit-exact fused LDS-cached Q6_K lm_head + batched argmax.
+ // Skips writing 4-8 MB full-vocab logits and replaces M*2 reduction launches with 2 launches.
+ pub fn dflash_q6_argmax(&self,output:Matrix,x_q8:Ptr,m:usize,vocab:usize)->Result<bool>{
+    let o=&self.ops;
+    if !matches!(m,2|3|4|8)
+        || self.decode_bw&BW_DENSE==0
+        || output.fmt!=14
+        || output.k!=2048
+        || std::env::var("QWEN4_HEAD_ARGMAX_FUSED").as_deref()==Ok("0")
+        || !o.funcs.contains_key("q4_bw_q6_argmax_m8")
+        || !o.funcs.contains_key("q4_bw_argmax_batch_pass2")
+    {
+        return Ok(false);
+    }
+    let kname=match m {
+        2=>"q4_bw_q6_argmax_m2",
+        3=>"q4_bw_q6_argmax_m3",
+        4=>"q4_bw_q6_argmax_m4",
+        _=>"q4_bw_q6_argmax_m8",
+    };
+    let groups_n = HEAD_GROUPS;
+    #[cfg(not(feature="qwen4-logits-test"))]
+    let groups_buf=self.scratch_logits();
+    #[cfg(feature="qwen4-logits-test")]
+    let groups_buf = {
+        if vocab != 248_320 { return Err("unexpected Qwen4 audit vocabulary".into()); }
+        self.arena.offset(23*self.stride)
+    };
+    let result=self.arena.offset(22*self.stride+2048);
+    go!(o,kname,(groups_n as u32,1,1),128,0;output.w,x_q8,groups_buf,output.k as i32,vocab as i32);
+    go!(o,"q4_bw_argmax_batch_pass2",(m as u32,1,1),256,0;groups_buf,groups_n,result);
+    Ok(true)
+ }
+ #[cfg(feature="qwen4-logits-test")]
+ pub fn audit_logits(&self)->Ptr { self.arena.offset(23*self.stride + AUDIT_OFFSET) }
+
  pub fn read_ids(&self,n:usize,vocab:usize)->Result<[u32;8]>{
-    let mut raw=[0u8;32];
-    self.ops.hip.sync()?;
-    self.ops.hip.copy_d2h_sync(&mut raw[..4*n],self.arena.offset(22*self.stride+2048))?;
-    let ids=std::array::from_fn(|i|u32::from_le_bytes(raw[4*i..4*i+4].try_into().unwrap()));
+    if !(1..=8).contains(&n) { return Err("invalid GPU argmax width".into()); }
+    let ids = if let Some(pinned) = &self.io_ids {
+        self.ops.hip.copy_d2h_async(pinned.ptr(), self.arena.offset(22*self.stride+2048), 4*n)?;
+        self.ops.hip.sync()?;
+        pinned.get()
+    } else {
+        let mut raw=[0u8;32];
+        self.ops.hip.sync()?;
+        self.ops.hip.copy_d2h_sync(&mut raw[..4*n],self.arena.offset(22*self.stride+2048))?;
+        std::array::from_fn(|i|u32::from_le_bytes(raw[4*i..4*i+4].try_into().unwrap()))
+    };
     if ids[..n].iter().any(|&v|v as usize>=vocab){return Err("invalid GPU argmax".into())}
     Ok(ids)
  }

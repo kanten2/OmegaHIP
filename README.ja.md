@@ -7,7 +7,7 @@
 
 GGUF モデルを自分の PC で動かせる、ネイティブ HIP 推論エンジンです。内蔵チャットは 10 言語に対応。配布版なら Python や ROCm SDK のインストールは不要です。
 
-> **コード生成 276.84 tok/s**　·　**一般文章の生成 160.10 tok/s**<br>
+> **コード生成 290.86 tok/s**　·　**一般文章の生成 226.71 tok/s**<br>
 > RX 7900 XTX · Qwen4-35B-A3B UD-IQ4_XS · DFlash 2 Q8_0 · T = 0
 >
 > 長い会話の続きもすぐに。Qwen4 の再起動後、NVMe から 25,203 トークンを再利用した試験では、追加の質問から回答完了まで **0.416 秒**。
@@ -16,7 +16,7 @@ GGUF モデルを自分の PC で動かせる、ネイティブ HIP 推論エン
 
 内蔵チャットで **Qwen4-35B-A3B UD-IQ3_XXS** にグラフを添付した実例です。画面の生成速度はこの回答の実測値で、グラフ内の数値は別のテキスト生成試験の結果です。
 
-**[Windows x64 版を入手](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.6)** · [v0.1.6 の変更点](release/v1/RELEASE_NOTES.ja.md) · [セットアップをエージェントに任せる](docs/AGENT_SETUP.md) · [バージョン別の歩み](#バージョン別の歩み)
+**[Windows x64 版を入手](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.7)** · [v0.1.7 の変更点](release/v1/RELEASE_NOTES.ja.md) · [セットアップをエージェントに任せる](docs/AGENT_SETUP.md) · [バージョン別の歩み](#バージョン別の歩み)
 
 | やりたいこと | OmegaHIP でできること |
 |---|---|
@@ -29,7 +29,7 @@ GGUF モデルを自分の PC で動かせる、ネイティブ HIP 推論エン
 
 Windows x64、対応する AMD ドライバー、Microsoft Visual C++ x64 ランタイムを用意してください。
 
-1. **配布版を展開**　上のリンクから `omega-hip-v0.1.6-windows-x64.zip` と `.zip.sha256` を取得し、下の手順で照合してから新しいフォルダーに展開します。
+1. **配布版を展開**　上のリンクから `omega-hip-v0.1.7-windows-x64.zip` と `.zip.sha256` を取得し、下の手順で照合してから新しいフォルダーに展開します。
 2. **ランタイムを準備**　展開先の PowerShell で `.\omega-hip.exe setup --dry-run` を実行し、内容を確認して `.\omega-hip.exe setup --apply` を実行します。
 3. **モデルを追加**　本体 GGUF を `models/` に置きます。Qwen4 は同じ量子化の 2 ファイルが必要です。画像・スキャン PDF には対応する `mmproj` も置きます。
 4. **チャットを開始**　`start-webui.bat` をダブルクリックし、[内蔵チャット](http://127.0.0.1:19488/) でモデルを選びます。まだモデルがなければ、画面の入手ガイドを利用できます。
@@ -39,10 +39,10 @@ Windows x64、対応する AMD ドライバー、Microsoft Visual C++ x64 ラン
 
 ## 1. 内蔵 Web UI で始める
 
-[公式リリース](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.6) から Windows ZIP と同名の .zip.sha256 を保存します。展開前に両方を置いたフォルダーで PowerShell を開き、次の 1 行を実行してください。ハッシュだけでは発行元を証明できません。入手元を信頼でき、**True** と表示された場合だけ進みます。
+[公式リリース](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.7) から Windows ZIP と同名の .zip.sha256 を保存します。展開前に両方を置いたフォルダーで PowerShell を開き、次の 1 行を実行してください。ハッシュだけでは発行元を証明できません。入手元を信頼でき、**True** と表示された場合だけ進みます。
 
 ~~~powershell
-$z='omega-hip-v0.1.6-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
+$z='omega-hip-v0.1.7-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
 ~~~
 
 実行ファイルは未署名です。SmartScreen が未認識のアプリと表示した場合はファイル名と入手元を再確認してから **詳細情報 → 実行** を選びます。エラー、管理ポリシーによる禁止、脅威の検出時は中止してください。保護機能は無効にしません。
@@ -67,17 +67,35 @@ $z='omega-hip-v0.1.6-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256
 
 ## RX 7900 XTX での実測
 
-![Qwen4 UD-IQ4_XS の生成速度は一般文章 160.10、コード生成 276.84 tok/s。高速モードでの 32,768 トークン入力は 4,195.74 tok/s。](docs/images/v016-speed-ja.png)
+**Qwen4-35B-A3B · DFlash 2 Q8_0 · tok/s**<br>
+RX 7900 XTX · `ctx=4096` · `T=0` · ABBA (OFF → ON → ON → OFF) · `6222F619`
+
+| 量子化 | Phase 20 | 一般文章 (511) | 日本語 (255) | Python (255) | 数列 (95) |
+|---|---|---:|---:|---:|---:|
+| `UD-IQ4_XS` | OFF | 210.37 | 192.36 | 264.77 | 266.48 |
+| `UD-IQ4_XS` | ON | **226.71** | **207.10** | **290.86** | **286.69** |
+| `UD-IQ3_XXS` | OFF | 198.92 | 205.46 | 245.60 | 364.11 |
+| `UD-IQ3_XXS` | ON | **214.97** | **222.69** | **286.66** | **411.55** |
+
+Phase 20 は RX 7900 XTX と確認できた場合のみ有効です。全8課題で正順・逆順ともに高速化しました。ピン留めメモリを確保できない場合は同期転送に切り替わります。`QWEN4_PHASE20=0` は個別設定より優先されます。
+
+括弧内は初回出力を除く生成トークン数です。各値は同じ計測版での 2 走平均で、入力処理時間は含みません。
+
 
 | 課題 | 結果 | 測定条件 |
 |---|---:|---|
-| 一般文章の生成 | **160.10 tok/s** | 511 トークン生成 |
-| コード生成 | **276.84 tok/s** | 255 トークン生成 |
 | 長文会話の再開 | **0.358 秒** | Qwen4・再起動後の入力処理のみ（NVMe・25,203 トークン再利用） |
 | Vision Bench 1 | **1,644 / 1,750 正答** | 各モデルで画像 200 問と書類 50 問 |
 | モデル切り替え | **4.96 秒** | v0.1.5 の 11 構成・110 方向の中央値 |
 
-上の 2 行は Qwen4-35B-A3B **UD-IQ4_XS** と DFlash 2 Q8_0 を温度 0 で使った生成速度です。入力処理時間は含みません。画像・書類は v0.1.6 配布候補で確認し、Muse のみ 10 問ずつ 25 回に分けました。正答数はこの固定問題での結果です。
+画像・書類は v0.1.6 配布候補で確認し、Muse のみ 10 問ずつ 25 回に分けました。正答数はこの固定問題での結果です。
+
+<details>
+<summary>過去の実測グラフ（v0.1.6）</summary>
+
+![Qwen4 UD-IQ4_XS の生成速度は一般文章 160.10、コード生成 276.84 tok/s。高速モードでの 32,768 トークン入力は 4,195.74 tok/s。](docs/images/v016-speed-ja.png)
+
+</details>
 
 対応する画像プロジェクター（`mmproj`）が必要です。RDNA3 の画像認識では FP16 WMMA によって OCR や回答が変わることがあります。起動前に `OMEGA_VISION_WMMA=0` を設定すると従来の画像処理に戻せます。テキスト課題のハッシュ一致は画像には適用されません。
 
@@ -94,7 +112,8 @@ $z='omega-hip-v0.1.6-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256
 
 | バージョン | できるようになったこと |
 |---|---|
-| **[v0.1.6](release/v1/RELEASE_NOTES.ja.md)** | 画像や書類への質問、NVMe からの会話キャッシュ復元、10 言語のチャット画面に対応 |
+| **[v0.1.7](release/v1/RELEASE_NOTES.ja.md)** | Qwen4 の DFlash 2 生成を高速化。3 階層の KV キャッシュと Inkling の画像・ツール併用に対応 |
+| [v0.1.6](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.6) | 画像や書類への質問、NVMe からの会話キャッシュ復元、10 言語のチャット画面に対応 |
 | [v0.1.5](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.5)<br>2026-12-24 | Qwen4 で DFlash 2 と追加の 4 ビット量子化に対応。Open WebUI との連携を強化 |
 | [v0.1.4](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.4)<br>2026-12-22 | Muse Glimmer 1.5 に対応。入力処理を「標準／高速」から選択可能に |
 | [v0.1.3](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.3)<br>2026-12-21 | Qwen4 に Adaptive MTP を導入し、長文の読み込みも高速化 |
@@ -359,7 +378,7 @@ Qwen と Inkling は [Unsloth](https://huggingface.co/unsloth) の量子化版�
 .\omega-hip.exe inspect-dflash .\models\Inkling-2-Mini-UD-Q4_K_M.gguf .\models\Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf
 ~~~
 
-ヘルプの先頭は `OmegaHIP v0.1.6`。検査成功時は終了コード0で `layers=`、`width=`、`block=`、`window=`、`mask=`、`tensors=`、`taps=` が表示されます。Qwen4・Qwen3.6 でこの検査は不要です。
+ヘルプの先頭は `OmegaHIP v0.1.7`。検査成功時は終了コード0で `layers=`、`width=`、`block=`、`window=`、`mask=`、`tensors=`、`taps=` が表示されます。Qwen4・Qwen3.6 でこの検査は不要です。
 
 **起動**　BAT 起動中なら次の2行は飛ばします。1行目はブラウザーを開かない自動ルーター、2行目は Qwen3.8 ペアの単体起動例です。どちらか1行だけ実行します。切り替えるときは自分で起動したサーバーを先に終了します。
 
@@ -618,7 +637,18 @@ RX 7900 XTX の CLI 8 課題（452 生成、同一実行ファイル ABBA、各�
 
 ### Qwen4 DFlash 2
 
-Qwen4 向け DFlash 2 ドラフト GGUF（`Q8_0` / `Q6_K` / `Q4_K_M`、例：`Qwen4-35B-A3B-DFlash2-Q8_0.gguf`）をモデルフォルダへ配置する（または `--draft <path>` / `QWEN4_DFLASH_GGUF=<path>` を指定する）と、内蔵 MTP に代えて DFlash 2 が有効になります（RX 7900 XTX で内蔵 MTP 比 120〜337 MiB の VRAM 削減）。温度 0（M1 と 100% ビット一致）および正温度の nucleus サンプリング（`temperature > 0, 0 < top_p <= 1`、0-TVD 厳密検証）の両方で 3 段動的幅（`3 / 4 / 8`）が既定で動作します。正温度の DFlash 2 投機を無効化する場合は `QWEN4_DFLASH_SAMPLE=0` を指定します。再ビルドは `cargo build --release --locked`（HIP カーネル変更時は `--only dflash qwen4-mtp` → `--verify` を先に実行）。
+Qwen4 向け DFlash 2 ドラフト GGUF（`Q8_0` / `Q6_K` / `Q4_K_M`、例：`Qwen4-35B-A3B-DFlash2-Q8_0.gguf`）をモデルフォルダへ配置する（または `--draft <path>` / `QWEN4_DFLASH_GGUF=<path>` を指定する）と、内蔵 MTP に代えて DFlash 2 が有効になります（RX 7900 XTX で内蔵 MTP 比 120〜337 MiB の VRAM 削減）。温度 0 および正温度の nucleus サンプリング（`temperature > 0, 0 < top_p <= 1`、0-TVD 厳密検証）の両方で 3 段動的幅（`3 / 4 / 8`）が既定で動作します。正温度の DFlash 2 投機を無効化する場合は `QWEN4_DFLASH_SAMPLE=0` を指定します。切り戻しスイッチ：`QWEN4_PHASE20=0`（Phase 20 の 12 施策を一括無効化、個別 `QWEN4_P20_*=0` 指定も可）・`QWEN4_HEAD_ARGMAX_FUSED=0`・`QWEN4_DFLASH_INJECT_FAST=0`・`QWEN4_DFLASH_PINNED_IO=0`・`QWEN4_DFLASH_VERIFY_GRAPH=0`。なおデコード経路は全モデル 100% SHA-256 完全一致であり、長文 RDNA3 FP16 WMMA Prefill を従来経路へ戻す場合は `QWEN35_GEMM_PREFILL=0` を指定します。再ビルドは `cargo build --release --locked`（HIP カーネル変更時は `--only dflash` と `--only qwen4-mtp` → `--verify` を先に実行）。
+
+Phase 20 は RX 7900 XTX と確認できた場合のみ有効です。`QWEN4_PHASE20=0` は Phase 20 の個別指定に優先します。ピン留めメモリの確保に失敗した転送は同期コピーに切り替わります。
+
+**開発者向け回帰試験**（PowerShell 7、MSVC、ROCm、Python 3.10 以上と NumPy）。SDK ルート、ggml ヘッダーのディレクトリ、HIP の bin、各量子化の第 1 シャード、Q8_0 ドラフトを指定し、出力先には未使用のファイル名を使います。独立した gfx1100 検査版で確定位置の全語彙 FP32 を greedy M1 と比較し、通常版では既定と切り戻しの生成 ID・終了理由を照合します。
+
+```powershell
+$env:PYTHONDONTWRITEBYTECODE = '1'
+cargo build --release --locked
+python -B -X utf8 tools/build_qwen4_logits_test.py --rocm $rocm --ggml $ggml --out target/p20-logits
+./tools/test_qwen4_logits.ps1 -RuntimeBin $hipBin -IQ4Shard1 $iq4 -IQ3Shard1 $iq3 -Draft $draft -Release target/release/omega-hip.exe -Out target/q4-check.json
+```
 
 
 配布物の権利表示は NOTICE.ja.txt と licenses/ にあります。本体は MIT OR Apache-2.0（[LICENSE-MIT](LICENSE-MIT) または [LICENSE-APACHE](LICENSE-APACHE)）です。モデルと外部 DLL には各提供元の条件が適用されます。

@@ -1151,3 +1151,916 @@ extern "C" __global__ void draft_lattice_param_fmt(
     float score = sum + logits[t * vocab + id];
     lattice[(t - 1) * k * k + pair] = cap > 0.f ? cap * tanhf(score / cap) : score;
 }
+
+// ============================================================================
+// Phase 19-C: INT8 sudot4 Q8_0 kernels for DFlash 2 backbone (M=8) & inject (M=1..8).
+// Uses compact 36-byte DraftQ8Block (d + 8x int32_t qs) -> 4x ALU throughput,
+// zero FP32 unpack overhead, 0 WMMA, 0 VGPR spills across all 5 RDNA3/4 ISAs.
+// ============================================================================
+struct DraftQ8Block {
+    float d;
+    int qs[8];
+};
+
+__device__ static __forceinline__ unsigned df_load_u32_a2(const unsigned char* p) {
+    const unsigned short* p16 = reinterpret_cast<const unsigned short*>(p);
+    return (unsigned)p16[0] | ((unsigned)p16[1] << 16);
+}
+
+__device__ static __forceinline__ float df_load_f16_a2(const unsigned char* p) {
+    return __half2float(*reinterpret_cast<const __half*>(p));
+}
+
+__device__ static __forceinline__ int df_pack_s8x4(float v0, float v1, float v2, float v3, float inv_d) {
+    int q0 = max(-127, min(127, __float2int_rn(v0 * inv_d)));
+    int q1 = max(-127, min(127, __float2int_rn(v1 * inv_d)));
+    int q2 = max(-127, min(127, __float2int_rn(v2 * inv_d)));
+    int q3 = max(-127, min(127, __float2int_rn(v3 * inv_d)));
+    return (q0 & 0xff) | ((q1 & 0xff) << 8) | ((q2 & 0xff) << 16) | ((q3 & 0xff) << 24);
+}
+
+// Quantize FP32 [M, cols] -> DraftQ8Block [M, cols/32].
+// Grid: ((cols/32 + 31)/32, M, 1), Block: (256, 1, 1)
+extern "C" __global__ __launch_bounds__(256) void draft_pack_q8(
+        const float* __restrict__ x_in, DraftQ8Block* __restrict__ out, int cols) {
+    const int nb = cols >> 5;
+    const int b = int(blockIdx.x) * 32 + (threadIdx.x >> 3);
+    if (b >= nb) return;
+    const int sub = threadIdx.x & 7;
+    const int tok = blockIdx.y;
+    const float* x = x_in + size_t(tok) * cols + b * 32 + sub * 4;
+    const float4 v = *reinterpret_cast<const float4*>(x);
+    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    amax = fmaxf(amax, __shfl_xor(amax, 4, 32));
+    amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
+    amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
+    const float d = amax * (1.0f / 127.0f);
+    const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    DraftQ8Block& dst = out[size_t(tok) * nb + b];
+    dst.qs[sub] = df_pack_s8x4(v.x, v.y, v.z, v.w, inv_d);
+    if (sub == 0) dst.d = d;
+}
+
+// Fused Q+K+V Q8_0 sudot4 projection for M=8, K=2048 (nb=64).
+// Loads all 8x64 DraftQ8Blocks (18.4 KB) once into LDS; 4 waves/WG = 1024 WGs.
+extern "C" __global__ __launch_bounds__(128) void draft_qkv_q8_m8(
+        const unsigned char* __restrict__ wq,
+        const unsigned char* __restrict__ wk,
+        const unsigned char* __restrict__ wv,
+        const DraftQ8Block* __restrict__ x_q8,
+        float* __restrict__ oq,
+        float* __restrict__ ok,
+        float* __restrict__ ov,
+        int k, int q_rows, int kv_rows) {
+    __shared__ DraftQ8Block x_lds[8][64];
+    const int tid = threadIdx.x;
+    const int nb = k >> 5; // 64
+    const int n_u32 = 8 * nb * 9;
+    const unsigned* src = reinterpret_cast<const unsigned*>(x_q8);
+    unsigned* dst = reinterpret_cast<unsigned*>(x_lds);
+    for (int i = tid; i < n_u32; i += 128) dst[i] = src[i];
+    __syncthreads();
+
+    const int gid = int(blockIdx.x) * 4 + (tid >> 5);
+    const int lane = tid & 31;
+    const unsigned char* bw;
+    float* out;
+    int row, stride;
+    if (gid < q_rows) { row = gid; stride = q_rows; bw = wq; out = oq; }
+    else if (gid < q_rows + kv_rows) { row = gid - q_rows; stride = kv_rows; bw = wk; out = ok; }
+    else if (gid < q_rows + 2 * kv_rows) { row = gid - q_rows - kv_rows; stride = kv_rows; bw = wv; out = ov; }
+    else return;
+
+    const unsigned char* wr = bw + size_t(row) * nb * 34;
+    float acc[8] = {};
+    for (int b = lane; b < nb; b += 32) {
+        const unsigned char* p = wr + b * 34;
+        const float wd = df_load_f16_a2(p);
+        unsigned wv4[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) wv4[j] = df_load_u32_a2(p + 2 + j * 4);
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            const DraftQ8Block& a = x_lds[m][b];
+            int dot = 0;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) dot = __builtin_amdgcn_sudot4(true, wv4[j], true, a.qs[j], dot, false);
+            acc[m] = fmaf(wd * a.d, float(dot), acc[m]);
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        float s = acc[m];
+        s += __shfl_xor(s, 16, 32);
+        s += __shfl_xor(s, 8, 32);
+        s += __shfl_xor(s, 4, 32);
+        s += __shfl_xor(s, 2, 32);
+        s += __shfl_xor(s, 1, 32);
+        if (!lane) out[size_t(m) * stride + row] = s;
+    }
+}
+
+// Fused FFN Gate+Up+SiLU Q8_0 sudot4 projection for M=8, K=2048 (nb=64).
+extern "C" __global__ __launch_bounds__(128) void draft_gu_silu_q8_m8(
+        const unsigned char* __restrict__ wg,
+        const unsigned char* __restrict__ wu,
+        const DraftQ8Block* __restrict__ x_q8,
+        float* __restrict__ out,
+        int k, int n) {
+    __shared__ DraftQ8Block x_lds[8][64];
+    const int tid = threadIdx.x;
+    const int nb = k >> 5;
+    const int n_u32 = 8 * nb * 9;
+    const unsigned* src = reinterpret_cast<const unsigned*>(x_q8);
+    unsigned* dst = reinterpret_cast<unsigned*>(x_lds);
+    for (int i = tid; i < n_u32; i += 128) dst[i] = src[i];
+    __syncthreads();
+
+    const int row = int(blockIdx.x) * 4 + (tid >> 5);
+    if (row >= n) return;
+    const int lane = tid & 31;
+    const unsigned char* rg = wg + size_t(row) * nb * 34;
+    const unsigned char* ru = wu + size_t(row) * nb * 34;
+    float ag[8] = {}, au[8] = {};
+    for (int b = lane; b < nb; b += 32) {
+        const unsigned char* pg = rg + b * 34;
+        const unsigned char* pu = ru + b * 34;
+        const float wdg = df_load_f16_a2(pg);
+        const float wdu = df_load_f16_a2(pu);
+        unsigned gv[8], uv[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            gv[j] = df_load_u32_a2(pg + 2 + j * 4);
+            uv[j] = df_load_u32_a2(pu + 2 + j * 4);
+        }
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            const DraftQ8Block& a = x_lds[m][b];
+            int dg = 0, du = 0;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int aq = a.qs[j];
+                dg = __builtin_amdgcn_sudot4(true, gv[j], true, aq, dg, false);
+                du = __builtin_amdgcn_sudot4(true, uv[j], true, aq, du, false);
+            }
+            ag[m] = fmaf(wdg * a.d, float(dg), ag[m]);
+            au[m] = fmaf(wdu * a.d, float(du), au[m]);
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        float g = ag[m], u = au[m];
+        g += __shfl_xor(g, 16, 32); u += __shfl_xor(u, 16, 32);
+        g += __shfl_xor(g, 8, 32);  u += __shfl_xor(u, 8, 32);
+        g += __shfl_xor(g, 4, 32);  u += __shfl_xor(u, 4, 32);
+        g += __shfl_xor(g, 2, 32);  u += __shfl_xor(u, 2, 32);
+        g += __shfl_xor(g, 1, 32);  u += __shfl_xor(u, 1, 32);
+        if (!lane) out[size_t(m) * n + row] = (g / (1.0f + expf(-g))) * u;
+    }
+}
+
+// Generic tiled Q8_0 sudot4 GEMM for any K multiple of 32 and M <= 8 (used for o_proj, down_proj, conv_proj, fc, inject k/v).
+// Grid: ((n + 3)/4, 1, 1), Block: (128, 1, 1); tiles K in chunks of 64 Q8 blocks (18.4 KB LDS).
+template<int MFixed>
+__device__ static __forceinline__ void draft_mm_q8_impl(
+        const unsigned char* __restrict__ w,
+        const DraftQ8Block* __restrict__ x_q8,
+        float* __restrict__ out,
+        int k, int n, int m_dyn) {
+    __shared__ DraftQ8Block x_lds[8][64];
+    const int tid = threadIdx.x;
+    const int row = int(blockIdx.x) * 4 + (tid >> 5);
+    const int lane = tid & 31;
+    const int nb = k >> 5;
+    const int M = (MFixed > 0) ? MFixed : m_dyn;
+    const unsigned char* wr = (row < n) ? (w + size_t(row) * nb * 34) : nullptr;
+    float acc[8] = {};
+
+    for (int b0 = 0; b0 < nb; b0 += 64) {
+        const int chunk = min(64, nb - b0);
+        const int total_u32 = M * chunk * 9;
+        for (int i = tid; i < total_u32; i += 128) {
+            const int blk_idx = i / 9;
+            const int word = i - blk_idx * 9;
+            const int tok = blk_idx / chunk;
+            const int cb = blk_idx - tok * chunk;
+            reinterpret_cast<unsigned*>(&x_lds[tok][cb])[word] =
+                reinterpret_cast<const unsigned*>(&x_q8[size_t(tok) * nb + b0 + cb])[word];
+        }
+        __syncthreads();
+
+        if (wr != nullptr) {
+            for (int cb = lane; cb < chunk; cb += 32) {
+                const unsigned char* p = wr + size_t(b0 + cb) * 34;
+                const float wd = df_load_f16_a2(p);
+                unsigned wv4[8];
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) wv4[j] = df_load_u32_a2(p + 2 + j * 4);
+                if (MFixed > 0) {
+                    #pragma unroll
+                    for (int m = 0; m < MFixed; ++m) {
+                        const DraftQ8Block& a = x_lds[m][cb];
+                        int dot = 0;
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) dot = __builtin_amdgcn_sudot4(true, wv4[j], true, a.qs[j], dot, false);
+                        acc[m] = fmaf(wd * a.d, float(dot), acc[m]);
+                    }
+                } else {
+                    for (int m = 0; m < M; ++m) {
+                        const DraftQ8Block& a = x_lds[m][cb];
+                        int dot = 0;
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) dot = __builtin_amdgcn_sudot4(true, wv4[j], true, a.qs[j], dot, false);
+                        acc[m] = fmaf(wd * a.d, float(dot), acc[m]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (row < n) {
+        if (MFixed > 0) {
+            #pragma unroll
+            for (int m = 0; m < MFixed; ++m) {
+                float s = acc[m];
+                s += __shfl_xor(s, 16, 32);
+                s += __shfl_xor(s, 8, 32);
+                s += __shfl_xor(s, 4, 32);
+                s += __shfl_xor(s, 2, 32);
+                s += __shfl_xor(s, 1, 32);
+                if (!lane) out[size_t(m) * n + row] = s;
+            }
+        } else {
+            for (int m = 0; m < M; ++m) {
+                float s = acc[m];
+                s += __shfl_xor(s, 16, 32);
+                s += __shfl_xor(s, 8, 32);
+                s += __shfl_xor(s, 4, 32);
+                s += __shfl_xor(s, 2, 32);
+                s += __shfl_xor(s, 1, 32);
+                if (!lane) out[size_t(m) * n + row] = s;
+            }
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128) void draft_mm_q8_m8(
+        const unsigned char* __restrict__ w, const DraftQ8Block* __restrict__ x_q8, float* __restrict__ out, int k, int n) {
+    draft_mm_q8_impl<8>(w, x_q8, out, k, n, 8);
+}
+extern "C" __global__ __launch_bounds__(128) void draft_mm_q8_dyn(
+        const unsigned char* __restrict__ w, const DraftQ8Block* __restrict__ x_q8, float* __restrict__ out, int k, int n, int m) {
+    draft_mm_q8_impl<0>(w, x_q8, out, k, n, m);
+}
+
+// ============================================================================
+// Phase 19-C2: Exact FP32-input coalesced wave32 Q8_0 kernels for df.inject().
+// All 32 lanes (4 groups x 8 lanes) cooperate across K blocks even for M=1..4,
+// eliminating the 75%-idle-lane penalty of draft_q8_fast with ZERO AL loss.
+// ============================================================================
+template<int M>
+__device__ static __forceinline__ void draft_q8_inject_impl(
+        const unsigned char* __restrict__ w, const float* __restrict__ x, float* __restrict__ out,
+        int k, int n) {
+    const int row = int(blockIdx.x) * 4 + (threadIdx.x >> 5);
+    if (row >= n) return;
+    const int lane = threadIdx.x & 31;
+    const int sub = lane & 7;
+    const int grp = lane >> 3;
+    const int nb = k >> 5;
+    const unsigned char* wr = w + size_t(row) * nb * 34;
+    float acc[M];
+    #pragma unroll
+    for (int m = 0; m < M; ++m) acc[m] = 0.f;
+    for (int b = grp; b < nb; b += 4) {
+        const unsigned char* blk = wr + size_t(b) * 34;
+        const float wd = df_load_f16_a2(blk);
+        const unsigned word = df_load_u32_a2(blk + 2 + sub * 4);
+        const float w0 = float(static_cast<signed char>(word));
+        const float w1 = float(static_cast<signed char>(word >> 8));
+        const float w2 = float(static_cast<signed char>(word >> 16));
+        const float w3 = float(static_cast<signed char>(word >> 24));
+        #pragma unroll
+        for (int m = 0; m < M; ++m) {
+            const float4 xv = reinterpret_cast<const float4*>(x + size_t(m) * k)[b * 8 + sub];
+            float dot = fmaf(w0, xv.x, 0.f);
+            dot = fmaf(w1, xv.y, dot);
+            dot = fmaf(w2, xv.z, dot);
+            dot = fmaf(w3, xv.w, dot);
+            acc[m] = fmaf(wd, dot, acc[m]);
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < M; ++m) {
+        float s = acc[m];
+        s += __shfl_xor(s, 16, 32);
+        s += __shfl_xor(s, 8, 32);
+        s += __shfl_xor(s, 4, 32);
+        s += __shfl_xor(s, 2, 32);
+        s += __shfl_xor(s, 1, 32);
+        if (!lane) out[size_t(m) * n + row] = s;
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128) void draft_q8_inject_m1(
+        const unsigned char* __restrict__ w, const float* __restrict__ x, float* __restrict__ out, int k, int n) {
+    draft_q8_inject_impl<1>(w, x, out, k, n);
+}
+extern "C" __global__ __launch_bounds__(128) void draft_q8_inject_m2(
+        const unsigned char* __restrict__ w, const float* __restrict__ x, float* __restrict__ out, int k, int n) {
+    draft_q8_inject_impl<2>(w, x, out, k, n);
+}
+extern "C" __global__ __launch_bounds__(128) void draft_q8_inject_m3(
+        const unsigned char* __restrict__ w, const float* __restrict__ x, float* __restrict__ out, int k, int n) {
+    draft_q8_inject_impl<3>(w, x, out, k, n);
+}
+extern "C" __global__ __launch_bounds__(128) void draft_q8_inject_m4(
+        const unsigned char* __restrict__ w, const float* __restrict__ x, float* __restrict__ out, int k, int n) {
+    draft_q8_inject_impl<4>(w, x, out, k, n);
+}
+extern "C" __global__ __launch_bounds__(128) void draft_q8_inject_m8_dyn(
+        const unsigned char* __restrict__ w, const float* __restrict__ x, float* __restrict__ out, int k, int n, int rows) {
+    const int row = int(blockIdx.x) * 4 + (threadIdx.x >> 5);
+    if (row >= n) return;
+    const int lane = threadIdx.x & 31;
+    const int sub = lane & 7;
+    const int grp = lane >> 3;
+    const int nb = k >> 5;
+    const unsigned char* wr = w + size_t(row) * nb * 34;
+    float acc[8] = {};
+    for (int b = grp; b < nb; b += 4) {
+        const unsigned char* blk = wr + size_t(b) * 34;
+        const float wd = df_load_f16_a2(blk);
+        const unsigned word = df_load_u32_a2(blk + 2 + sub * 4);
+        const float w0 = float(static_cast<signed char>(word));
+        const float w1 = float(static_cast<signed char>(word >> 8));
+        const float w2 = float(static_cast<signed char>(word >> 16));
+        const float w3 = float(static_cast<signed char>(word >> 24));
+        for (int m = 0; m < rows; ++m) {
+            const float4 xv = reinterpret_cast<const float4*>(x + size_t(m) * k)[b * 8 + sub];
+            float dot = fmaf(w0, xv.x, 0.f);
+            dot = fmaf(w1, xv.y, dot);
+            dot = fmaf(w2, xv.z, dot);
+            dot = fmaf(w3, xv.w, dot);
+            acc[m] = fmaf(wd, dot, acc[m]);
+        }
+    }
+    for (int m = 0; m < rows; ++m) {
+        float s = acc[m];
+        s += __shfl_xor(s, 16, 32);
+        s += __shfl_xor(s, 8, 32);
+        s += __shfl_xor(s, 4, 32);
+        s += __shfl_xor(s, 2, 32);
+        s += __shfl_xor(s, 1, 32);
+        if (!lane) out[size_t(m) * n + row] = s;
+    }
+}
+
+// Fused K+V Q8_0 exact FP32 wave32 projection for df.inject() (halves per-layer KV launches).
+template<int M>
+__device__ static __forceinline__ void draft_q8_inject_kv_impl(
+        const unsigned char* __restrict__ wk, const unsigned char* __restrict__ wv,
+        const float* __restrict__ x, float* __restrict__ ok, float* __restrict__ ov,
+        int k, int kv_dim) {
+    const int gid = int(blockIdx.x) * 4 + (threadIdx.x >> 5);
+    if (gid >= 2 * kv_dim) return;
+    const bool is_v = gid >= kv_dim;
+    const int row = is_v ? (gid - kv_dim) : gid;
+    const unsigned char* bw = is_v ? wv : wk;
+    float* out = is_v ? ov : ok;
+    const int lane = threadIdx.x & 31;
+    const int sub = lane & 7;
+    const int grp = lane >> 3;
+    const int nb = k >> 5;
+    const unsigned char* wr = bw + size_t(row) * nb * 34;
+    float acc[M];
+    #pragma unroll
+    for (int m = 0; m < M; ++m) acc[m] = 0.f;
+    for (int b = grp; b < nb; b += 4) {
+        const unsigned char* blk = wr + size_t(b) * 34;
+        const float wd = df_load_f16_a2(blk);
+        const unsigned word = df_load_u32_a2(blk + 2 + sub * 4);
+        const float w0 = float(static_cast<signed char>(word));
+        const float w1 = float(static_cast<signed char>(word >> 8));
+        const float w2 = float(static_cast<signed char>(word >> 16));
+        const float w3 = float(static_cast<signed char>(word >> 24));
+        #pragma unroll
+        for (int m = 0; m < M; ++m) {
+            const float4 xv = reinterpret_cast<const float4*>(x + size_t(m) * k)[b * 8 + sub];
+            float dot = fmaf(w0, xv.x, 0.f);
+            dot = fmaf(w1, xv.y, dot);
+            dot = fmaf(w2, xv.z, dot);
+            dot = fmaf(w3, xv.w, dot);
+            acc[m] = fmaf(wd, dot, acc[m]);
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < M; ++m) {
+        float s = acc[m];
+        s += __shfl_xor(s, 16, 32);
+        s += __shfl_xor(s, 8, 32);
+        s += __shfl_xor(s, 4, 32);
+        s += __shfl_xor(s, 2, 32);
+        s += __shfl_xor(s, 1, 32);
+        if (!lane) out[size_t(m) * kv_dim + row] = s;
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128) void draft_q8_inject_kv_m1(
+        const unsigned char* __restrict__ wk, const unsigned char* __restrict__ wv,
+        const float* __restrict__ x, float* __restrict__ ok, float* __restrict__ ov, int k, int kv_dim) {
+    draft_q8_inject_kv_impl<1>(wk, wv, x, ok, ov, k, kv_dim);
+}
+extern "C" __global__ __launch_bounds__(128) void draft_q8_inject_kv_m2(
+        const unsigned char* __restrict__ wk, const unsigned char* __restrict__ wv,
+        const float* __restrict__ x, float* __restrict__ ok, float* __restrict__ ov, int k, int kv_dim) {
+    draft_q8_inject_kv_impl<2>(wk, wv, x, ok, ov, k, kv_dim);
+}
+extern "C" __global__ __launch_bounds__(128) void draft_q8_inject_kv_m3(
+        const unsigned char* __restrict__ wk, const unsigned char* __restrict__ wv,
+        const float* __restrict__ x, float* __restrict__ ok, float* __restrict__ ov, int k, int kv_dim) {
+    draft_q8_inject_kv_impl<3>(wk, wv, x, ok, ov, k, kv_dim);
+}
+extern "C" __global__ __launch_bounds__(128) void draft_q8_inject_kv_m4(
+        const unsigned char* __restrict__ wk, const unsigned char* __restrict__ wv,
+        const float* __restrict__ x, float* __restrict__ ok, float* __restrict__ ov, int k, int kv_dim) {
+    draft_q8_inject_kv_impl<4>(wk, wv, x, ok, ov, k, kv_dim);
+}
+extern "C" __global__ __launch_bounds__(128) void draft_q8_inject_kv_m8_dyn(
+        const unsigned char* __restrict__ wk, const unsigned char* __restrict__ wv,
+        const float* __restrict__ x, float* __restrict__ ok, float* __restrict__ ov, int k, int kv_dim, int rows) {
+    const int gid = int(blockIdx.x) * 4 + (threadIdx.x >> 5);
+    if (gid >= 2 * kv_dim) return;
+    const bool is_v = gid >= kv_dim;
+    const int row = is_v ? (gid - kv_dim) : gid;
+    const unsigned char* bw = is_v ? wv : wk;
+    float* out = is_v ? ov : ok;
+    const int lane = threadIdx.x & 31;
+    const int sub = lane & 7;
+    const int grp = lane >> 3;
+    const int nb = k >> 5;
+    const unsigned char* wr = bw + size_t(row) * nb * 34;
+    float acc[8] = {};
+    for (int b = grp; b < nb; b += 4) {
+        const unsigned char* blk = wr + size_t(b) * 34;
+        const float wd = df_load_f16_a2(blk);
+        const unsigned word = df_load_u32_a2(blk + 2 + sub * 4);
+        const float w0 = float(static_cast<signed char>(word));
+        const float w1 = float(static_cast<signed char>(word >> 8));
+        const float w2 = float(static_cast<signed char>(word >> 16));
+        const float w3 = float(static_cast<signed char>(word >> 24));
+        for (int m = 0; m < rows; ++m) {
+            const float4 xv = reinterpret_cast<const float4*>(x + size_t(m) * k)[b * 8 + sub];
+            float dot = fmaf(w0, xv.x, 0.f);
+            dot = fmaf(w1, xv.y, dot);
+            dot = fmaf(w2, xv.z, dot);
+            dot = fmaf(w3, xv.w, dot);
+            acc[m] = fmaf(wd, dot, acc[m]);
+        }
+    }
+    for (int m = 0; m < rows; ++m) {
+        float s = acc[m];
+        s += __shfl_xor(s, 16, 32);
+        s += __shfl_xor(s, 8, 32);
+        s += __shfl_xor(s, 4, 32);
+        s += __shfl_xor(s, 2, 32);
+        s += __shfl_xor(s, 1, 32);
+        if (!lane) out[size_t(m) * kv_dim + row] = s;
+    }
+}
+
+// Fused K RMSNorm + RoPE + FP16 ring store for K & V (head_dim == 128, 64 threads/head).
+extern "C" __global__ __launch_bounds__(64) void draft_kv_norm_rope_store(
+        const float* __restrict__ k, const float* __restrict__ v,
+        const float* __restrict__ k_scale,
+        __half* __restrict__ ring_k, __half* __restrict__ ring_v,
+        int kv_heads, int first, int window, float base, float epsilon) {
+    __shared__ float waves[2];
+    const int row = blockIdx.x;
+    const int tok = row / kv_heads;
+    const int h = row - tok * kv_heads;
+    const int i = threadIdx.x;
+    const int lane = i & 31;
+    const int wave = i >> 5;
+    const float* kr = k + size_t(row) * 128;
+    const float* vr = v + size_t(row) * 128;
+    float a = kr[i], b = kr[i + 64];
+    float sq = fmaf(a, a, fmaf(b, b, 0.f));
+    for (int d = 16; d; d >>= 1) sq += __shfl_down(sq, d, 32);
+    if (lane == 0) waves[wave] = sq;
+    __syncthreads();
+    const float inv = rsqrtf((waves[0] + waves[1]) / 128.f + epsilon);
+    a = (a * inv) * k_scale[i];
+    b = (b * inv) * k_scale[i + 64];
+    const float angle = float(first + tok) * powf(base, -2.f * i / 128.f);
+    const float c = cosf(angle), s = sinf(angle);
+    const size_t dst = (size_t((first + tok) % window) * kv_heads + h) * 128;
+    ring_k[dst + i] = __float2half(a * c - b * s);
+    ring_k[dst + i + 64] = __float2half(a * s + b * c);
+    ring_v[dst + i] = __float2half(vr[i]);
+    ring_v[dst + i + 64] = __float2half(vr[i + 64]);
+}
+
+// ============================================================================
+// Phase 20-D: Fused 5-layer inject + zero-drain backbone fusions + coalesced low-VGPR sudot4 Q8_0.
+// ============================================================================
+struct DraftInjectLayerDesc {
+    const unsigned char* wk;
+    const unsigned char* wv;
+    const float* k_scale;
+    __half* ring_k;
+    __half* ring_v;
+};
+
+template<int M>
+__device__ static __forceinline__ void draft_inject_5L_kv_impl(
+        const DraftInjectLayerDesc* __restrict__ descs,
+        const float* __restrict__ x,
+        float* __restrict__ ok_all,
+        float* __restrict__ ov_all,
+        int k, int kv_dim) {
+    const int layer = int(blockIdx.y);
+    const int gid = int(blockIdx.x) * 4 + (threadIdx.x >> 5);
+    if (gid >= 2 * kv_dim) return;
+    const DraftInjectLayerDesc desc = descs[layer];
+    const bool is_v = gid >= kv_dim;
+    const int row = is_v ? (gid - kv_dim) : gid;
+    const unsigned char* bw = is_v ? desc.wv : desc.wk;
+    float* out = (is_v ? ov_all : ok_all) + size_t(layer) * M * kv_dim;
+    const int lane = threadIdx.x & 31;
+    const int sub = lane & 7;
+    const int grp = lane >> 3;
+    const int nb = k >> 5;
+    const unsigned char* wr = bw + size_t(row) * nb * 34;
+    float acc[M];
+    #pragma unroll
+    for (int m = 0; m < M; ++m) acc[m] = 0.f;
+    for (int b = grp; b < nb; b += 4) {
+        const unsigned char* blk = wr + size_t(b) * 34;
+        const float wd = df_load_f16_a2(blk);
+        const unsigned word = df_load_u32_a2(blk + 2 + sub * 4);
+        const float w0 = float(static_cast<signed char>(word));
+        const float w1 = float(static_cast<signed char>(word >> 8));
+        const float w2 = float(static_cast<signed char>(word >> 16));
+        const float w3 = float(static_cast<signed char>(word >> 24));
+        #pragma unroll
+        for (int m = 0; m < M; ++m) {
+            const float4 xv = reinterpret_cast<const float4*>(x + size_t(m) * k)[b * 8 + sub];
+            float dot = fmaf(w0, xv.x, 0.f);
+            dot = fmaf(w1, xv.y, dot);
+            dot = fmaf(w2, xv.z, dot);
+            dot = fmaf(w3, xv.w, dot);
+            acc[m] = fmaf(wd, dot, acc[m]);
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < M; ++m) {
+        float s = acc[m];
+        s += __shfl_xor(s, 16, 32);
+        s += __shfl_xor(s, 8, 32);
+        s += __shfl_xor(s, 4, 32);
+        s += __shfl_xor(s, 2, 32);
+        s += __shfl_xor(s, 1, 32);
+        if (!lane) out[size_t(m) * kv_dim + row] = s;
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128) void draft_inject_5L_kv_m1(
+        const DraftInjectLayerDesc* __restrict__ descs, const float* __restrict__ x,
+        float* __restrict__ ok_all, float* __restrict__ ov_all, int k, int kv_dim) {
+    draft_inject_5L_kv_impl<1>(descs, x, ok_all, ov_all, k, kv_dim);
+}
+extern "C" __global__ __launch_bounds__(128) void draft_inject_5L_kv_m2(
+        const DraftInjectLayerDesc* __restrict__ descs, const float* __restrict__ x,
+        float* __restrict__ ok_all, float* __restrict__ ov_all, int k, int kv_dim) {
+    draft_inject_5L_kv_impl<2>(descs, x, ok_all, ov_all, k, kv_dim);
+}
+extern "C" __global__ __launch_bounds__(128) void draft_inject_5L_kv_m3(
+        const DraftInjectLayerDesc* __restrict__ descs, const float* __restrict__ x,
+        float* __restrict__ ok_all, float* __restrict__ ov_all, int k, int kv_dim) {
+    draft_inject_5L_kv_impl<3>(descs, x, ok_all, ov_all, k, kv_dim);
+}
+extern "C" __global__ __launch_bounds__(128) void draft_inject_5L_kv_m4(
+        const DraftInjectLayerDesc* __restrict__ descs, const float* __restrict__ x,
+        float* __restrict__ ok_all, float* __restrict__ ov_all, int k, int kv_dim) {
+    draft_inject_5L_kv_impl<4>(descs, x, ok_all, ov_all, k, kv_dim);
+}
+extern "C" __global__ __launch_bounds__(128) void draft_inject_5L_kv_m8_dyn(
+        const DraftInjectLayerDesc* __restrict__ descs, const float* __restrict__ x,
+        float* __restrict__ ok_all, float* __restrict__ ov_all, int k, int kv_dim, int rows) {
+    const int layer = int(blockIdx.y);
+    const int gid = int(blockIdx.x) * 4 + (threadIdx.x >> 5);
+    if (gid >= 2 * kv_dim) return;
+    const DraftInjectLayerDesc desc = descs[layer];
+    const bool is_v = gid >= kv_dim;
+    const int row = is_v ? (gid - kv_dim) : gid;
+    const unsigned char* bw = is_v ? desc.wv : desc.wk;
+    float* out = (is_v ? ov_all : ok_all) + size_t(layer) * rows * kv_dim;
+    const int lane = threadIdx.x & 31;
+    const int sub = lane & 7;
+    const int grp = lane >> 3;
+    const int nb = k >> 5;
+    const unsigned char* wr = bw + size_t(row) * nb * 34;
+    float acc[8] = {};
+    for (int b = grp; b < nb; b += 4) {
+        const unsigned char* blk = wr + size_t(b) * 34;
+        const float wd = df_load_f16_a2(blk);
+        const unsigned word = df_load_u32_a2(blk + 2 + sub * 4);
+        const float w0 = float(static_cast<signed char>(word));
+        const float w1 = float(static_cast<signed char>(word >> 8));
+        const float w2 = float(static_cast<signed char>(word >> 16));
+        const float w3 = float(static_cast<signed char>(word >> 24));
+        for (int m = 0; m < rows; ++m) {
+            const float4 xv = reinterpret_cast<const float4*>(x + size_t(m) * k)[b * 8 + sub];
+            float dot = fmaf(w0, xv.x, 0.f);
+            dot = fmaf(w1, xv.y, dot);
+            dot = fmaf(w2, xv.z, dot);
+            dot = fmaf(w3, xv.w, dot);
+            acc[m] = fmaf(wd, dot, acc[m]);
+        }
+    }
+    for (int m = 0; m < rows; ++m) {
+        float s = acc[m];
+        s += __shfl_xor(s, 16, 32);
+        s += __shfl_xor(s, 8, 32);
+        s += __shfl_xor(s, 4, 32);
+        s += __shfl_xor(s, 2, 32);
+        s += __shfl_xor(s, 1, 32);
+        if (!lane) out[size_t(m) * kv_dim + row] = s;
+    }
+}
+
+extern "C" __global__ __launch_bounds__(64) void draft_kv_norm_rope_store_5L(
+        const DraftInjectLayerDesc* __restrict__ descs,
+        const float* __restrict__ k_all, const float* __restrict__ v_all,
+        int m_rows, int kv_heads, int first, int window, float base, float epsilon) {
+    __shared__ float waves[2];
+    const int layer = int(blockIdx.y);
+    const int row = int(blockIdx.x);
+    const int tok = row / kv_heads;
+    const int h = row - tok * kv_heads;
+    const int i = threadIdx.x;
+    const int lane = i & 31;
+    const int wave = i >> 5;
+    const DraftInjectLayerDesc desc = descs[layer];
+    const size_t base_off = (size_t(layer) * m_rows * kv_heads + row) * 128;
+    const float* kr = k_all + base_off;
+    const float* vr = v_all + base_off;
+    float a = kr[i], b = kr[i + 64];
+    float sq = fmaf(a, a, fmaf(b, b, 0.f));
+    for (int d = 16; d; d >>= 1) sq += __shfl_down(sq, d, 32);
+    if (lane == 0) waves[wave] = sq;
+    __syncthreads();
+    const float inv = rsqrtf((waves[0] + waves[1]) / 128.f + epsilon);
+    a = (a * inv) * desc.k_scale[i];
+    b = (b * inv) * desc.k_scale[i + 64];
+    const float angle = float(first + tok) * powf(base, -2.f * i / 128.f);
+    const float c = cosf(angle), s = sinf(angle);
+    const size_t dst = (size_t((first + tok) % window) * kv_heads + h) * 128;
+    desc.ring_k[dst + i] = __float2half(a * c - b * s);
+    desc.ring_k[dst + i + 64] = __float2half(a * s + b * c);
+    desc.ring_v[dst + i] = __float2half(vr[i]);
+    desc.ring_v[dst + i + 64] = __float2half(vr[i + 64]);
+}
+
+// Fused Q + K RMSNorm + RoPE (grid=(m*(heads+kv), 1, 1), block=64; eliminates 5 GPU drains/rd, 0-ULP exact).
+extern "C" __global__ __launch_bounds__(64) void draft_rms_rope_qk(
+        float* __restrict__ q, const float* __restrict__ q_scale, int q_heads,
+        float* __restrict__ k, const float* __restrict__ k_scale, int kv_heads,
+        int m_rows, const int* __restrict__ d_params, float base, float epsilon) {
+    __shared__ float waves[2];
+    const int bx = int(blockIdx.x);
+    const int q_total = m_rows * q_heads;
+    const bool is_k = bx >= q_total;
+    const int row = is_k ? (bx - q_total) : bx;
+    const int heads = is_k ? kv_heads : q_heads;
+    const float* scale = is_k ? k_scale : q_scale;
+    float* r = (is_k ? k : q) + size_t(row) * 128;
+    const int i = threadIdx.x, lane = i & 31, wave = i >> 5;
+    float a = r[i], b = r[i + 64];
+    float sq = fmaf(a, a, fmaf(b, b, 0.f));
+    for (int d = 16; d; d >>= 1) sq += __shfl_down(sq, d, 32);
+    if (lane == 0) waves[wave] = sq;
+    __syncthreads();
+    const float inv = rsqrtf((waves[0] + waves[1]) / 128.f + epsilon);
+    a = (a * inv) * scale[i];
+    b = (b * inv) * scale[i + 64];
+    const int first = d_params[1];
+    const float angle = float(first + row / heads) * powf(base, -2.f * i / 128.f);
+    const float c = cosf(angle), s = sinf(angle);
+    r[i] = a * c - b * s;
+    r[i + 64] = a * s + b * c;
+}
+
+// Fused draft_conv_residual(side=1, add_residual=1) + next draft_rms_copy (grid=(m, 1, 1), block=256).
+// Eliminates 9 GPU drains/rd + 9 full x VRAM round-trips; 0-ULP exact with draft_conv_residual + draft_rms_copy.
+extern "C" __global__ __launch_bounds__(256) void draft_conv_res_rms(
+        const float* __restrict__ tmp_in, const float* __restrict__ coeff, const float* __restrict__ conv_base,
+        float* __restrict__ x_io, float* __restrict__ norm_out, const float* __restrict__ norm_scale,
+        int width, int group, int taps, float epsilon) {
+    __shared__ float waves[8];
+    const int t = int(blockIdx.x);
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const int groups = width / group;
+    const int n4 = width >> 2;
+    float4* x4 = reinterpret_cast<float4*>(x_io + size_t(t) * width);
+    float4* n4_out = reinterpret_cast<float4*>(norm_out + size_t(t) * width);
+    const float4* sc4 = reinterpret_cast<const float4*>(norm_scale);
+    float sum_sq = 0.f;
+    for (int i = tid; i < n4; i += 256) {
+        float4 xv = x4[i];
+        float vals[4] = {xv.x, xv.y, xv.z, xv.w};
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int c = i * 4 + u;
+            float s = 0.f;
+            for (int j = 0; j < taps && j <= t; ++j) {
+                const float w = conv_base[(taps + j) * width + c]
+                    + coeff[((t * 2 + 1) * taps + j) * groups + c / group];
+                s = fmaf(w, tmp_in[size_t(t - j) * width + c], s);
+            }
+            vals[u] += s;
+            sum_sq = fmaf(vals[u], vals[u], sum_sq);
+        }
+        x4[i] = make_float4(vals[0], vals[1], vals[2], vals[3]);
+    }
+    for (int d = 16; d; d >>= 1) sum_sq += __shfl_down(sum_sq, d, 32);
+    if (lane == 0) waves[wave] = sum_sq;
+    __syncthreads();
+    if (tid == 0) {
+        float total = 0.f;
+        for (int w = 0; w < 8; ++w) total += waves[w];
+        waves[0] = rsqrtf(total / float(width) + epsilon);
+    }
+    __syncthreads();
+    const float inv = waves[0];
+    for (int i = tid; i < n4; i += 256) {
+        const float4 v = x4[i];
+        const float4 sc = sc4[i];
+        n4_out[i] = make_float4((v.x * inv) * sc.x, (v.y * inv) * sc.y, (v.z * inv) * sc.z, (v.w * inv) * sc.w);
+    }
+}
+
+// Fused draft_conv_residual(side=0, add_residual=0) + Q8 pack directly into DraftQ8Block[m][width/32].
+// Grid: (width/256, m, 1), Block: (256, 1, 1) -> 1 wave per 32-element Q8 block, zero LDS, zero FP32 conv write.
+extern "C" __global__ __launch_bounds__(256) void draft_conv_pack_q8(
+        const float* __restrict__ x, const float* __restrict__ coeff, const float* __restrict__ base,
+        DraftQ8Block* __restrict__ q8_out, int width, int group, int taps) {
+    const int t = int(blockIdx.y);
+    const int groups = width / group;
+    const int tid = threadIdx.x;
+    const int c = int(blockIdx.x) * 256 + tid;
+    if (c >= width) return;
+    float val = 0.f;
+    for (int j = 0; j < taps && j <= t; ++j) {
+        const float w = base[j * width + c] + coeff[((t * 2) * taps + j) * groups + c / group];
+        val = fmaf(w, x[size_t(t - j) * width + c], val);
+    }
+    float amax = fabsf(val);
+    amax = fmaxf(amax, __shfl_xor(amax, 16, 32));
+    amax = fmaxf(amax, __shfl_xor(amax, 8, 32));
+    amax = fmaxf(amax, __shfl_xor(amax, 4, 32));
+    amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
+    amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
+    const float d = amax * (1.0f / 127.0f);
+    const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    const int q = max(-127, min(127, __float2int_rn(val * inv_d))) & 0xff;
+    const int q1 = __shfl_down(q, 1, 32);
+    const int q2 = __shfl_down(q, 2, 32);
+    const int q3 = __shfl_down(q, 3, 32);
+    const int lane = tid & 31;
+    const int nb = width >> 5;
+    const int b = (int(blockIdx.x) << 3) + (tid >> 5);
+    DraftQ8Block& dst = q8_out[size_t(t) * nb + b];
+    if ((lane & 3) == 0) dst.qs[lane >> 2] = q | (q1 << 8) | (q2 << 16) | (q3 << 24);
+    if (lane == 0) dst.d = d;
+}
+
+// Coalesced low-VGPR sudot4 Q8_0 kernels (4 lanes/block -> 100% coalesced global_load_b64, 0 LDS, ~45 VGPRs).
+extern "C" __global__ __launch_bounds__(128) void draft_qkv_cs_q8_m8(
+        const unsigned char* __restrict__ wq,
+        const unsigned char* __restrict__ wk,
+        const unsigned char* __restrict__ wv,
+        const DraftQ8Block* __restrict__ x_q8,
+        float* __restrict__ oq, float* __restrict__ ok, float* __restrict__ ov,
+        int k, int q_rows, int kv_rows) {
+    const int gid = int(blockIdx.x) * 4 + (threadIdx.x >> 5);
+    const unsigned char* bw;
+    float* out;
+    int row, stride;
+    if (gid < q_rows) { row = gid; stride = q_rows; bw = wq; out = oq; }
+    else if (gid < q_rows + kv_rows) { row = gid - q_rows; stride = kv_rows; bw = wk; out = ok; }
+    else if (gid < q_rows + 2 * kv_rows) { row = gid - q_rows - kv_rows; stride = kv_rows; bw = wv; out = ov; }
+    else return;
+    const int lane = threadIdx.x & 31;
+    const int nb = k >> 5;
+    const int j = 2 * (lane & 3);
+    const unsigned char* wr = bw + size_t(row) * nb * 34;
+    float acc[8] = {};
+    for (int b = lane >> 2; b < nb; b += 8) {
+        const unsigned char* p = wr + size_t(b) * 34;
+        const unsigned w0 = df_load_u32_a2(p + 2 + 4 * j);
+        const unsigned w1 = df_load_u32_a2(p + 6 + 4 * j);
+        const float wd = df_load_f16_a2(p);
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            const DraftQ8Block& a = x_q8[size_t(m) * nb + b];
+            int d = __builtin_amdgcn_sudot4(true, w0, true, a.qs[j], 0, false);
+            d = __builtin_amdgcn_sudot4(true, w1, true, a.qs[j + 1], d, false);
+            acc[m] = fmaf(wd * a.d, float(d), acc[m]);
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        float s = acc[m];
+        s += __shfl_xor(s, 16, 32);
+        s += __shfl_xor(s, 8, 32);
+        s += __shfl_xor(s, 4, 32);
+        s += __shfl_xor(s, 2, 32);
+        s += __shfl_xor(s, 1, 32);
+        if (!lane) out[size_t(m) * stride + row] = s;
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128) void draft_gu_silu_cs_q8_m8(
+        const unsigned char* __restrict__ wg,
+        const unsigned char* __restrict__ wu,
+        const DraftQ8Block* __restrict__ x_q8,
+        float* __restrict__ out, int k, int n) {
+    const int row = int(blockIdx.x) * 4 + (threadIdx.x >> 5);
+    if (row >= n) return;
+    const int lane = threadIdx.x & 31;
+    const int nb = k >> 5;
+    const int j = 2 * (lane & 3);
+    const unsigned char* rg = wg + size_t(row) * nb * 34;
+    const unsigned char* ru = wu + size_t(row) * nb * 34;
+    float ag[8] = {}, au[8] = {};
+    for (int b = lane >> 2; b < nb; b += 8) {
+        const unsigned char* pg = rg + size_t(b) * 34;
+        const unsigned char* pu = ru + size_t(b) * 34;
+        const unsigned g0 = df_load_u32_a2(pg + 2 + 4 * j);
+        const unsigned g1 = df_load_u32_a2(pg + 6 + 4 * j);
+        const float wdg = df_load_f16_a2(pg);
+        const unsigned u0 = df_load_u32_a2(pu + 2 + 4 * j);
+        const unsigned u1 = df_load_u32_a2(pu + 6 + 4 * j);
+        const float wdu = df_load_f16_a2(pu);
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            const DraftQ8Block& a = x_q8[size_t(m) * nb + b];
+            const int a0 = a.qs[j], a1 = a.qs[j + 1];
+            int dg = __builtin_amdgcn_sudot4(true, g0, true, a0, 0, false);
+            dg = __builtin_amdgcn_sudot4(true, g1, true, a1, dg, false);
+            int du = __builtin_amdgcn_sudot4(true, u0, true, a0, 0, false);
+            du = __builtin_amdgcn_sudot4(true, u1, true, a1, du, false);
+            ag[m] = fmaf(wdg * a.d, float(dg), ag[m]);
+            au[m] = fmaf(wdu * a.d, float(du), au[m]);
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        float g = ag[m], u = au[m];
+        g += __shfl_xor(g, 16, 32); u += __shfl_xor(u, 16, 32);
+        g += __shfl_xor(g, 8, 32);  u += __shfl_xor(u, 8, 32);
+        g += __shfl_xor(g, 4, 32);  u += __shfl_xor(u, 4, 32);
+        g += __shfl_xor(g, 2, 32);  u += __shfl_xor(u, 2, 32);
+        g += __shfl_xor(g, 1, 32);  u += __shfl_xor(u, 1, 32);
+        if (!lane) out[size_t(m) * n + row] = (g / (1.0f + expf(-g))) * u;
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128) void draft_mm_cs_q8_m8(
+        const unsigned char* __restrict__ w,
+        const DraftQ8Block* __restrict__ x_q8,
+        float* __restrict__ out, int k, int n) {
+    const int row = int(blockIdx.x) * 4 + (threadIdx.x >> 5);
+    if (row >= n) return;
+    const int lane = threadIdx.x & 31;
+    const int nb = k >> 5;
+    const int j = 2 * (lane & 3);
+    const unsigned char* wr = w + size_t(row) * nb * 34;
+    float acc[8] = {};
+    for (int b = lane >> 2; b < nb; b += 8) {
+        const unsigned char* p = wr + size_t(b) * 34;
+        const unsigned w0 = df_load_u32_a2(p + 2 + 4 * j);
+        const unsigned w1 = df_load_u32_a2(p + 6 + 4 * j);
+        const float wd = df_load_f16_a2(p);
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            const DraftQ8Block& a = x_q8[size_t(m) * nb + b];
+            int d = __builtin_amdgcn_sudot4(true, w0, true, a.qs[j], 0, false);
+            d = __builtin_amdgcn_sudot4(true, w1, true, a.qs[j + 1], d, false);
+            acc[m] = fmaf(wd * a.d, float(d), acc[m]);
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        float s = acc[m];
+        s += __shfl_xor(s, 16, 32);
+        s += __shfl_xor(s, 8, 32);
+        s += __shfl_xor(s, 4, 32);
+        s += __shfl_xor(s, 2, 32);
+        s += __shfl_xor(s, 1, 32);
+        if (!lane) out[size_t(m) * n + row] = s;
+    }
+}

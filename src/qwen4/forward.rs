@@ -225,6 +225,17 @@ mod batch;
 #[path="config.rs"]
 mod config;
 use config::*;
+// Only pinning is optional. Never suppress DMA, graph or synchronization errors.
+fn optional_pinned<T>(enabled: bool, purpose: &str, alloc: impl FnOnce() -> Result<T>) -> Option<T> {
+    if !enabled { return None; }
+    match alloc() {
+        Ok(value) => Some(value),
+        Err(err) => {
+            eprintln!("Qwen4 {purpose}: pinned allocation failed ({err}); using synchronous copies");
+            None
+        }
+    }
+}
 #[path="mtp.rs"]
 mod mtp;
 #[path="decode_graph.rs"]
@@ -539,7 +550,7 @@ impl Ops<'_>{
     if let Some(emb)=s.embed_override {
         go!(self,"hc_embed_f32",(grid(d,256).0,x.h as u32,1),256,0;emb,state,d);
     }else if let Some(p)=step{
-        go!(self,if s.embed_fmt==13{"batch_embed_q5k"}else{"batch_embed"},(grid(d,256).0,x.h as u32,1),256,0;s.embed,state,p.wrapping_byte_add(8),d);
+        go!(self,if s.embed_fmt==13{"batch_embed_q5k"}else{"batch_embed"},(grid(d,256).0,x.h as u32,1),256,0;s.embed,state,p.wrapping_byte_add(decode_graph::TOK_OFFSET),d);
     }else{
         go!(self,if s.embed_fmt==13{"hc_embed_q5k"}else{"hc_embed"},(grid(d,256).0,x.h as u32,1),256,0;s.embed,state,s.id,d);
     }
@@ -912,15 +923,30 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
     for name in "q4_router_rows q4_router_select q4_product_pack q4_merge_add hc_norm_pack hc_down_act hc_up_wave hc_mix_pack dense_proj qwen_pack_q8 hc_norm hc_low hc_mix hc_head_mix hc_add iq3_mmvq routed_projection hc_embed hc_embed_q5k ple_bf16 ple_gate ple_conv delta_controls qwen_gdn_conv_silu_l2 qwen_gdn_state_step qwen_gdn_norm_gate_pack qwen_gqa_qknorm_rope_kv qwen_gqa_half_v qsa_store qsa_norm qsa_score qsa_select qsa_mask qwen_gqa_scores qwen_gqa_probs qwen4_gqa_values qwen_moe_router_scores qwen_moe_top8_select moe_product moe_merge".split_whitespace(){
         funcs.insert(name,module.func(&CString::new(name)?)?);
     }
-    let (fused,scalar_graph,verify_graph)=(cfg.fused,cfg.scalar_graph,cfg.verify_graph);
-    let _decode_module=if fused || scalar_graph {
+    let (fused,scalar_graph)=(cfg.fused,cfg.scalar_graph);
+    // Explicit QWEN4_VERIFY_GRAPH=0/1 takes authoritative precedence over legacy QWEN4_MTP_VERIFY_GRAPH.
+    // When QWEN4_VERIFY_GRAPH is unset, explicit QWEN4_MTP_VERIFY_GRAPH=0 disables MTP verify graph.
+    let verify_graph_env = std::env::var("QWEN4_VERIFY_GRAPH").ok();
+    let legacy_mtp_env = std::env::var("QWEN4_MTP_VERIFY_GRAPH").ok();
+    let multi_verify_graph = match verify_graph_env.as_deref() {
+        Some("0") => false,
+        Some("1") => cfg.xtx,
+        _ => cfg.xtx,
+    };
+    let mtp_verify_graph = match verify_graph_env.as_deref() {
+        Some("0") => false,
+        Some("1") => cfg.xtx,
+        _ => if legacy_mtp_env.is_some() { cfg.verify_graph } else { cfg.xtx },
+    };
+    let verify_graph = mtp_verify_graph;
+    let _decode_module=if fused || scalar_graph || multi_verify_graph || mtp_verify_graph {
         let aux=LoadedModule::from_image(&hip.api,crate::hip_core::hip_images!("qwen4-mtp"))?;
         for &name in decode_graph::SYMBOLS.iter().chain(["batch_embed","batch_embed_q5k"].iter()){
             funcs.insert(name,aux.func(&CString::new(name)?)?);
         }
         Some(aux)
     }else{None};
-    eprintln!("Q4 decode fused={fused} graph={scalar_graph} verify_graph={verify_graph}");
+    eprintln!("Q4 decode fused={fused} graph={scalar_graph} verify_graph={verify_graph} multi_verify_graph={multi_verify_graph}");
     let (decode_fast,decode_bw)=(cfg.decode_fast,cfg.decode_bw);
     if decode_fast!=0 {
         for name in ["q4_decode_pair","q4_decode_ba","mtp_groups","qwen_vocab_argmax"] {
@@ -1227,10 +1253,19 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
     let (mut df_rounds,mut df_accepts,mut df_proposals,mut df_restores,mut df_pl_hits)=(0usize,0usize,0usize,0usize,0usize);
     let (mut df_draft_ms,mut df_verify_ms,mut df_inject_ms)=(0.,0.,0.);
     let df_adaptive = std::env::var("QWEN4_DFLASH_ADAPTIVE").as_deref() != Ok("0");
+    let df_cost_width = std::env::var("QWEN4_DFLASH_COST_WIDTH").as_deref() == Ok("1");
     let df_use_pl = std::env::var("QWEN4_DFLASH_PL").as_deref() == Ok("1");
+    let df_trace = std::env::var("QWEN4_DFLASH_TRACE").as_deref() == Ok("1");
+    let df_policy = DflashPolicy::from_env();
     let df_spec_sample = spec_sample && std::env::var("QWEN4_DFLASH_SAMPLE").as_deref() != Ok("0");
     let df_max_override: Option<usize> = std::env::var("QWEN4_DFLASH_VERIFY_MAX").ok().and_then(|s| s.parse().ok());
     let (mut df_ewma_hits, mut df_ewma_trials) = (0.0f64, 0.0f64);
+    let mut df_last_keep = 0usize;
+    let mut df_last_m = 0usize;
+    let mut df_full_streak = 0usize;
+    let mut df_cost_ms = DFLASH_COST_PRIOR_MS;
+    let mut df_cost_seen = [false; 4];
+    let mut df_w_counts = [0usize; 4];
     let (mut df_w4_rounds, mut df_w8_rounds) = (0usize, 0usize);
     let mut df_mm_fallback = false;
     let mut widths=[0usize;3];
@@ -1243,6 +1278,10 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
 
     hip.sync()?;
     // Raw FP32 checkpoint rows for verification without layer callbacks.
+    if !server && dflash_draft.is_some() && std::env::var_os("QWEN4_LOGITS").is_some()
+        && !cfg!(feature="qwen4-logits-test") {
+        return Err("DFlash 2 logits require the qwen4-logits-test build (tools/test_qwen4_logits.ps1)".into());
+    }
     let mut output_rows=std::env::var_os("QWEN4_LOGITS").filter(|_|!server).map(|path|{
         if std::env::var_os("QWEN4_TEST_CASES").is_some(){
             std::fs::File::create(PathBuf::from(path).join(format!("{trial}.bin")))
@@ -1390,12 +1429,23 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
             let b=verify.as_ref().unwrap();
             let target_w = if let Some(ov) = df_max_override {
                 ov.clamp(2, df.block)
-            } else if df_adaptive && df_rounds >= 2 && df_ewma_trials >= 2.0 {
+            } else if df_adaptive && df_cost_width && df_rounds >= 1 && df_ewma_trials >= 1.0 {
                 let p_hat = df_ewma_hits / df_ewma_trials;
                 if is_mm && df_rounds >= 4 && p_hat < 0.48 {
                     df_mm_fallback = true;
                     3
-                } else if p_hat < 0.58 { 3 } else if p_hat < 0.83 { 4 } else { df.block }
+                } else {
+                    dflash_cost_width(p_hat, &df_cost_ms, df.block)
+                }
+            } else if df_adaptive {
+                if is_mm && df_rounds >= 4 && df_ewma_trials >= 2.0 && (df_ewma_hits / df_ewma_trials) < 0.48 {
+                    df_mm_fallback = true;
+                    3
+                } else if is_mm && df_rounds < 2 {
+                    4
+                } else {
+                    df_policy.select(df_rounds, df_ewma_hits, df_ewma_trials, df_last_m, df_last_keep, df_full_streak, df.block)
+                }
             } else if is_mm {
                 4
             } else {
@@ -1414,12 +1464,14 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
                 inputs.extend_from_slice(&s[..s.len().min(max_rem - 1)]);
                 df_pl_hits += 1;
             } else {
-                let prop = df.propose(&hip, b, embed, embed_fmt, output, history[pos], max_rem - 1)?;
+                let prop = df.propose(&hip, b, embed, embed_fmt, output, history[pos], max_rem - 1, events.as_mut())?;
                 inputs.extend_from_slice(&prop[..(max_rem - 1).min(prop.len())]);
             }
-            df_draft_ms += t_draft.elapsed().as_secs_f64() * 1000.;
+            let round_draft_ms = t_draft.elapsed().as_secs_f64() * 1000.;
+            df_draft_ms += round_draft_ms;
             let m = inputs.len();
             if m <= 4 { df_w4_rounds += 1; } else { df_w8_rounds += 1; }
+            if let Some(slot) = dflash_width_slot(m) { df_w_counts[slot] += 1; }
             let t_verify = Instant::now();
             let mut staged = history.clone();
             staged.extend_from_slice(&inputs[1..]);
@@ -1427,57 +1479,108 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
             for j in pos..pos+m {
                 gather_ple_rows(&ple, t.row_bytes, data, &staged, j, staged[j], &mut rows, &mut bytes);
             }
-            let features = gpu.upload(&bytes)?;
-            {
-                let sink = df.tap_sink(0, m);
-                if let Some(mm_in) = &mm {
-                    let vp = mm_verify_pos_buf.as_ref().unwrap();
-                    let mut p3_v = Vec::with_capacity(m);
-                    for j in 0..m {
-                        let p = (pos + j) as i32;
-                        let rp = p - mm_in.mrope_delta;
-                        p3_v.push([p, rp, rp, rp]);
-                    }
-                    let p3_bytes = unsafe { std::slice::from_raw_parts(p3_v.as_ptr().cast::<u8>(), m * 16) };
-                    hip.copy_h2d_sync(vp.ptr(), p3_bytes)?;
-                    let bmm = batch::BatchMultimodal { embeds: &[], pos_3d: vp.ptr(), freq_base };
-                    b.run_mm(&layers, &pl, embed, embed_fmt, &inputs, features, pos, pos_buf.offset(pos*4), &mut None, Some(&sink), &bmm)?;
-                } else {
-                    b.run(&layers, &pl, embed, embed_fmt, &inputs, features, pos, pos_buf.offset(pos*4), &mut None, None, false, false, Some(&sink))?;
-                }
-            }
-            // Project logits for all m rows into contiguous b.scratch_logits() (1 pass for m=2,3,4,8)
             let out_all = b.scratch_logits();
-            if matches!(m, 2 | 3 | 4 | 8) && decode_bw & BW_DENSE != 0 && output.fmt == 14 {
-                let q8_bytes = (d / 32) * 40;
-                for j in 0..m {
-                    o.hc(b.residual().wrapping_byte_add(j * h * 4), &head)?;
-                    mtp::copy(&hip, av.up.wrapping_byte_add(j * q8_bytes), av.packed, q8_bytes)?;
-                }
-                if m == 8 {
-                    go!(o, "q4_bw_q6_m8", (grid(output.n, 4).0, 1, 1), 128, 0;
-                        output.w, av.up, out_all, output.k, output.n);
-                } else if m == 2 {
-                    let rp = o.funcs.contains_key("q4_bw_q6_rp_m2");
-                    let kname = if rp { "q4_bw_q6_rp_m2" } else { "q4_bw_q6_m2" };
-                    let lp1 = out_all.wrapping_byte_add(vocab * 4);
-                    go!(o, kname, (grid(output.n, 4).0, 1, 1), 128, 0;
-                        output.w, av.up, av.up.wrapping_byte_add(q8_bytes), out_all, lp1, output.k, output.n);
+            // Multi-width verify HIP Graph (m=2,3,4,8); requires PinnedBox async I/O in dflash.rs
+            // to avoid WDDM command-ring stalls. Controlled by QWEN4_VERIFY_GRAPH=0 or
+            // QWEN4_DFLASH_VERIFY_GRAPH=0.
+            let df_capture = std::env::var("QWEN4_DFLASH_VERIFY_GRAPH").as_deref() != Ok("0")
+                && multi_verify_graph
+                && !is_mm
+                && !df_spec_sample
+                && matches!(m, 2 | 3 | 4 | 8)
+                && !(o.compact_sparse && pos + m >= FIRST_SPARSE)
+                && count >= 16
+                && !profile
+                && trace.is_none()
+                && audit.is_none();
+            let df_hc_add_fuse = phase20_flag(&hip, "QWEN4_P20_HC_ADD_FUSE")
+                && decode_bw & BW_DENSE != 0;
+            #[cfg(feature="qwen4-logits-test")]
+            if output_rows.is_some() && (!matches!(m,2|3|4|8) || df_spec_sample
+                || decode_bw & BW_DENSE == 0 || output.fmt != 14 || output.k != 2048
+                || std::env::var("QWEN4_HEAD_ARGMAX_FUSED").as_deref() == Ok("0")) {
+                return Err("audit requires the greedy fused Q6 head".into());
+            }
+            let run_df_heads = |greedy: bool| -> Result<bool> {
+                if matches!(m, 2 | 3 | 4 | 8) && decode_bw & BW_DENSE != 0 && output.fmt == 14 {
+                    if !b.dflash_head_hc(&head, av.up, m)? {
+                        let q8_bytes = (d / 32) * 40;
+                        for j in 0..m {
+                            o.hc(b.residual().wrapping_byte_add(j * h * 4), &head)?;
+                            mtp::copy(&hip, av.up.wrapping_byte_add(j * q8_bytes), av.packed, q8_bytes)?;
+                        }
+                    }
+                    if greedy && b.dflash_q6_argmax(output, av.up, m, vocab)? {
+                        return Ok(true);
+                    }
+                    if m == 8 {
+                        go!(o, "q4_bw_q6_m8", (grid(output.n, 4).0, 1, 1), 128, 0;
+                            output.w, av.up, out_all, output.k, output.n);
+                    } else if m == 2 {
+                        let q8_bytes = (d / 32) * 40;
+                        let rp = o.funcs.contains_key("q4_bw_q6_rp_m2");
+                        let kname = if rp { "q4_bw_q6_rp_m2" } else { "q4_bw_q6_m2" };
+                        let lp1 = out_all.wrapping_byte_add(vocab * 4);
+                        go!(o, kname, (grid(output.n, 4).0, 1, 1), 128, 0;
+                            output.w, av.up, av.up.wrapping_byte_add(q8_bytes), out_all, lp1, output.k, output.n);
+                    } else {
+                        let rp = o.funcs.contains_key("q4_bw_q6_rp_m4");
+                        let kname = match (rp, m) {
+                            (true, 3) => "q4_bw_q6_rp_m3",
+                            (true, _) => "q4_bw_q6_rp_m4",
+                            (false, 3) => "q4_bw_q6_m3",
+                            _ => "q4_bw_q6_m4",
+                        };
+                        go!(o, kname, (grid(output.n, 4).0, 1, 1), 128, 0;
+                            output.w, av.up, out_all, output.k, output.n);
+                    }
                 } else {
-                    let rp = o.funcs.contains_key("q4_bw_q6_rp_m4");
-                    let kname = match (rp, m) {
-                        (true, 3) => "q4_bw_q6_rp_m3",
-                        (true, _) => "q4_bw_q6_rp_m4",
-                        (false, 3) => "q4_bw_q6_m3",
-                        _ => "q4_bw_q6_m4",
-                    };
-                    go!(o, kname, (grid(output.n, 4).0, 1, 1), 128, 0;
-                        output.w, av.up, out_all, output.k, output.n);
+                    for j in 0..m {
+                        o.hc(b.residual().wrapping_byte_add(j * h * 4), &head)?;
+                        o.dense(output, av.packed, out_all.wrapping_byte_add(j * vocab * 4))?;
+                    }
                 }
+                Ok(false)
+            };
+            if df_capture {
+                let sink = df.tap_sink(0, m);
+                graphs.run_tagged(1, true, true, pos, &inputs, &bytes, &gpu, |step, features| {
+                    b.run(&layers, &pl, embed, embed_fmt, &inputs, features, pos, step.unwrap_or_else(|| pos_buf.offset(pos * 4)), &mut None, None, step.is_some(), df_hc_add_fuse, Some(&sink))?;
+                    if !run_df_heads(true)? {
+                        for j in 0..m {
+                            b.reduce(out_all.wrapping_byte_add(j * vocab * 4), vocab, j)?;
+                        }
+                    }
+                    Ok(())
+                })?;
             } else {
-                for j in 0..m {
-                    o.hc(b.residual().wrapping_byte_add(j * h * 4), &head)?;
-                    o.dense(output, av.packed, out_all.wrapping_byte_add(j * vocab * 4))?;
+                if let Some(ev) = &mut events { ev.restart()?; }
+                let features = gpu.upload(&bytes)?;
+                {
+                    let sink = df.tap_sink(0, m);
+                    if let Some(mm_in) = &mm {
+                        let vp = mm_verify_pos_buf.as_ref().unwrap();
+                        let mut p3_v = Vec::with_capacity(m);
+                        for j in 0..m {
+                            let p = (pos + j) as i32;
+                            let rp = p - mm_in.mrope_delta;
+                            p3_v.push([p, rp, rp, rp]);
+                        }
+                        let p3_bytes = unsafe { std::slice::from_raw_parts(p3_v.as_ptr().cast::<u8>(), m * 16) };
+                        hip.copy_h2d_sync(vp.ptr(), p3_bytes)?;
+                        let bmm = batch::BatchMultimodal { embeds: &[], pos_3d: vp.ptr(), freq_base };
+                        b.run_mm(&layers, &pl, embed, embed_fmt, &inputs, features, pos, pos_buf.offset(pos*4), &mut events, Some(&sink), &bmm)?;
+                    } else {
+                        b.run(&layers, &pl, embed, embed_fmt, &inputs, features, pos, pos_buf.offset(pos*4), &mut events, None, false, df_hc_add_fuse, Some(&sink))?;
+                    }
+                }
+                let fused_argmax = run_df_heads(!df_spec_sample)?;
+                if let Some(ev) = &mut events { ev.mark("df_heads")?; }
+                if !df_spec_sample && !fused_argmax {
+                    for j in 0..m {
+                        b.reduce(out_all.wrapping_byte_add(j * vocab * 4), vocab, j)?;
+                    }
+                    if let Some(ev) = &mut events { ev.mark("df_reduce")?; }
                 }
             }
             let (out_tokens, keep) = if df_spec_sample {
@@ -1516,9 +1619,6 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
                 let k = accepted_toks.len();
                 (accepted_toks, k)
             } else {
-                for j in 0..m {
-                    b.reduce(out_all.wrapping_byte_add(j * vocab * 4), vocab, j)?;
-                }
                 let ids = b.read_ids(m, vocab)?;
                 let mut k = mtp::accepted(&inputs, &ids[..m]) + 1;
                 if let Some(end) = ids[..k].iter().position(|&v| v as u64 == ple.eos || ends.contains(&(v as usize))) {
@@ -1526,22 +1626,45 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
                 }
                 (ids[..k].to_vec(), k)
             };
+            // Read only committed rows, outside graph capture, before rollback.
+            #[cfg(feature="qwen4-logits-test")]
+            if let Some(file) = output_rows.as_mut() {
+                use std::io::Write;
+                for j in 0..keep {
+                    hip.copy_d2h_sync(&mut host, b.audit_logits().wrapping_byte_add(j*vocab*4))?;
+                    file.write_all(&host)?;
+                }
+                eprintln!("AUD pos={pos} width={m} keep={keep} graph={df_capture}");
+            }
             if keep < m {
                 b.restore(&layers, &pl, pos, m, keep)?;
                 df_restores += 1;
+                if let Some(ev) = &mut events { ev.mark("df_restore")?; }
             }
-            df_verify_ms += t_verify.elapsed().as_secs_f64() * 1000.;
+            if let Some(ev) = &events {
+                for (label, ms) in ev.totals()? { *sums[1].entry(label).or_default() += f64::from(ms); }
+            }
+            let round_verify_ms = t_verify.elapsed().as_secs_f64() * 1000.;
+            df_verify_ms += round_verify_ms;
             let t_inj = Instant::now();
             df.inject(&hip, keep)?;
-            df_inject_ms += t_inj.elapsed().as_secs_f64() * 1000.;
+            let round_inject_ms = t_inj.elapsed().as_secs_f64() * 1000.;
+            df_inject_ms += round_inject_ms;
             if lookup_used {
                 if keep == 1 { pl_cooldown = 2; }
             } else {
                 if pl_cooldown > 0 { pl_cooldown -= 1; }
                 let hits = (keep - 1) as f64;
                 let trials = if keep < m { keep as f64 } else { (m - 1) as f64 };
-                df_ewma_hits = df_ewma_hits * 0.85 + hits;
-                df_ewma_trials = df_ewma_trials * 0.85 + trials;
+                df_ewma_hits = df_ewma_hits * df_policy.decay + hits;
+                df_ewma_trials = df_ewma_trials * df_policy.decay + trials;
+                if keep == m { df_full_streak += 1; } else { df_full_streak = 0; }
+                df_last_m = m;
+                df_last_keep = keep;
+                dflash_update_cost(&mut df_cost_ms, &mut df_cost_seen, m, round_draft_ms + round_verify_ms + round_inject_ms);
+            }
+            if df_trace {
+                eprintln!("DF_RD pos={pos} m={m} keep={keep} rd_ms={:.2}", round_draft_ms + round_verify_ms + round_inject_ms);
             }
             df_rounds += 1;
             df_proposals += m - 1;
@@ -1640,7 +1763,9 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
             for j in pos..pos+m{
                 gather_ple_rows(&ple,t.row_bytes,data,&staged,j,staged[j],&mut rows,&mut bytes);
             }
-            let capture=verify_graph && m==2 && count>=16 && !profile && trace.is_none() && audit.is_none();
+            let graph_m_ok = mtp_verify_graph && matches!(m, 2 | 3 | 4);
+            let compact_safe = !(o.compact_sparse && pos + m >= FIRST_SPARSE);
+            let capture = graph_m_ok && compact_safe && count >= 16 && !profile && trace.is_none() && audit.is_none();
             let mut saved=Vec::new();
             let mut heads=||->Result<()>{
                 if (2..=4).contains(&m) && decode_bw&BW_DENSE!=0 && output.fmt==14 {
@@ -1894,12 +2019,17 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
     let decode_ms=start.elapsed().as_secs_f64()*1000.-prompt_ms;
     let mut report=json!({"graph_builds":&graphs.builds[builds..],"graph_launches":[graphs.launches[0]-launches[0],graphs.launches[1]-launches[1]],"tiles":width>1 && std::env::var("QWEN4_PREFILL_TILES").as_deref()!=Ok("0"),"batch":width,"cache_n":cache_n,"prompt":n,"finish_reason":finish,"generated":&history[n..],"prompt_ms":prompt_ms,"decode_ms":decode_ms,
         "decode_steps":history.len()-n-1,"profile":profile,"moe_wave":moe_wave,"hc_fused":hc_fused,"parallel":parallel,"split_steps":if parallel{(history.len()-1).saturating_sub(SPLIT_AFTER)}else{0},"hip_ms":sums,"gather_ms":gather_ms,"trunk_bytes":total});
-    if let Some(df)=&dflash_draft{
+    if let Some(df)=&mut dflash_draft{
         let al = if df_rounds > 0 { (df_accepts + df_rounds) as f64 / df_rounds as f64 } else { 0.0 };
         report["dflash"]=json!({"block":df.block,"taps":df.taps,"rounds":df_rounds,"w4_rounds":df_w4_rounds,"w8_rounds":df_w8_rounds,
-            "proposals":df_proposals,"accepted":df_accepts,"al":al,"draft_ms":df_draft_ms,"verify_ms":df_verify_ms,
+            "widths":df_w_counts,"cost_ms":df_cost_ms,"proposals":df_proposals,"accepted":df_accepts,"al":al,"draft_ms":df_draft_ms,"verify_ms":df_verify_ms,
             "inject_ms":df_inject_ms,"restores":df_restores,"pl_hits":df_pl_hits});
-        if server { eprintln!("{}", json!({"event":"qwen4_dflash","stats":report["dflash"]})); }
+        if server {
+            eprintln!("{}", json!({"event":"qwen4_dflash","stats":report["dflash"]}));
+            if profile {
+                eprintln!("{}", json!({"event":"qwen4_dflash_prof","verify_hip_ms":sums[1],"draft_hip_ms":df.take_profile()}));
+            }
+        }
     }
     if let Some(a)=&draft{
         report["mtp"]=json!({"enabled":enabled,"width":a.width,"mtp_load_ms":load_ms,"draft_ms":draft_ms,
@@ -1967,6 +2097,136 @@ fn dflash_pl_want(max_rem: usize) -> usize {
     max_rem.saturating_sub(1)
 }
 
+const DFLASH_WIDTHS: [usize; 4] = [2, 3, 4, 8];
+// Empirical RX 7900 XTX round times (ms) with Phase 19-B/C/D active; ratios [0.86, 0.96, 1.00, 1.34].
+const DFLASH_COST_PRIOR_MS: [f64; 4] = [10.5, 11.7, 12.2, 16.4];
+
+#[derive(Clone, Copy)]
+struct DflashPolicy {
+    start_w: usize,
+    lo: f64,
+    hi: f64,
+    decay: f64,
+    brake: bool,
+    streak_up: usize,
+    min_rounds: usize,
+}
+
+impl DflashPolicy {
+    fn from_env() -> Self {
+        let mut p = Self {
+            start_w: 8,
+            lo: 0.58,
+            hi: 0.83,
+            decay: 0.85,
+            brake: false,
+            streak_up: 0,
+            min_rounds: 2,
+        };
+        if let Ok(raw) = std::env::var("QWEN4_DFLASH_POLICY") {
+            let parts: Vec<&str> = raw.split(':').collect();
+            if parts.first().copied() == Some("emp") && parts.len() >= 7 {
+                if let Ok(v) = parts[1].parse() { p.start_w = v; }
+                if let Ok(v) = parts[2].parse() { p.lo = v; }
+                if let Ok(v) = parts[3].parse() { p.hi = v; }
+                if let Ok(v) = parts[4].parse() { p.decay = v; }
+                p.brake = parts[5] == "1";
+                if let Ok(v) = parts[6].parse() { p.streak_up = v; }
+                p.min_rounds = parts.get(7).and_then(|s| s.parse().ok()).unwrap_or(1);
+            }
+        }
+        p
+    }
+
+    #[inline]
+    fn select(&self, rounds: usize, hits: f64, trials: f64, last_m: usize, last_keep: usize, full_streak: usize, max_block: usize) -> usize {
+        if rounds < self.min_rounds || trials < 1.0 {
+            if rounds >= 1 && self.streak_up > 0 && full_streak >= self.streak_up && last_m >= 4 {
+                return max_block;
+            }
+            return self.start_w.min(max_block);
+        }
+        let p_hat = hits / trials;
+        let mut w = if p_hat < self.lo {
+            3
+        } else if p_hat < self.hi {
+            4
+        } else {
+            max_block
+        };
+        if self.streak_up > 0 && full_streak >= self.streak_up && last_m >= 4 {
+            w = max_block;
+        }
+        if self.brake && last_keep <= 1 && w > 4 {
+            w = 4;
+        }
+        w.min(max_block)
+    }
+}
+
+#[inline]
+fn dflash_width_slot(w: usize) -> Option<usize> {
+    match w {
+        2 => Some(0),
+        3 => Some(1),
+        4 => Some(2),
+        8 => Some(3),
+        _ => None,
+    }
+}
+
+/// Phase 19-E: Cost-aware speculative width selection maximizing E[AL(w, p)] / T_round(w)
+/// using the geometric acceptance model E[AL(w, p)] = (1 - p^w) / (1 - p).
+fn dflash_cost_width(p_hat: f64, cost_ms: &[f64; 4], max_block: usize) -> usize {
+    let p = p_hat.clamp(0.05, 0.995);
+    let mut best_w = 4usize.min(max_block);
+    let mut best_tps = -1.0f64;
+    for (slot, &w) in DFLASH_WIDTHS.iter().enumerate() {
+        if w > max_block {
+            continue;
+        }
+        let expected_al = if (1.0 - p).abs() < 1e-6 {
+            w as f64
+        } else {
+            (1.0 - p.powi(w as i32)) / (1.0 - p)
+        };
+        let t = cost_ms[slot].max(0.5);
+        let tps = expected_al / t;
+        if tps > best_tps {
+            best_tps = tps;
+            best_w = w;
+        }
+    }
+    best_w
+}
+
+/// Updates live EWMA round cost for width `w` with outlier clamping and monotonic ratio floors
+/// so single-round jitter or async inject billing cannot trap the controller in a suboptimal width.
+fn dflash_update_cost(cost_ms: &mut [f64; 4], seen: &mut [bool; 4], w: usize, round_ms: f64) {
+    let Some(slot) = dflash_width_slot(w) else { return };
+    if !(round_ms.is_finite() && round_ms > 0.5 && round_ms < 2000.0) {
+        return;
+    }
+    if !seen[slot] {
+        cost_ms[slot] = round_ms;
+        seen[slot] = true;
+        let ratio = round_ms / DFLASH_COST_PRIOR_MS[slot];
+        for i in 0..4 {
+            if !seen[i] {
+                cost_ms[i] = (DFLASH_COST_PRIOR_MS[i] * ratio).clamp(1.0, 2000.0);
+            }
+        }
+    } else {
+        let clamped = round_ms.clamp(cost_ms[slot] * 0.75, cost_ms[slot] * 1.35);
+        cost_ms[slot] = cost_ms[slot] * 0.85 + clamped * 0.15;
+    }
+    // Enforce realistic monotonic ratios anchored to w=4 so unvisited slots stay calibrated.
+    let base4 = cost_ms[2].max(1.0);
+    cost_ms[0] = cost_ms[0].clamp(base4 * 0.84, base4 * 0.94);
+    cost_ms[1] = cost_ms[1].clamp(base4 * 0.94, base4 * 0.99);
+    cost_ms[3] = cost_ms[3].clamp(base4 * 1.25, base4 * 1.65);
+}
+
 #[cfg(test)]
 mod audit_tests {
     use super::*;
@@ -1985,5 +2245,60 @@ mod audit_tests {
         assert_eq!(dflash_pl_want(4), 3);
         assert_eq!(dflash_pl_want(8), 7);
         assert_eq!(dflash_pl_want(1), 0);
+    }
+
+    #[test]
+    fn dflash_cost_width_maximizes_expected_throughput() {
+        let costs = [10.5, 11.7, 12.2, 16.4];
+        assert_eq!(dflash_cost_width(0.25, &costs, 8), 2);
+        assert_eq!(dflash_cost_width(0.50, &costs, 8), 4);
+        assert_eq!(dflash_cost_width(0.70, &costs, 8), 4);
+        assert_eq!(dflash_cost_width(0.82, &costs, 8), 8);
+        assert_eq!(dflash_cost_width(0.96, &costs, 8), 8);
+        // Rescaling unmeasured slots tracks longer-context latency proportionally
+        let mut live = DFLASH_COST_PRIOR_MS;
+        let mut seen = [false; 4];
+        dflash_update_cost(&mut live, &mut seen, 8, 32.8);
+        assert!((live[3] - 32.8).abs() < 1e-6);
+        assert!((live[2] - 24.4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn phase20_master_toggle_and_overrides() {
+        assert!(phase20_flag_from(true, true, None, None));
+        assert!(!phase20_flag_from(true, false, None, None));
+        assert!(phase20_flag_from(true, false, Some("1"), None));
+        assert!(phase20_flag_from(true, false, None, Some("1")));
+        for master in [None, Some("0"), Some("1"), Some("invalid")] {
+            for specific in [None, Some("0"), Some("1"), Some("invalid")] {
+                assert!(!phase20_flag_from(false, true, master, specific));
+                if matches!(master, Some("0" | "invalid")) || matches!(specific, Some("0" | "invalid")) {
+                    assert!(!phase20_flag_from(true, true, master, specific));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pinned_allocation_is_optional() {
+        assert_eq!(optional_pinned::<u32>(false, "test", || panic!("disabled")), None);
+        assert_eq!(optional_pinned::<u32>(true, "test", || Err("hipHostMalloc".into())), None);
+        assert_eq!(optional_pinned(true, "test", || Ok(42)), Some(42));
+    }
+
+    #[test]
+    fn dflash_policy_select_defaults_and_brake() {
+        let p = DflashPolicy {
+            start_w: 8, lo: 0.58, hi: 0.83, decay: 0.85,
+            brake: false, streak_up: 0, min_rounds: 2,
+        };
+        assert_eq!(p.select(0, 0.0, 0.0, 0, 0, 0, 8), 8);
+        assert_eq!(p.select(1, 2.0, 7.0, 8, 3, 0, 8), 8);
+        assert_eq!(p.select(2, 4.0, 10.0, 8, 3, 0, 8), 3);
+        assert_eq!(p.select(2, 7.0, 10.0, 4, 3, 0, 8), 4);
+        assert_eq!(p.select(2, 9.0, 10.0, 4, 4, 1, 8), 8);
+        let mut pb = p;
+        pb.brake = true;
+        assert_eq!(pb.select(2, 9.0, 10.0, 8, 1, 0, 8), 4);
     }
 }

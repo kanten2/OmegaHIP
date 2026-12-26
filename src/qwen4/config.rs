@@ -49,7 +49,7 @@ pub(super) const BW_SYMBOLS: [&str; 39] = [
     "q4_bw_hc_up_mix_q8_m3",
     "q4_bw_hc_up_mix_q8_m4",
 ];
-pub(super) const BW_MTP_SYMBOLS: [&str; 19] = [
+pub(super) const BW_MTP_SYMBOLS: [&str; 48] = [
     "q4_bw_q8_pair_m2",
     "q4_bw_q8_pair_m3",
     "q4_bw_q8_pair_m4",
@@ -69,7 +69,55 @@ pub(super) const BW_MTP_SYMBOLS: [&str; 19] = [
     "q4_bw_moe_down_sub16_dedup_iq4xs",
     "q4_bw_moe_down_sub16_dedup_iq3s",
     "q4_bw_moe_down_q4k_dedup",
+    "q4_bw_hc_up_mix_q8_m8",
+    "q4_bw_hc_up_mix_q6_wide",
+    "q4_bw_q6_argmax_m2",
+    "q4_bw_q6_argmax_m3",
+    "q4_bw_q6_argmax_m4",
+    "q4_bw_q6_argmax_m8",
+    "q4_bw_argmax_batch_pass2",
+    "q4_bw_q6_lds_m8",
+    "q4_bw_hc_head_mix_pack",
+    "q4_gdn_state_step_s0",
+    "q4_gdn_restore_all",
+    "q4_bw_router_shared_gu_m2",
+    "q4_bw_router_shared_gu_m3",
+    "q4_bw_router_shared_gu_m4",
+    "q4_bw_router_shared_gu_m8",
+    "q4_router_select_dedup",
+    "q4_bw_moe_down_shared_iq4xs_m2",
+    "q4_bw_moe_down_shared_iq4xs_m3",
+    "q4_bw_moe_down_shared_iq4xs_m4",
+    "q4_bw_moe_down_shared_iq4xs_m8",
+    "q4_bw_moe_down_shared_iq3s_m2",
+    "q4_bw_moe_down_shared_iq3s_m3",
+    "q4_bw_moe_down_shared_iq3s_m4",
+    "q4_bw_moe_down_shared_iq3s_m8",
+    "q4_bw_moe_down_shared_q4k_m2",
+    "q4_bw_moe_down_shared_q4k_m3",
+    "q4_bw_moe_down_shared_q4k_m4",
+    "q4_bw_moe_down_shared_q4k_m8",
+    "q4_merge_add_norm_pack",
 ];
+
+// Only verified XTX cards may use Phase 20. A master rollback always wins.
+pub(super) fn phase20_flag_from(xtx: bool, auto: bool, master: Option<&str>, specific: Option<&str>) -> bool {
+    if !xtx || !matches!(master, None | Some("1")) {
+        return false;
+    }
+    match specific {
+        None => auto || master == Some("1"),
+        Some(value) => value == "1",
+    }
+}
+
+#[inline]
+pub(super) fn phase20_flag(hip: &super::QwenHip, name: &str) -> bool {
+    if !hip.api.verified_xtx { return false; }
+    let master = std::env::var("QWEN4_PHASE20").ok();
+    let specific = std::env::var(name).ok();
+    phase20_flag_from(true, crate::autoconfig::autoconfig_enabled(), master.as_deref(), specific.as_deref())
+}
 
 pub(super) fn bw_mask(eligible: bool, setting: Option<&str>) -> Result<u8> {
     let Some(raw) = setting else {
@@ -249,8 +297,10 @@ impl Qwen4Config {
             || std::env::var("QWEN4_GQA_PARALLEL").map_or(server || use_mtp, |v| v == "1");
         let coarse = !server && std::env::var("QWEN4_PROFILE").as_deref() == Ok("coarse");
         let detail = !server && std::env::var("QWEN4_PROFILE").as_deref() == Ok("detail");
-        let profile =
-            coarse || detail || !server && std::env::var("QWEN4_PROFILE").as_deref() == Ok("1");
+        let profile = coarse
+            || detail
+            || (!server && std::env::var("QWEN4_PROFILE").as_deref() == Ok("1"))
+            || std::env::var("QWEN4_DFLASH_PROF").as_deref() == Ok("1");
         let ple_mode = std::env::var("QWEN4_PLE_MODE").unwrap_or_else(|_| "mmap".into());
         if !matches!(ple_mode.as_str(), "mmap" | "ram") {
             return Err("expected QWEN4_PLE_MODE=mmap|ram".into());

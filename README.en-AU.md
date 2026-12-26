@@ -7,12 +7,12 @@
 
 The native HIP engine includes a chat interface in 10 languages. You don't need to install Python or the ROCm SDK.
 
-> **Code generation 276.84 tok/s**　·　**General writing 160.10 tok/s**<br>
+> **Code generation 290.86 tok/s**　·　**General writing 226.71 tok/s**<br>
 > RX 7900 XTX · Qwen4-35B-A3B UD-IQ4_XS · DFlash 2 Q8_0 · T = 0
 >
 > In a Qwen4 restart test, restoring 25,203 tokens from NVMe let OmegaHIP finish a follow-up answer in **0.416 seconds**.
 
-**[Download for Windows x64](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.6)** · [Release notes · v0.1.6](release/v1/RELEASE_NOTES.en-AU.md)
+**[Download for Windows x64](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.7)** · [Release notes · v0.1.7](release/v1/RELEASE_NOTES.en-AU.md)
 
 ## Get started
 
@@ -31,14 +31,21 @@ Qwen3.5-9B · Qwen3.5-27B · Qwen3.6-35B-A3B · Qwen3.8-27B · Qwen4-35B-A3B · 
 
 ## Measured performance · RX 7900 XTX 24 GiB
 
-**Qwen4-35B-A3B** · UD-IQ4_XS · DFlash 2 Q8_0 · T = 0
+**Qwen4-35B-A3B · DFlash 2 Q8_0 · tok/s**<br>
+RX 7900 XTX · `ctx=4096` · `T=0` · ABBA (OFF → ON → ON → OFF) · `6222F619`
 
-| Task | Result |
-|---|---:|
-| General writing (511 tokens) | **160.10 tok/s** |
-| Code generation (255 tokens) | **276.84 tok/s** |
+| Quantisation | Phase 20 | Prose (511) | Japanese (255) | Python (255) | Sequences (95) |
+|---|---|---:|---:|---:|---:|
+| `UD-IQ4_XS` | OFF | 210.37 | 192.36 | 264.77 | 266.48 |
+| `UD-IQ4_XS` | ON | **226.71** | **207.10** | **290.86** | **286.69** |
+| `UD-IQ3_XXS` | OFF | 198.92 | 205.46 | 245.60 | 364.11 |
+| `UD-IQ3_XXS` | ON | **214.97** | **222.69** | **286.66** | **411.55** |
 
-**Vision Bench 1** · 7 × 250 · **1644 / 1750**<br>
+Phase 20 is enabled only on a verified RX 7900 XTX. Phase 20 speeds up all eight tests in both orders. If pinned memory is unavailable, transfers fall back to synchronous copies. `QWEN4_PHASE20=0` overrides individual switches.
+
+Counts exclude the first output token. Each rate is the mean of two runs, excluding prompt processing.
+
+**Vision Bench 1 (v0.1.6)** · 7 × 250 · **1644 / 1750**<br>
 **Model switching** · v0.1.5 · median across 110 directions · **4.96 s**
 
 Hardware testing covers the RX 7900 XTX only. FP16 WMMA image processing can change OCR results and answers.
@@ -49,7 +56,8 @@ Full guide · [English](README.md) · [日本語](README.ja.md)
 
 | Version | What changed |
 |---|---|
-| **[v0.1.6](release/v1/RELEASE_NOTES.en-AU.md)** | Image and document input, persistent NVMe cache and a 10-language chat UI |
+| **[v0.1.7](release/v1/RELEASE_NOTES.en-AU.md)** | Faster Qwen4 DFlash 2 decode, three-tier KV cache and Inkling tool calls with images |
+| [v0.1.6](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.6) | Image and document input, persistent NVMe cache and a 10-language chat UI |
 | [v0.1.5](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.5)<br>2026-12-24 | Qwen4 DFlash 2, more 4-bit formats and Open WebUI integration |
 | [v0.1.4](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.4)<br>2026-12-22 | Muse Glimmer 1.5 and a choice of Standard or Fast prompt processing |
 | [v0.1.3](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.3)<br>2026-12-21 | Adaptive MTP and faster long prompts for Qwen4 |

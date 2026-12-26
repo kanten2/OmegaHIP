@@ -7,10 +7,10 @@
 
 네이티브 HIP 엔진과 10개 언어를 지원하는 채팅 화면이 포함됩니다. Python이나 ROCm SDK를 설치할 필요가 없습니다.
 
-> **코드 생성 276.84 tok/s**　·　**일반 문장 생성 160.10 tok/s**<br>
+> **코드 생성 290.86 tok/s**　·　**일반 문장 생성 226.71 tok/s**<br>
 > RX 7900 XTX · Qwen4-35B-A3B UD-IQ4_XS · DFlash 2 Q8_0 · T = 0
 
-**[Windows x64 다운로드](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.6)** · [릴리스 노트 · v0.1.6](release/v1/RELEASE_NOTES.ko.md)
+**[Windows x64 다운로드](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.7)** · [릴리스 노트 · v0.1.7](release/v1/RELEASE_NOTES.ko.md)
 
 ## 시작하기
 
@@ -29,14 +29,21 @@ Qwen3.5-9B · Qwen3.5-27B · Qwen3.6-35B-A3B · Qwen3.8-27B · Qwen4-35B-A3B · 
 
 ## 성능 측정 · RX 7900 XTX 24 GiB
 
-**Qwen4-35B-A3B** · UD-IQ4_XS · DFlash 2 Q8_0 · T = 0
+**Qwen4-35B-A3B · DFlash 2 Q8_0 · tok/s**<br>
+RX 7900 XTX · `ctx=4096` · `T=0` · ABBA (OFF → ON → ON → OFF) · `6222F619`
 
-| 작업 | 결과 |
-|---|---:|
-| 일반 문장 생성 (511 tokens) | **160.10 tok/s** |
-| 코드 생성 (255 tokens) | **276.84 tok/s** |
+| 양자화 | Phase 20 | 일반 문장 (511) | 일본어 (255) | Python (255) | 수열 (95) |
+|---|---|---:|---:|---:|---:|
+| `UD-IQ4_XS` | OFF | 210.37 | 192.36 | 264.77 | 266.48 |
+| `UD-IQ4_XS` | ON | **226.71** | **207.10** | **290.86** | **286.69** |
+| `UD-IQ3_XXS` | OFF | 198.92 | 205.46 | 245.60 | 364.11 |
+| `UD-IQ3_XXS` | ON | **214.97** | **222.69** | **286.66** | **411.55** |
 
-**Vision Bench 1** · 7 × 250 · **1644 / 1750**<br>
+Phase 20은 RX 7900 XTX로 확인된 경우에만 활성화됩니다. 두 실행 순서 모두 8개 과제 전부에서 속도가 향상됐습니다. 고정 메모리 할당에 실패하면 동기 전송으로 전환합니다. `QWEN4_PHASE20=0`은 개별 설정보다 우선합니다.
+
+괄호 안은 첫 출력 토큰을 제외한 토큰 수입니다. 생성 속도는 입력 처리 시간을 제외한 두 번의 실행 평균입니다.
+
+**Vision Bench 1 (v0.1.6)** · 7 × 250 · **1644 / 1750**<br>
 **모델 전환** · v0.1.5 · 110개 방향 중앙값 · **4.96 s**
 
 실제 하드웨어 테스트는 RX 7900 XTX에서만 진행했습니다. FP16 WMMA 이미지 처리는 OCR과 답변에 영향을 줄 수 있습니다.
@@ -47,7 +54,8 @@ Qwen3.5-9B · Qwen3.5-27B · Qwen3.6-35B-A3B · Qwen3.8-27B · Qwen4-35B-A3B · 
 
 | 버전 | 주요 기능 |
 |---|---|
-| **[v0.1.6](release/v1/RELEASE_NOTES.ko.md)** | 이미지·문서 입력, NVMe 캐시 복원 및 10개 언어 채팅 화면 |
+| **[v0.1.7](release/v1/RELEASE_NOTES.ko.md)** | Qwen4 DFlash 2 생성 속도 개선, 3단계 KV 캐시 및 Inkling 이미지와 도구 호출 동시 사용 지원 |
+| [v0.1.6](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.6) | 이미지·문서 입력, NVMe 캐시 복원 및 10개 언어 채팅 화면 |
 | [v0.1.5](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.5)<br>2026-12-24 | Qwen4 DFlash 2, 4비트 양자화 형식 추가 및 Open WebUI 연동 개선 |
 | [v0.1.4](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.4)<br>2026-12-22 | Muse Glimmer 1.5 지원 및 표준·고속 입력 모드 선택 |
 | [v0.1.3](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.3)<br>2026-12-21 | Qwen4 적응형 MTP 및 긴 입력 처리 가속 |

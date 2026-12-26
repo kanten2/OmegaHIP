@@ -177,6 +177,74 @@ macro_rules! launch {
     }};
 }
 
+struct MusePinnedIo {
+    api: std::rc::Rc<crate::qwen35::hip_ctx::HipApi>,
+    decode_params: crate::qwen35::hip_ctx::PinnedBox<[i32; 2]>,
+    tokens: crate::qwen35::hip_ctx::PinnedBox<[u32; dflash::DRAFT_BLOCK_MAX]>,
+    out_id: crate::qwen35::hip_ctx::PinnedBox<[i32; dflash::DRAFT_BLOCK_MAX]>,
+    h2d_done: *mut c_void,
+    h2d_pending: bool,
+}
+
+impl MusePinnedIo {
+    fn new(hip: &QwenHip) -> Result<Self> {
+        let mut h2d_done = std::ptr::null_mut();
+        // HIP_EVENT_DISABLE_TIMING = 2
+        let rc = unsafe { (hip.api.event_create)(&mut h2d_done, 2) };
+        if rc != 0 {
+            return Err(format!("MusePinnedIo hipEventCreateWithFlags returned HIP error {rc}").into());
+        }
+        Ok(Self {
+            api: hip.api.clone(),
+            decode_params: hip.pinned([0i32; 2])?,
+            tokens: hip.pinned([0u32; dflash::DRAFT_BLOCK_MAX])?,
+            out_id: hip.pinned([0i32; dflash::DRAFT_BLOCK_MAX])?,
+            h2d_done,
+            h2d_pending: false,
+        })
+    }
+
+    /// Wait until any prior async H2D copy reading `decode_params`/`tokens` has finished
+    /// before the CPU overwrites the pinned source memory.
+    fn wait_h2d_ready(&mut self) -> Result<()> {
+        if self.h2d_pending {
+            let rc = unsafe { (self.api.event_sync)(self.h2d_done) };
+            self.h2d_pending = false;
+            if rc != 0 {
+                return Err(format!("MusePinnedIo hipEventSynchronize returned HIP error {rc}").into());
+            }
+        }
+        Ok(())
+    }
+
+    fn mark_h2d_in_flight(&mut self, stream: *mut c_void) -> Result<()> {
+        let rc = unsafe { (self.api.event_record)(self.h2d_done, stream) };
+        if rc != 0 {
+            let _ = unsafe { (self.api.stream_sync)(stream) };
+            return Err(format!("MusePinnedIo hipEventRecord returned HIP error {rc}").into());
+        }
+        self.h2d_pending = true;
+        Ok(())
+    }
+}
+
+impl Drop for MusePinnedIo {
+    fn drop(&mut self) {
+        if self.h2d_pending && !self.h2d_done.is_null() {
+            unsafe {
+                let _ = (self.api.event_sync)(self.h2d_done);
+            }
+            self.h2d_pending = false;
+        }
+        if !self.h2d_done.is_null() {
+            unsafe {
+                let _ = (self.api.event_destroy)(self.h2d_done);
+            }
+            self.h2d_done = std::ptr::null_mut();
+        }
+    }
+}
+
 pub(crate) struct MuseEngine {
     pub dims: MuseDims,
     pub(super) hip: QwenHip,
@@ -197,6 +265,8 @@ pub(crate) struct MuseEngine {
     decode_graphs: RefCell<BTreeMap<(i32, i32, bool), CapturedGraph>>,
     verify_graph_enabled: bool,
     verify_graphs: RefCell<BTreeMap<(usize, i32, i32), CapturedGraph>>,
+    pinned_params_enabled: bool,
+    pinned_io: RefCell<MusePinnedIo>,
     prefill_batch: bool,
     pub(super) wmma_prefill: bool,
     pub(super) wmma_verify: bool,
@@ -358,6 +428,7 @@ impl MuseEngine {
             "mg_gqa_batch_q4_split4_dev",
             "mg_gqa_m16_split_kv_dev",
             "mg_prepare_verify_tokens",
+            "mg_post_norm_add_rms_pack_batch_t16",
         ] {
             funcs.insert(name, module.func(&CString::new(name)?)?);
         }
@@ -535,12 +606,19 @@ impl MuseEngine {
         let verify_graph_enabled = is_gfx1100
             && i8_wmma
             && !wmma_verify
-            && matches!(std::env::var("MUSE_VERIFY_GRAPH").as_deref(), Ok("1"));
+            && match std::env::var("MUSE_VERIFY_GRAPH").as_deref() {
+                Ok("0") => false,
+                Ok("1") => true,
+                _ => true,
+            };
         let prefill_batch = match std::env::var("MUSE_PREFILL_BATCH").as_deref() {
             Ok("0") => false,
             Ok("1") => true,
             _ => true,
         };
+
+        let pinned_params_enabled = std::env::var("MUSE_PINNED_PARAMS").as_deref() != Ok("0");
+        let pinned_io = MusePinnedIo::new(&hip)?;
 
         hip.sync()?;
         Ok(Self {
@@ -563,6 +641,8 @@ impl MuseEngine {
             decode_graphs: RefCell::new(BTreeMap::new()),
             verify_graph_enabled,
             verify_graphs: RefCell::new(BTreeMap::new()),
+            pinned_params_enabled,
+            pinned_io: RefCell::new(pinned_io),
             prefill_batch,
             wmma_prefill,
             wmma_verify,
@@ -622,10 +702,17 @@ impl MuseEngine {
             if let Some(df) = &self.draft {
                 df.tap(self, layer_idx, s.residual.ptr(), 1)?;
             }
-            launch!(self.hip, self.funcs, "mg_qkvg_q4k", ((total_qkvg + 3) / 4, 1, 1), 128;
-                layer.attn_q, layer.attn_gate, layer.attn_k, layer.attn_v,
-                s.packed.ptr(), s.q.ptr(), s.gate.ptr(), s.k.ptr(), s.v.ptr(),
-                d, q_dim, kv_dim);
+            if self.repack_q4k {
+                launch!(self.hip, self.funcs, "mg_qkvg_q4k_rp", (total_qkvg / 16, 1, 1), 256;
+                    layer.attn_q, layer.attn_gate, layer.attn_k, layer.attn_v,
+                    s.packed.ptr(), s.q.ptr(), s.gate.ptr(), s.k.ptr(), s.v.ptr(),
+                    d, q_dim, kv_dim);
+            } else {
+                launch!(self.hip, self.funcs, "mg_qkvg_q4k", ((total_qkvg + 3) / 4, 1, 1), 128;
+                    layer.attn_q, layer.attn_gate, layer.attn_k, layer.attn_v,
+                    s.packed.ptr(), s.q.ptr(), s.gate.ptr(), s.k.ptr(), s.v.ptr(),
+                    d, q_dim, kv_dim);
+            }
 
             let swa_win = if layer.is_swa { self.dims.swa_window as i32 } else { 0 };
             let swa_slots = if layer.is_swa { self.swa_slots as i32 } else { 0 };
@@ -648,14 +735,31 @@ impl MuseEngine {
 
             launch!(self.hip, self.funcs, "mg_pack_q8", ((q_dim as u32) / 256, 1, 1), 256;
                 s.attn_out.ptr(), s.packed.ptr(), q_dim);
-            launch!(self.hip, self.funcs, "mg_q4k_gemv", (((d as u32) + 3) / 4, 1, 1), 128;
-                layer.attn_out, s.packed.ptr(), s.branch.ptr(), q_dim, d);
+            if self.repack_q4k {
+                launch!(self.hip, self.funcs, "mg_q4k_gemv_rp", ((d as u32) / 16, 1, 1), 256;
+                    layer.attn_out, s.packed.ptr(), s.branch.ptr(), q_dim, d);
+            } else {
+                launch!(self.hip, self.funcs, "mg_q4k_gemv", (((d as u32) + 3) / 4, 1, 1), 128;
+                    layer.attn_out, s.packed.ptr(), s.branch.ptr(), q_dim, d);
+            }
             launch!(self.hip, self.funcs, "mg_post_norm_add_rms_pack", (1, 1, 1), 256;
                 s.branch.ptr(), layer.attn_post_norm, s.residual.ptr(), layer.ffn_norm, s.packed.ptr(), d, self.dims.eps);
-            launch!(self.hip, self.funcs, "mg_ffn_gu_swiglu_pack_q4k", ((ff as u32) / 32, 1, 1), 256;
-                layer.ffn_gate, layer.ffn_up, s.packed.ptr(), s.ffn_gate.ptr(), d, ff);
-            launch!(self.hip, self.funcs, "mg_q4k_gemv", (((d as u32) + 3) / 4, 1, 1), 128;
-                layer.ffn_down, s.ffn_gate.ptr(), s.branch.ptr(), ff, d);
+            if self.repack_q4k {
+                launch!(self.hip, self.funcs, "mg_ffn_gu_swiglu_q4k_rp", ((ff as u32) / 16, 1, 1), 256;
+                    layer.ffn_gate, layer.ffn_up, s.packed.ptr(), s.ffn_gate.ptr(), d, ff);
+            } else {
+                launch!(self.hip, self.funcs, "mg_ffn_gu_swiglu_q4k", (((ff as u32) + 3) / 4, 1, 1), 128;
+                    layer.ffn_gate, layer.ffn_up, s.packed.ptr(), s.ffn_gate.ptr(), d, ff);
+            }
+            launch!(self.hip, self.funcs, "mg_pack_q8", ((ff as u32) / 256, 1, 1), 256;
+                s.ffn_gate.ptr(), s.packed.ptr(), ff);
+            if self.repack_q4k {
+                launch!(self.hip, self.funcs, "mg_q4k_gemv_rp", ((d as u32) / 16, 1, 1), 256;
+                    layer.ffn_down, s.packed.ptr(), s.branch.ptr(), ff, d);
+            } else {
+                launch!(self.hip, self.funcs, "mg_q4k_gemv", (((d as u32) + 3) / 4, 1, 1), 128;
+                    layer.ffn_down, s.packed.ptr(), s.branch.ptr(), ff, d);
+            }
             if layer_idx + 1 < n_layers {
                 launch!(self.hip, self.funcs, "mg_post_norm_add_rms_pack", (1, 1, 1), 256;
                     s.branch.ptr(), layer.ffn_post_norm, s.residual.ptr(), self.layers[layer_idx + 1].attn_norm, s.packed.ptr(), d, self.dims.eps);
@@ -674,8 +778,13 @@ impl MuseEngine {
                 launch!(self.hip, self.funcs, "mg_rms_norm_pack", (1, 1, 1), 256;
                     s.residual.ptr(), self.output_norm, s.packed.ptr(), d, self.dims.eps);
             }
-            launch!(self.hip, self.funcs, "mg_q4k_gemv", (((vocab as u32) + 3) / 4, 1, 1), 128;
-                self.output, s.packed.ptr(), s.logits.ptr(), d, vocab);
+            if self.repack_q4k {
+                launch!(self.hip, self.funcs, "mg_q4k_gemv_rp", ((vocab as u32) / 16, 1, 1), 256;
+                    self.output, s.packed.ptr(), s.logits.ptr(), d, vocab);
+            } else {
+                launch!(self.hip, self.funcs, "mg_q4k_gemv", (((vocab as u32) + 3) / 4, 1, 1), 128;
+                    self.output, s.packed.ptr(), s.logits.ptr(), d, vocab);
+            }
             launch!(self.hip, self.funcs, "mg_logit_scale_softcap", (((vocab as u32) + 255) / 256, 1, 1), 256;
                 s.logits.ptr(), vocab, self.dims.logit_scale, self.dims.softcap);
         }
@@ -690,10 +799,22 @@ impl MuseEngine {
             let swa_splits = choose_splits((pos + 1).min(self.dims.swa_window));
             let global_splits = choose_splits(pos + 1);
             let key = (swa_splits, global_splits, compute_logits);
-            let mut params = [0u8; 8];
-            params[0..4].copy_from_slice(&(token as i32).to_le_bytes());
-            params[4..8].copy_from_slice(&(pos as i32).to_le_bytes());
-            self.hip.copy_h2d_sync(self.scratch.decode_params.ptr(), &params)?;
+            if self.pinned_params_enabled {
+                let mut pio = self.pinned_io.borrow_mut();
+                pio.wait_h2d_ready()?;
+                pio.decode_params.set([token as i32, pos as i32]);
+                self.hip.copy_h2d_async(
+                    self.scratch.decode_params.ptr(),
+                    pio.decode_params.ptr(),
+                    8,
+                )?;
+                pio.mark_h2d_in_flight(self.hip.stream)?;
+            } else {
+                let mut params = [0u8; 8];
+                params[0..4].copy_from_slice(&(token as i32).to_le_bytes());
+                params[4..8].copy_from_slice(&(pos as i32).to_le_bytes());
+                self.hip.copy_h2d_sync(self.scratch.decode_params.ptr(), &params)?;
+            }
             let mut graphs = self.decode_graphs.borrow_mut();
             if !graphs.contains_key(&key) {
                 let g = CapturedGraph::capture(&self.hip.api, self.hip.stream, |_| {
@@ -1430,6 +1551,69 @@ impl MuseEngine {
         if m == 0 || m > dflash::DRAFT_BLOCK_MAX {
             return Err(format!("invalid verify_batch_from_dev len {m}").into());
         }
+        if self.verify_graph_enabled && m >= 4 && pos0 + m <= self.dims.max_pos {
+            let swa_active = (pos0 + m).min(self.dims.swa_window);
+            let glob_active = pos0 + m;
+            let split_mode = |active: usize| -> i32 {
+                if active >= 1024 { 16 } else if active >= 512 { 8 } else { 0 }
+            };
+            let swa_splits = split_mode(swa_active);
+            let global_splits = split_mode(glob_active);
+            let key = (m, swa_splits, global_splits);
+
+            if self.pinned_params_enabled {
+                let mut pio = self.pinned_io.borrow_mut();
+                pio.wait_h2d_ready()?;
+                pio.decode_params.set([0i32, pos0 as i32]);
+                if let Err(e) = self.hip.copy_h2d_async(
+                    self.scratch.decode_params.ptr(),
+                    pio.decode_params.ptr(),
+                    8,
+                ) {
+                    let _ = self.hip.sync();
+                    return Err(e);
+                }
+                pio.mark_h2d_in_flight(self.hip.stream)?;
+            } else {
+                let mut params = [0u8; 8];
+                params[4..8].copy_from_slice(&(pos0 as i32).to_le_bytes());
+                self.hip.copy_h2d_sync(self.scratch.decode_params.ptr(), &params)?;
+            }
+
+            let mut graphs = self.verify_graphs.borrow_mut();
+            if !graphs.contains_key(&key) {
+                let g = CapturedGraph::capture(&self.hip.api, self.hip.stream, |_| {
+                    self.record_verify_batch_graph(m, swa_splits, global_splits)
+                })?;
+                graphs.insert(key, g);
+            }
+            graphs[&key].launch(self.hip.stream)?;
+
+            let mut out = Vec::with_capacity(m);
+            if self.pinned_params_enabled {
+                let pio = self.pinned_io.borrow();
+                self.hip.copy_d2h_async(pio.out_id.ptr(), self.scratch.out_id.ptr(), m * 4)?;
+                self.hip.sync()?;
+                let ids = pio.out_id.get();
+                for &id in &ids[..m] {
+                    if id < 0 || (id as usize) >= self.dims.vocab {
+                        return Err(format!("invalid Muse Glimmer batch argmax {id}").into());
+                    }
+                    out.push(id as u32);
+                }
+            } else {
+                let mut raw = vec![0u8; m * 4];
+                self.hip.copy_d2h_sync(&mut raw, self.scratch.out_id.ptr())?;
+                for c in raw.chunks_exact(4) {
+                    let id = i32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                    if id < 0 || (id as usize) >= self.dims.vocab {
+                        return Err(format!("invalid Muse Glimmer batch argmax {id}").into());
+                    }
+                    out.push(id as u32);
+                }
+            }
+            return Ok(out);
+        }
         self.forward_chunk_core(None, m, pos0, false, true, true, None, None)?;
         self.argmax_batch(m)
     }
@@ -1451,12 +1635,19 @@ impl MuseEngine {
 
         let f_rms_p = if self.repack_q4k { "mg_rms_norm_pack_batch_t16" } else { "mg_rms_norm_pack_batch" };
         let f_pack_q = if self.repack_q4k { "mg_pack_q8_batch_t16" } else { "mg_pack_q8_batch" };
+        let n_layers = self.layers.len();
+        if self.repack_q4k && n_layers > 0 {
+            launch!(self.hip, self.funcs, f_rms_p, (m_u32, 1, 1), 256;
+                s.residual.ptr(), self.layers[0].attn_norm, s.packed.ptr(), m_i32, d, self.dims.eps);
+        }
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             if let Some(df) = &self.draft {
                 df.tap(self, layer_idx, s.residual.ptr(), m)?;
             }
-            launch!(self.hip, self.funcs, f_rms_p, (m_u32, 1, 1), 256;
-                s.residual.ptr(), layer.attn_norm, s.packed.ptr(), m_i32, d, self.dims.eps);
+            if !self.repack_q4k {
+                launch!(self.hip, self.funcs, f_rms_p, (m_u32, 1, 1), 256;
+                    s.residual.ptr(), layer.attn_norm, s.packed.ptr(), m_i32, d, self.dims.eps);
+            }
             self.launch_i8_qkvg(
                 layer.attn_q, layer.attn_gate, layer.attn_k, layer.attn_v,
                 s.packed.ptr(), s.q.ptr(), s.gate.ptr(), s.k.ptr(), s.v.ptr(),
@@ -1488,23 +1679,39 @@ impl MuseEngine {
             launch!(self.hip, self.funcs, f_pack_q, ((q_dim as u32) / 256, m_u32, 1), 256;
                 s.attn_out.ptr(), s.packed.ptr(), m_i32, q_dim);
             self.launch_i8_q4k_target(layer.attn_out, s.packed.ptr(), s.branch.ptr(), q_dim, d, m_i32)?;
-            launch!(self.hip, self.funcs, "mg_post_norm_add_batch", (m_u32, 1, 1), 256;
-                s.branch.ptr(), layer.attn_post_norm, s.residual.ptr(), m_i32, d);
-
-            launch!(self.hip, self.funcs, f_rms_p, (m_u32, 1, 1), 256;
-                s.residual.ptr(), layer.ffn_norm, s.packed.ptr(), m_i32, d, self.dims.eps);
+            if self.repack_q4k {
+                launch!(self.hip, self.funcs, "mg_post_norm_add_rms_pack_batch_t16", (m_u32, 1, 1), 256;
+                    s.branch.ptr(), layer.attn_post_norm, s.residual.ptr(), layer.ffn_norm, s.packed.ptr(), m_i32, d, self.dims.eps);
+            } else {
+                launch!(self.hip, self.funcs, "mg_post_norm_add_batch", (m_u32, 1, 1), 256;
+                    s.branch.ptr(), layer.attn_post_norm, s.residual.ptr(), m_i32, d);
+                launch!(self.hip, self.funcs, f_rms_p, (m_u32, 1, 1), 256;
+                    s.residual.ptr(), layer.ffn_norm, s.packed.ptr(), m_i32, d, self.dims.eps);
+            }
             self.launch_i8_ffn_gu_swiglu_target(layer.ffn_gate, layer.ffn_up, s.packed.ptr(), s.ffn_gate.ptr(), d, ff, m_i32)?;
             launch!(self.hip, self.funcs, f_pack_q, ((ff as u32) / 256, m_u32, 1), 256;
                 s.ffn_gate.ptr(), s.packed.ptr(), m_i32, ff);
             self.launch_i8_q4k_target(layer.ffn_down, s.packed.ptr(), s.branch.ptr(), ff, d, m_i32)?;
-            launch!(self.hip, self.funcs, "mg_post_norm_add_batch", (m_u32, 1, 1), 256;
-                s.branch.ptr(), layer.ffn_post_norm, s.residual.ptr(), m_i32, d);
+            if self.repack_q4k {
+                let next_norm = if layer_idx + 1 < n_layers {
+                    self.layers[layer_idx + 1].attn_norm
+                } else {
+                    self.output_norm
+                };
+                launch!(self.hip, self.funcs, "mg_post_norm_add_rms_pack_batch_t16", (m_u32, 1, 1), 256;
+                    s.branch.ptr(), layer.ffn_post_norm, s.residual.ptr(), next_norm, s.packed.ptr(), m_i32, d, self.dims.eps);
+            } else {
+                launch!(self.hip, self.funcs, "mg_post_norm_add_batch", (m_u32, 1, 1), 256;
+                    s.branch.ptr(), layer.ffn_post_norm, s.residual.ptr(), m_i32, d);
+            }
         }
 
         // Greedy verify: skip strictly-monotonic logit_scale_softcap and run argmax directly inside graph!
         let vocab = self.dims.vocab as i32;
-        launch!(self.hip, self.funcs, f_rms_p, (m_u32, 1, 1), 256;
-            s.residual.ptr(), self.output_norm, s.packed.ptr(), m_i32, d, self.dims.eps);
+        if !self.repack_q4k || n_layers == 0 {
+            launch!(self.hip, self.funcs, f_rms_p, (m_u32, 1, 1), 256;
+                s.residual.ptr(), self.output_norm, s.packed.ptr(), m_i32, d, self.dims.eps);
+        }
         self.launch_i8_q4k_target(self.output, s.packed.ptr(), s.logits.ptr(), d, vocab, m_i32)?;
         launch!(self.hip, self.funcs, "mg_argmax_batch_pass1", (128, m_u32, 1), 256;
             s.logits.ptr(), vocab, s.blk_val.ptr(), s.blk_id.ptr(), m_i32);
@@ -1522,7 +1729,7 @@ impl MuseEngine {
             self.forward_token(tokens[0], pos0, true)?;
             return Ok(vec![self.argmax()?]);
         }
-        if self.verify_graph_enabled && m == dflash::DRAFT_BLOCK_MAX && pos0 + m <= self.dims.max_pos {
+        if self.verify_graph_enabled && m >= 4 && pos0 + m <= self.dims.max_pos {
             for &tok in tokens {
                 if tok as usize >= self.dims.vocab {
                     return Err(format!("token {tok} out of vocab range").into());
@@ -1537,11 +1744,34 @@ impl MuseEngine {
             let global_splits = split_mode(glob_active);
             let key = (m, swa_splits, global_splits);
 
-            let tok_bytes: Vec<u8> = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
-            self.hip.copy_h2d_sync(self.scratch.tokens_dev.ptr(), &tok_bytes)?;
-            let mut params = [0u8; 8];
-            params[4..8].copy_from_slice(&(pos0 as i32).to_le_bytes());
-            self.hip.copy_h2d_sync(self.scratch.decode_params.ptr(), &params)?;
+            if self.pinned_params_enabled {
+                let mut pio = self.pinned_io.borrow_mut();
+                pio.wait_h2d_ready()?;
+                let mut tok_arr = [0u32; dflash::DRAFT_BLOCK_MAX];
+                tok_arr[..m].copy_from_slice(tokens);
+                pio.tokens.set(tok_arr);
+                pio.decode_params.set([0i32, pos0 as i32]);
+                self.hip.copy_h2d_async(
+                    self.scratch.tokens_dev.ptr(),
+                    pio.tokens.ptr(),
+                    m * 4,
+                )?;
+                if let Err(e) = self.hip.copy_h2d_async(
+                    self.scratch.decode_params.ptr(),
+                    pio.decode_params.ptr(),
+                    8,
+                ) {
+                    let _ = self.hip.sync();
+                    return Err(e);
+                }
+                pio.mark_h2d_in_flight(self.hip.stream)?;
+            } else {
+                let tok_bytes: Vec<u8> = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
+                self.hip.copy_h2d_sync(self.scratch.tokens_dev.ptr(), &tok_bytes)?;
+                let mut params = [0u8; 8];
+                params[4..8].copy_from_slice(&(pos0 as i32).to_le_bytes());
+                self.hip.copy_h2d_sync(self.scratch.decode_params.ptr(), &params)?;
+            }
 
             let mut graphs = self.verify_graphs.borrow_mut();
             if !graphs.contains_key(&key) {
@@ -1552,15 +1782,28 @@ impl MuseEngine {
             }
             graphs[&key].launch(self.hip.stream)?;
 
-            let mut raw = vec![0u8; m * 4];
-            self.hip.copy_d2h_sync(&mut raw, self.scratch.out_id.ptr())?;
             let mut out = Vec::with_capacity(m);
-            for c in raw.chunks_exact(4) {
-                let id = i32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                if id < 0 || (id as usize) >= self.dims.vocab {
-                    return Err(format!("invalid Muse Glimmer batch argmax {id}").into());
+            if self.pinned_params_enabled {
+                let pio = self.pinned_io.borrow();
+                self.hip.copy_d2h_async(pio.out_id.ptr(), self.scratch.out_id.ptr(), m * 4)?;
+                self.hip.sync()?;
+                let ids = pio.out_id.get();
+                for &id in &ids[..m] {
+                    if id < 0 || (id as usize) >= self.dims.vocab {
+                        return Err(format!("invalid Muse Glimmer batch argmax {id}").into());
+                    }
+                    out.push(id as u32);
                 }
-                out.push(id as u32);
+            } else {
+                let mut raw = vec![0u8; m * 4];
+                self.hip.copy_d2h_sync(&mut raw, self.scratch.out_id.ptr())?;
+                for c in raw.chunks_exact(4) {
+                    let id = i32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                    if id < 0 || (id as usize) >= self.dims.vocab {
+                        return Err(format!("invalid Muse Glimmer batch argmax {id}").into());
+                    }
+                    out.push(id as u32);
+                }
             }
             return Ok(out);
         }
@@ -1656,15 +1899,28 @@ impl MuseEngine {
             s.logits.ptr(), vocab, s.blk_val.ptr(), s.blk_id.ptr(), m_i32);
         launch!(self.hip, self.funcs, "mg_argmax_batch_pass2", (1, m_u32, 1), 128;
             s.blk_val.ptr(), s.blk_id.ptr(), 128i32, s.out_id.ptr(), m_i32);
-        let mut raw = vec![0u8; m * 4];
-        self.hip.copy_d2h_sync(&mut raw, s.out_id.ptr())?;
         let mut out = Vec::with_capacity(m);
-        for c in raw.chunks_exact(4) {
-            let id = i32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-            if id < 0 || (id as usize) >= self.dims.vocab {
-                return Err(format!("invalid Muse Glimmer batch argmax {id}").into());
+        if self.pinned_params_enabled && m <= dflash::DRAFT_BLOCK_MAX {
+            let pio = self.pinned_io.borrow();
+            self.hip.copy_d2h_async(pio.out_id.ptr(), s.out_id.ptr(), m * 4)?;
+            self.hip.sync()?;
+            let ids = pio.out_id.get();
+            for &id in &ids[..m] {
+                if id < 0 || (id as usize) >= self.dims.vocab {
+                    return Err(format!("invalid Muse Glimmer batch argmax {id}").into());
+                }
+                out.push(id as u32);
             }
-            out.push(id as u32);
+        } else {
+            let mut raw = vec![0u8; m * 4];
+            self.hip.copy_d2h_sync(&mut raw, s.out_id.ptr())?;
+            for c in raw.chunks_exact(4) {
+                let id = i32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                if id < 0 || (id as usize) >= self.dims.vocab {
+                    return Err(format!("invalid Muse Glimmer batch argmax {id}").into());
+                }
+                out.push(id as u32);
+            }
         }
         Ok(out)
     }
@@ -1733,9 +1989,16 @@ impl MuseEngine {
             s.logits.ptr(), vocab, s.blk_val.ptr(), s.blk_id.ptr());
         launch!(self.hip, self.funcs, "mg_argmax_pass2", (1, 1, 1), 128;
             s.blk_val.ptr(), s.blk_id.ptr(), 128i32, s.out_id.ptr());
-        let mut raw = [0u8; 4];
-        self.hip.copy_d2h_sync(&mut raw, s.out_id.ptr())?;
-        let id = i32::from_le_bytes(raw);
+        let id = if self.pinned_params_enabled {
+            let pio = self.pinned_io.borrow();
+            self.hip.copy_d2h_async(pio.out_id.ptr(), s.out_id.ptr(), 4)?;
+            self.hip.sync()?;
+            pio.out_id.get()[0]
+        } else {
+            let mut raw = [0u8; 4];
+            self.hip.copy_d2h_sync(&mut raw, s.out_id.ptr())?;
+            i32::from_le_bytes(raw)
+        };
         if id < 0 || (id as usize) >= self.dims.vocab {
             return Err(format!("invalid Muse Glimmer argmax {id}").into());
         }
@@ -1912,40 +2175,62 @@ pub fn run() -> Result<()> {
 
 impl MuseEngine {
     pub(crate) fn snapshot_kv(&self, tokens: &[u32]) -> Result<MuseKvSnapshot> {
+        let t0 = Instant::now();
         let len = tokens.len();
         let kv_row_bytes = self.dims.kv * self.dims.head_dim * 2;
         let swa_copy_slots = if len <= self.dims.swa_window { len } else { self.swa_slots };
         let swa_bytes = swa_copy_slots * kv_row_bytes;
         let global_bytes = len * kv_row_bytes;
-        let mut swa_layers = Vec::new();
-        let mut global_layers = Vec::new();
-        for layer in &self.layers {
-            let bytes = if layer.is_swa { swa_bytes } else { global_bytes };
-            let mut kb = vec![0u8; bytes];
-            let mut vb = vec![0u8; bytes];
-            if bytes > 0 {
-                self.hip.copy_d2h_sync(&mut kb, layer.k_cache.ptr())?;
-                self.hip.copy_d2h_sync(&mut vb, layer.v_cache.ptr())?;
+        let n_swa = self.layers.iter().filter(|l| l.is_swa).count();
+        let n_glob = self.layers.len() - n_swa;
+        let mut swa_layers: Vec<(Vec<u8>, Vec<u8>)> = (0..n_swa)
+            .map(|_| (vec![0u8; swa_bytes], vec![0u8; swa_bytes]))
+            .collect();
+        let mut global_layers: Vec<(Vec<u8>, Vec<u8>)> = (0..n_glob)
+            .map(|_| (vec![0u8; global_bytes], vec![0u8; global_bytes]))
+            .collect();
+        {
+            let mut ops: Vec<(*mut c_void, &mut [u8])> = Vec::with_capacity(self.layers.len() * 2);
+            let mut swa_it = swa_layers.iter_mut();
+            let mut glob_it = global_layers.iter_mut();
+            for layer in &self.layers {
+                let (kb, vb) = if layer.is_swa {
+                    swa_it.next().unwrap()
+                } else {
+                    glob_it.next().unwrap()
+                };
+                if !kb.is_empty() {
+                    ops.push((layer.k_cache.ptr(), kb.as_mut_slice()));
+                    ops.push((layer.v_cache.ptr(), vb.as_mut_slice()));
+                }
             }
-            if layer.is_swa {
-                swa_layers.push((kb, vb));
-            } else {
-                global_layers.push((kb, vb));
-            }
+            self.hip.copy_d2h_batched(&mut ops)?;
         }
         let draft_ring = match &self.draft {
             Some(df) => Some(df.snapshot_ring(&self.hip, len)?),
             None => None,
         };
-        Ok(MuseKvSnapshot {
+        let snap = MuseKvSnapshot {
             tokens: tokens.to_vec(),
             swa_layers,
             global_layers,
             draft_ring,
-        })
+        };
+        if std::env::var("OMEGA_KV_TIMING").as_deref() == Ok("1") {
+            eprintln!(
+                "KV_TIMING muse park tokens={} bytes={} pinned={} ms={:.3}",
+                snap.tokens.len(),
+                snap.bytes(),
+                usize::from(QwenHip::pinned_kv_enabled()),
+                t0.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        Ok(snap)
     }
 
     pub(crate) fn restore_kv(&self, snap: &MuseKvSnapshot) -> Result<()> {
+        let t0 = Instant::now();
+        let mut ops: Vec<(*mut c_void, &[u8])> = Vec::with_capacity(self.layers.len() * 2);
         let mut si = 0usize;
         let mut gi = 0usize;
         for layer in &self.layers {
@@ -1959,12 +2244,22 @@ impl MuseEngine {
                 pair
             };
             if !kb.is_empty() {
-                self.hip.copy_h2d_sync(layer.k_cache.ptr(), kb)?;
-                self.hip.copy_h2d_sync(layer.v_cache.ptr(), vb)?;
+                ops.push((layer.k_cache.ptr(), kb.as_slice()));
+                ops.push((layer.v_cache.ptr(), vb.as_slice()));
             }
         }
+        self.hip.copy_h2d_batched(&ops)?;
         if let (Some(df), Some(ring)) = (&self.draft, &snap.draft_ring) {
             df.restore_ring(&self.hip, ring)?;
+        }
+        if std::env::var("OMEGA_KV_TIMING").as_deref() == Ok("1") {
+            eprintln!(
+                "KV_TIMING muse restore tokens={} bytes={} pinned={} ms={:.3}",
+                snap.tokens.len(),
+                snap.bytes(),
+                usize::from(QwenHip::pinned_kv_enabled()),
+                t0.elapsed().as_secs_f64() * 1000.0
+            );
         }
         Ok(())
     }

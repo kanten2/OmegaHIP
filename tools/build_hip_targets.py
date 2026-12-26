@@ -11,6 +11,15 @@ import tempfile
 
 TARGETS = ["gfx1100","gfx1101","gfx1102","gfx1200","gfx1201"]
 ROOT = Path(__file__).resolve().parents[1]
+ALLOWED_WMMA_OPS = {
+    "v_wmma_f32_16x16x16_f16",
+    "v_wmma_f32_16x16x16_bf16",
+    "v_wmma_i32_16x16x16_iu8",
+}
+NON_WMMA_DEFAULT_PREFIXES = (
+    "muse-glimmer-",
+    "qwen35-",
+)
 
 
 def run(*args):
@@ -35,13 +44,37 @@ def inspect(path, arch):
     if scratch>limit or spills or re.search(r"\.uses_dynamic_stack:\s+true",notes):
         raise ValueError(f"unexpected scratch or register spills: {path}, {scratch} bytes, {spills} spills")
     asm = run(llvm/"llvm-objdump.exe","-d",path)
-    wmma = len(re.findall(r"\bv_wmma_",asm))
+    wmma_matches = re.findall(r"\b(v_wmma_[a-z0-9_]+)\b", asm)
+    wmma = len(wmma_matches)
+    wmma_ops = {}
+    for op in wmma_matches:
+        wmma_ops[op] = wmma_ops.get(op, 0) + 1
+    bad_ops = sorted(set(wmma_ops) - ALLOWED_WMMA_OPS)
+    if bad_ops:
+        raise ValueError(f"disallowed WMMA opcode(s) in {path}: {bad_ops}")
+    # Ensure no single GPU kernel mixes FP16 and BF16 WMMA paths in the same body.
+    cur_fn = "<preamble>"
+    fn_fp_modes = {}
+    for line in asm.splitlines():
+        m_fn = re.match(r"^[0-9a-fA-F]+\s+<([^>]+)>:", line)
+        if m_fn:
+            cur_fn = m_fn.group(1)
+            continue
+        if "v_wmma_f32_16x16x16_f16" in line:
+            fn_fp_modes.setdefault(cur_fn, set()).add("f16")
+        elif "v_wmma_f32_16x16x16_bf16" in line:
+            fn_fp_modes.setdefault(cur_fn, set()).add("bf16")
+    for fn, modes in fn_fp_modes.items():
+        if "f16" in modes and "bf16" in modes:
+            raise ValueError(f"mixed FP16/BF16 WMMA in kernel {fn} of {path}")
     if arch.startswith("gfx12") and wmma:
         raise ValueError(f"WMMA detected in {path}")
+    if path.name.startswith(NON_WMMA_DEFAULT_PREFIXES) and not path.name.startswith(("muse-glimmer-wmma-", "qwen35-q3k-prefill-")) and wmma:
+        raise ValueError(f"unexpected WMMA in non-WMMA default module {path}: {wmma_ops}")
     if arch.startswith("gfx11") and path.name.startswith(("q-gate-wmma-","expert-gate-wmma-","qwen38-")) and not wmma:
         raise ValueError(f"missing RDNA3 WMMA: {path}")
     return dict(bytes=path.stat().st_size,isa=arch,max_private_bytes=scratch,
-                vgpr_spills=spills,sgpr_spills=sgpr,wmma=wmma,
+                vgpr_spills=spills,sgpr_spills=sgpr,wmma=wmma,wmma_ops=wmma_ops,
                 sha256=hashlib.sha256(path.read_bytes()).hexdigest())
 
 

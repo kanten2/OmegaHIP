@@ -1913,6 +1913,7 @@ impl Engine {
                 }
                 sampler.select(logits)
             };
+            sampler.observe(id);
             if let Some(start) = step_start.take() {
                 let ms = start.elapsed().as_secs_f64() * 1000.;
                 let now = snapshot(self);
@@ -1955,7 +1956,7 @@ impl Engine {
                 let resident=self.width_one_attention && self.math.gpu.as_ref().and_then(|g|g.decode_attention.as_ref()).and_then(|p|p.resident_mode()).is_some();
                 let result = if resident {
                     let greedy=sampler.greedy() && self.decode_logits_dump.is_none();
-                    let use_gpu_sample = !greedy && self.decode_logits_dump.is_none()
+                    let use_gpu_sample = !greedy && !sampler.has_cpu_filters() && self.decode_logits_dump.is_none()
                         && self.math.gpu.as_ref().and_then(|g| g.decode_attention.as_ref()).is_some_and(|p| p.supports_gpu_sample());
                     let trace = if trace_launches && matches!(step, 6 | 7) {
                         Some(self.math.gpu.as_ref().unwrap().begin_launch_trace(previous_launches)?)

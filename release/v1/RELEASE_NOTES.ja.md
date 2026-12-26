@@ -1,69 +1,81 @@
-# OmegaHIP v0.1.6 for Windows x64
+# OmegaHIP v0.1.7 for Windows x64
 
-**Qwen4 の DFlash 2 を高速化し、再起動後の会話キャッシュ復元、画像・書類入力、Open WebUI 連携を追加しました。**
+**Qwen4-35B-A3B の DFlash 2 生成速度が、同一バイナリで Phase 20 を無効にした場合に比べて 7.59〜16.72% 向上しました。**
 
-ハッシュ一致は掲載したテキスト課題の生成結果についての確認です。RDNA3 の画像処理は FP16 WMMA を使うため、OCR や回答が変わることがあります。 `OMEGA_VISION_WMMA=0` · Vision Bench 1 (RX 7900 XTX, Phase 12-E, SHA-256 `B15EB005…A199`)
+Qwen3.6-35B-A3B を最大 183 tok/s（+39.6%）へ高速化し、Dense 3 モデルデコード（最大 +9.3%）＆長文 WMMA Prefill（+39.6%〜+78.2%）、全 7 モデル 3 階層 Pinned+NVMe KV キャッシュ、Inkling 2 Mini の Tool Calling＋Vision 併用に対応しました。
+
+ハッシュ一致は掲載したテキストデコード課題の確認結果です。RDNA3 の FP16 WMMA Prefill（`QWEN35_GEMM_PREFILL=0` で従来経路へ切替可能）および Vision（`OMEGA_VISION_WMMA=0` で切替可能）は FP16 WMMA を使うため、一部モデルで生成トークンや OCR が変わることがあります。
 
 内蔵チャットと起動案内は全 10 言語（English / 日本語 / 简体中文 / 繁體中文 / 한국어 / Español / Português (Brasil) / Deutsch / Français / English (Australia)）に対応しています。
 
-## DFlash 2 短幅軽量グラフ（全課題で内蔵 MTP 超え）
+![Qwen4・Qwen3.6・Muse Glimmer 1.5 の処理速度の向上 (RX 7900 XTX)](../../docs/images/v017-3models-ja.png)
 
-DFlash 2 の動的幅制御が短いドラフト幅（`active = 2 / 3 / 7`）を選んだ際、語彙射影と格子選択を幅専用の事前キャプチャ HIP Graph で実行することで固定オーバーヘッドを削減しました（追加 GPU VRAM **0 B**、`QWEN4_DFLASH_SHORT_GRAPH=0` で即時復帰可能）。
+## Qwen4-35B-A3B · DFlash 2 · 生成速度 (tok/s)
 
-| 課題（`UD-IQ4_XS`＋`DFlash2 Q8_0`, `temp=0`, RX 7900 XTX） | 内蔵 MTP | v0.1.5 DFlash 2 | **v0.1.6 DFlash 2** | 検証 |
-|---|---:|---:|---:|---|
-| 一般文章 `gen_512`（511 tok） | 151.25 tok/s | 141.82 tok/s | **160.10 tok/s**（+12.89% / MTP 比 +5.85%） | M1 と SHA-256 100% 一致 |
-| コード生成 `code_256`（255 tok） | 225.41 tok/s | 247.65 tok/s | **276.84 tok/s**（+11.79% / MTP 比 +22.82%） | M1 と SHA-256 100% 一致 |
-| コード編集 `code_edit`（255 tok） | 199.38 tok/s | 228.47 tok/s | **251.86 tok/s**（+10.24% / MTP 比 +26.32%） | M1 と SHA-256 100% 一致 |
-| 数列 `num_96`（95 tok） | 258.24 tok/s | 450.48 tok/s | **457.52 tok/s**（+1.56% / MTP 比 +77.17%） | M1 と SHA-256 100% 一致 |
+RX 7900 XTX · Q8_0 draft · `ctx=4096` · `temperature=0` · ABBA (OFF → ON → ON → OFF) · `6222F619`
 
-## 3 階層 NVMe 永続 KV キャッシュ（GPU → Host RAM → NVMe SSD）
+| 量子化 | Phase 20 | 一般文章 | 日本語 | Python | 数列 |
+|---|---|---:|---:|---:|---:|
+| `UD-IQ4_XS` | OFF | 210.37 | 192.36 | 264.77 | 266.48 |
+| `UD-IQ4_XS` | ON | **226.71** | **207.10** | **290.86** | **286.69** |
+| `UD-IQ3_XXS` | OFF | 198.92 | 205.46 | 245.60 | 364.11 |
+| `UD-IQ3_XXS` | ON | **214.97** | **222.69** | **286.66** | **411.55** |
 
-**Qwen4-35B-A3B** と **Muse Glimmer 1.5** の長文会話キャッシュを NVMe SSD へ自動永続化します（`OMEGAKV2` 形式：32 バイトモデル／モード指紋・高速 256-bit 整合チェックサム・原子的リネーム・LRU 容量管理。既定 `OMEGA_KV_CACHE_GIB=8`, `OMEGA_KV_CACHE_MIN_TOKENS=512`, `0` で無効、追加 GPU VRAM **0 B**）。
+Phase 20 は RX 7900 XTX と確認できた場合のみ有効です。 全8課題で正順・逆順ともに高速化しました。ピン留めメモリを確保できない場合は同期転送に切り替わります。`QWEN4_PHASE20=0` は個別設定より優先されます。
 
-| 25,203 トークン継続会話・サーバー完全再起動後（`UD-IQ4_XS` 高速） | `cache_n` | 入力処理 | 回答完了 E2E | 検証 |
-|---|---:|---:|---:|---|
-| コールド実行（`OMEGA_KV_CACHE_GIB=0`） | 0 | 5,670.6 ms | 5.731 秒 | 基準 |
-| **NVMe 永続復元（`705.4 MiB .okv`）** | **25,203** | **358.2 ms**（ディスク復元 `272.5 ms`） | **0.416 秒**（**13.76× 高速・`-5.315 秒`**） | コールドと SHA-256 100% 一致 |
-| モード切替（高速 → 標準） | **0** | 指紋不一致により厳密分離 | — | モード混在ゼロ |
+全32走で、出力の SHA-256 の先頭12桁が通常生成（M1）と一致しました。別の精度試験では各量子化11課題、計934位置で全248,320語彙の FP32 logits が M1 とビット単位で一致しました。
 
-## Open WebUI 向け仮想 `-Fast` エイリアス自動登録＆VRAM 解放 API
+**ABBA + BAAB** (`F86CF897` → `6222F619`) — 修正前後の両版で Phase 20 を有効にした比較では、合計生成時間は +0.025%、IQ4_XS の日本語生成速度は −0.62% でした。
 
-- **`/v1/models` 仮想 `<モデルID>-Fast` 自動登録**：全 WMMA 対応 RDNA3 GPU（`gfx1100` / `gfx1101` / `gfx1102`、RDNA4 は安全ゲート維持）で Qwen4・Muse の `-Fast` エイリアスを自動公開します（GGUF の重複保存 **0 B**、`OMEGA_FAST_ALIASES=0` で無効化）。Open WebUI でモデル一覧を更新して `<モデルID>-Fast` と標準 `<モデルID>` を選び直すだけで、高速／標準が自動で切り替わります。
-- **ルーター VRAM 解放 API**：`POST /v1/models/unload`（同一オリジン JSON `{}`）を追加し、ルーターを起動したまま GPU VRAM を `0 B` へ解放できます。
-- **Muse Glimmer 1.5 の Open WebUI 互換修正**：Open WebUI が送信する `reasoning_effort: "none"`（および `off` / `disabled` / `minimal` / 空文字）を受理し、HTTP 400 にせず最小思考強度へ安全にマッピングするよう修正しました。
+## Qwen3.6-35B-A3B デコード最大 183 tok/s（+38.0%〜+39.6%・SHA-256 100% 一致）
 
-## 内蔵 Web UI の全面強化
+32 レーン連続結合ロードの Wave-per-row `Q8_0` GEMV、128-bit `uint4` LDS 転送、MoE Top-8／ルーター／down-projection 融合カーネルにより、厳密な逐次 `fmaf` 縮約順を維持したまま **Qwen3.6-35B-A3B** を大幅高速化しました（追加 GPU VRAM **0 B**、`QWEN35_MOE_FAST=0` で即時復帰可能）。
 
-- **折りたたみ式会話履歴サイドバー**：ブラウザーの `IndexedDB`（`omegahip.chats.v1`）へ自動保存。検索・復元・削除・Markdown／JSON 出力・JSON 読込に対応。
-- **テキスト／コードファイル添付**：添付ボタンとドラッグ＆ドロップで UTF-8 ファイル（2 MB 以下）を添付可能（推定トークンチップ表示・バイナリ拒否）。
-- **モデル別コンテキスト長切替**：設定ダイアログから `auto / 4K / 16K / 32K / 64K / 128K` を選択してロード可能（`/api/models/load` 連携）。
-- **重複非表示**：内蔵 Web UI のドロップダウンでは仮想 `-Fast` エイリアスを隠し、専用の標準／高速ボタンをそのまま維持します。
+| 課題（`UD-Q4_K_XL`, `temp=0`, RX 7900 XTX, 同一バイナリ ABBA） | 変更前 (`OFF`) | **v0.1.7 (`ON`)** | 変化率 | デコード短縮 | 検証 |
+|---|---:|---:|---:|---:|---|
+| 数列 `num_96`（96 tok） | 131.99 tok/s (7.576 ms/tok) | **182.13 tok/s** (5.491 ms/tok) | **+37.98%** | -0.198 s | 4/4 SHA-256 一致 |
+| コード生成 `code_256`（256 tok） | 131.05 tok/s (7.631 ms/tok) | **182.78 tok/s** (5.471 ms/tok) | **+39.48%** | -0.551 s | 4/4 SHA-256 一致 |
+| 一般文章 `gen_512`（512 tok） | 130.48 tok/s (7.664 ms/tok) | **181.66 tok/s** (5.505 ms/tok) | **+39.22%** | **-1.103 s** | 4/4 SHA-256 一致 |
+| 日本語 `ja_256`（256 tok） | 131.15 tok/s (7.625 ms/tok) | **183.03 tok/s** (5.464 ms/tok) | **+39.55%** | -0.551 s | 4/4 SHA-256 一致 |
 
-## 全 7 モデル ネイティブ画像認識（Vision）・RDNA3 WMMA ViT・書類／スキャン PDF 対応
+## Dense 3 モデル完全一致デコード高速化（`QWEN38_U32_FAST`）＆長文 WMMA Prefill（`QWEN35_GEMM_PREFILL`）
 
-- **全 7 モデルでネイティブ画像入力に対応**：`mmproj-*.gguf` を自動ペアリング（`capabilities.vision: true`）、外部クレート追加 0（Windows WIC デコード）、Vision 常駐 VRAM **0 B**。
-- **RDNA3 FP16 WMMA ViT＋非同期 DMA＋Vision キャッシュ＋`mm_key` KV 再利用**：RX 7900 XTX 上の 250 問 × 全 7 モデル実機計測で **1,644 / 1,750 正答**（Muse Glimmer 1.5 **250/250**・画像平均 `2,143 ms`［基準 `9,377 ms` 比 **4.38×**］、Qwen4 **240/250**・`435 ms`［**4.01×**］、Inkling 2 Mini `369 ms`）。従来の ViT には `OMEGA_VISION_WMMA=0` で切替可能。
-- **書類＆スキャン PDF 自動 OCR**：内蔵 Web UI で PDF / Word / Excel / PowerPoint（20 MB 以下）をローカル抽出し、テキスト層のないスキャン PDF は埋め込み画像を自動抽出して Vision OCR へ連携。左スライド開閉の履歴サイドバー・画像サムネイル圧縮・Vision バッジも搭載。
+32-bit 結合ロード、Wave-per-row `Q6_K` / `Q8_0` / `vocab_proj`、`Q4_K` / `Q5_K` / `Q3_K` ロード巻き上げ、64-bit `IQ4_XS` ロード、マルチ射影 `qkv+gate` / `Q+K+V` 入力共有 GEMV、9B 向け DeltaNet 制御融合、および融合 `M=1` FFN `gate+up+SwiGLU`（9B は CU 整合の直接 `Q8ActBlock` パック付き）により、Dense 3 モデルの全 9 課題すべてで正逆両順ともに生成速度が向上し、全 36 走で生成結果の SHA-256 が一致しました（追加 GPU VRAM **0 B**、`QWEN38_U32_FAST=0` で即時復帰可能）：
 
-## Open WebUI · Ollama API · `/v1/embeddings`
+- **Qwen3.5-9B-Q4_K_M**：`98.9 → 108.0 tok/s`（**+9.2%〜+9.3%**）
+- **Qwen3.8-27B-UD-Q4_K_M**：`42.7 → 43.7 tok/s`（**+2.1%〜+2.3%**）
+- **Qwen3.5-27B-Q3_K_M**：`49.7 → 50.5 tok/s`（**+1.4%〜+1.6%**、全 12 走 SHA-256 一致）
 
-- Ollama 互換は次の API に限定されます。モデルの取得・作成・削除は対象外です。
+長文 RDNA3 FP16 WMMA Prefill（`rdna3-fp16-gemm`、既定 `QWEN35_GEMM_TILE=128`＋エピーログ融合＋`Q6_K` 対応＋64 MiB MALL タイリング、`QWEN35_GEMM_PREFILL=0` で即時復帰）により、3,982 トークン長文入力も大幅に高速化しました（Qwen3.6 はオプトイン `QWEN35_MOE_GEMM=1` で利用可能）：
 
-  GET `/api/version`, `/api/tags`, `/api/ps` · POST `/api/show`, `/api/chat`, `/api/generate`, `/api/embed`, `/api/embeddings`
+- **Qwen3.5-9B-Q4_K_M**：`1,254 → 2,196 tok/s`（**+75.2%**、`-1.36 s`、OFF と SHA-256 完全一致）
+- **Qwen3.8-27B-UD-Q4_K_M**：`441 → 616 tok/s`（**+39.6%**、`-2.56 s`、OFF と SHA-256 完全一致）
+- **Qwen3.5-27B-Q3_K_M**：`448 → 680 tok/s`（**+51.6%**、`-3.02 s`）
+- **Qwen3.6-35B-A3B-UD-Q4_K_XL**（`QWEN35_MOE_GEMM=1`）：`902 → 1,607 tok/s`（**+78.2%**、`-1.94 s`）
 
-  埋め込みの実測範囲は BGE-small-en-v1.5 F16 の英語課題です。他モデルや他言語の精度は未確認です。
-- チャットでは `keep_alive: 0` ワンクリック VRAM 解放、`keep_alive` 時間指定、`options.num_ctx`、`:latest` 自動吸収、`tool_calls` 変換、`--ollama-port` による `11434` 起動対応。
-- **自動アイドル解放・CORS・Bearer 認証**：`--idle-unload <秒>`（`OMEGA_IDLE_UNLOAD_SEC`）、`--cors-origin`、任意 `--api-key`（LAN `--listen` 時は必須）。
-- **ネイティブ GGUF 埋め込み API（`POST /v1/embeddings`・`/api/embed`・`/api/embeddings`）**：`bert` / `nomic-bert` / `jina-bert-v2` / `xlm-roberta` / `qwen3` / `qwen2` / `llama` 埋め込み GGUF に対応。常駐チャットモデルを追い出さず追加 VRAM **0 B** で RAG 埋め込みを実行。
-- **Open WebUI 管理用ツール同梱**：配布 ZIP 内の `openwebui/openwebui_omegahip_tool.py` を Open WebUI にインポートすると、VRAM 確認・モデル切替・解放・再スキャンを直接操作可能。
+## 全 7 モデル統一 3 階層 Pinned＋NVMe `.okv` KV キャッシュ
+
+- **`qwen35` 系 4 モデル**（`Qwen3.6-35B-A3B` / `Qwen3.8-27B` / `Qwen3.5-27B` / `Qwen3.5-9B`）にも **GPU → Host Pinned RAM → NVMe SSD `.okv`** の 3 階層 KV キャッシュを統合（Qwen4・Muse を含む全 7 モデル対応、既定 `OMEGA_KV_CACHE_GIB=8`、`0` で無効、追加 GPU VRAM **0 B**）。
+- **Pinned DMA と安全性の強化**：復元中スラブを含めた厳密な LRU 予算管理、非同期転送エラー時の RAII ストリーム同期と同期フォールバック、GPU 書き込み前の `.okv` DFlash／リング整合性一括検証を実装しました。
+
+## HIP Graph 拡張と WMMA 型契約の自動検証
+
+- **Qwen4-35B-A3B 多幅検証 HIP Graph**（`m = 2 / 3 / 4 / 8`、`QWEN4_VERIFY_GRAPH=0` / `QWEN4_DFLASH_VERIFY_GRAPH=0` で明示制御）と `PinnedBox` 非同期 DFlash 2 I/O（`QWEN4_DFLASH_PINNED_IO=0` で復帰、追加常駐 VRAM **0 B**）。
+- **Muse Glimmer 1.5 DFlash 2 検証 HIP Graph＆融合ポストノルム**（RX 7900 XTX で `MUSE_VERIFY_GRAPH=1` 既定オン、`=0` で復帰）：DFlash 2 検証を単一 HIP Graph 化し、融合ポストノルム＋Tile-16 Q8 パックにより `+1.8%〜+2.9%`（最大 **290.3 tok/s**、全 16/16 走 SHA-256 完全一致）。M1 単発用 `MUSE_DECODE_GRAPH=1`（既定オフ）には `hipEvent_t` 同期付き Pinned H2D 転送を実装しました。
+- **5 ISA WMMA 型契約自動ゲート**：`build_hip_targets.py --verify` で `gfx1100/1101/1102/1200/1201` 全 **700/700** カーネルを検証（RDNA4 WMMA 0 件・VGPR spill 0 件）。
+
+## Inkling 2 Mini ネイティブ Tool Calling＋Vision・内蔵 UI・Open WebUI 管理ツール
+
+- **Inkling 2 Mini の Tool Calling＋Vision 同時利用＆`required`/名前指定に対応**：Open WebUI で管理ツール（`omegahip_manager`）を有効にしたまま画像を添付しても画像認識とツール呼び出しが両立し、`tool_choice` の `auto` / `none` / `required` / 関数名指定に対応しました。リクエスト固有 ID（`call_ink_{seq}_{idx}`）、厳密な `parallel_tool_calls` / JSON オブジェクト引数検証、非 `data:` リモート画像 URL の HTTP 400 拒否を実装しました。
+- **内蔵 Web UI 強化＆英日対応 Open WebUI 管理ツール（`openwebui/openwebui_omegahip_tool.py` v0.1.7）**：内蔵 Web UI で生成設定（温度・Top P・システムプロンプト・停止文字列）のブラウザ保存とサーバー連動バージョン表示を追加。Open WebUI 管理ツールは専用 VRAM 使用率（%）と GPU 演算使用率を明確に分離し、MTP / DFlash 2 状態表示にも対応しました。
+- Ollama 互換は指定エンドポイントのみ対応（`GET /api/version`, `/api/tags`, `/api/ps`・`POST /api/show`, `/api/chat`, `/api/generate`, `/api/embed`, `/api/embeddings`）。モデルの取得・作成・削除は対象外です。
 
 ## 導入・更新手順
 
-1. 同じリリースから `omega-hip-v0.1.6-windows-x64.zip` とその `.sha256` を入手します。保存先で次の PowerShell コマンドを実行し、`True` の場合だけ先へ進みます。
+1. 同じリリースから `omega-hip-v0.1.7-windows-x64.zip` とその `.sha256` を入手します。保存先で次の PowerShell コマンドを実行し、`True` の場合だけ先へ進みます。
 
 ~~~powershell
-$z='omega-hip-v0.1.6-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
+$z='omega-hip-v0.1.7-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
 ~~~
 
 2. 新しいフォルダーへ展開し、動作確認まで旧版を残してください。実行ファイルは未署名です。SmartScreen が表示されたら入手元とファイル名を確認してから **詳細情報 → 実行** を選びます。脅威の検出時は中止してください。

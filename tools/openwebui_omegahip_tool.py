@@ -2,7 +2,7 @@
 title: OmegaHIP Control Tool
 author: OmegaHIP
 description: Inspect GPU VRAM/speed status, list local GGUF models, switch Standard/Fast mode, rescan models, and unload VRAM directly from Open WebUI.
-version: 0.1.6
+version: 0.1.7
 """
 
 import json
@@ -15,8 +15,8 @@ from pydantic import BaseModel, Field
 class Tools:
     class Valves(BaseModel):
         omegahip_url: str = Field(
-            default="http://127.0.0.1:19486",
-            description="Base URL of the running OmegaHIP router (e.g. http://127.0.0.1:19486).",
+            default="http://127.0.0.1:19488",
+            description="Base URL of the running OmegaHIP router (default 19488 for start-webui.bat; 19486 for CLI router).",
         )
         api_key: str = Field(
             default="",
@@ -50,28 +50,38 @@ class Tools:
             raise RuntimeError(f"HTTP {e.code}: {body}") from e
 
     def get_omegahip_status(self) -> str:
-        """Show OmegaHIP GPU status, loaded model, VRAM/RAM usage, prefill mode, and recent speeds."""
+        """現在のGPU名、VRAM使用量、RAM、ロード中モデル、直近の速度を取得。Read live OmegaHIP status. No arguments."""
         s = self._request("GET", "/api/status")
         gpu = s.get("gpu") or {}
         sys_mem = s.get("system") or {}
         vram_gib = (s.get("vram_mib") or 0.0) / 1024.0 if s.get("vram_mib") is not None else None
         total_vram = (gpu.get("vram_bytes") or 0) / (1024**3)
+        vram_pct = f" ({(vram_gib / total_vram) * 100.0:.1f}%)" if (vram_gib is not None and total_vram > 0) else ""
         ram_total = (sys_mem.get("ram_bytes") or 0) / (1024**3)
         ram_used = ram_total - (sys_mem.get("available_ram_bytes") or 0) / (1024**3)
+        spec_parts = []
+        if s.get("mtp") is not None:
+            spec_parts.append(f"MTP: {'ON' if s.get('mtp') else 'OFF'}")
+        if s.get("dflash2") is not None:
+            spec_parts.append(f"DFlash2: {'ON' if s.get('dflash2') else 'OFF'}")
+        spec_suffix = f" | {' / '.join(spec_parts)}" if spec_parts else ""
         lines = [
             f"OmegaHIP v{s.get('version', '?')} | State: {s.get('state', 'unknown')}",
-            f"Model: {s.get('model') or '(none)'} | Mode: {s.get('prefill_mode') or '-'} | Context: {s.get('context') or '-'}",
-            f"GPU: {gpu.get('name') or 'unknown'} | VRAM: {f'{vram_gib:.2f}' if vram_gib is not None else '—'} / {total_vram:.1f} GiB | RAM: {ram_used:.1f} / {ram_total:.1f} GiB",
+            f"Model: {s.get('model') or '(none)'} | Mode: {s.get('prefill_mode') or '-'} | Context: {s.get('context') or '-'}{spec_suffix}",
+            f"GPU: {gpu.get('name') or 'unknown'} | Dedicated VRAM: {f'{vram_gib:.2f}' if vram_gib is not None else '—'} / {total_vram:.1f} GiB{vram_pct} | GPU compute utilization: not reported | RAM: {ram_used:.1f} / {ram_total:.1f} GiB",
         ]
         last = s.get("last")
         if isinstance(last, dict) and last:
+            def metric(key):
+                value = last.get(key)
+                return f"{value:.2f}" if isinstance(value, (int, float)) else "—"
             lines.append(
-                f"Last speed: Prefill {last.get('prefill', '—')} tok/s | Decode {last.get('decode', '—')} tok/s | TTFT {last.get('ttft', '—')} ms"
+                f"Last speed: Prefill {metric('prefill')} tok/s | Decode {metric('decode')} tok/s | TTFT {metric('ttft')} ms"
             )
         return "\n".join(lines)
 
     def list_omegahip_models(self) -> str:
-        """List local models discovered by OmegaHIP, including Fast aliases, Vision, and Embedding capabilities."""
+        """ローカルモデル一覧と画像認識対応を取得。引数・parameter タグは不要。List available models and Vision support. Call with {}."""
         res = self._request("GET", "/v1/models")
         rows = []
         for m in res.get("data", []):
@@ -94,7 +104,7 @@ class Tools:
         prefill_mode: str = "standard",
         context: Optional[int] = None,
     ) -> str:
-        """Load or switch a model onto the GPU. prefill_mode can be 'standard' or 'fast'."""
+        """明示依頼時のみモデルをロード・切替。Load a model in standard or fast mode only on request."""
         payload = {"model": model_id, "prefill_mode": prefill_mode}
         if context is not None:
             payload["context"] = int(context)
@@ -102,11 +112,11 @@ class Tools:
         return f"Loaded {res.get('model', model_id)} (status={res.get('status')}, prefill_mode={res.get('prefill_mode', prefill_mode)})."
 
     def unload_omegahip_model(self) -> str:
-        """Immediately unload the active model from GPU VRAM (returns dedicated VRAM to 0 B)."""
+        """明示依頼時のみモデルを解放。Unload only on explicit request, never for status queries."""
         res = self._request("POST", "/v1/models/unload", {})
         return f"OmegaHIP unload result: {res.get('status', 'ok')} (GPU VRAM freed)."
 
     def rescan_omegahip_models(self) -> str:
-        """Rescan the models directory for newly added GGUF/mmproj/draft files without restarting."""
+        """明示依頼時のみフォルダーを再スキャン。Rescan only on request, not for listing models."""
         res = self._request("POST", "/api/models/rescan", {})
         return f"Models directory rescanned (catalog revision {res.get('revision', '?')})."

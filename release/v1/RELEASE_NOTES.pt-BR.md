@@ -1,36 +1,46 @@
-# OmegaHIP v0.1.6 for Windows x64
+# OmegaHIP v0.1.7 for Windows x64
 
-**DFlash 2 mais rápido no Qwen4, cache NVMe persistente, imagens, documentos e integração com Open WebUI.**
+**Decodificação bit-exata do Qwen3.6-35B-A3B até 183 tok/s (+39,6%), aceleração em 3 modelos densos, cache KV Pinned+NVMe de 3 níveis em todos os 7 modelos e Tool Calling nativo + Vision no Inkling 2 Mini.**
 
-Os hashes coincidem nas respostas de texto indicadas. FP16 WMMA em RDNA3 pode mudar o OCR e as respostas. `OMEGA_VISION_WMMA=0` · Vision Bench 1 (RX 7900 XTX, Phase 12-E, SHA-256 `B15EB005…A199`)
+Hashes idênticos referem-se aos testes de texto listados. Vision usa FP16 WMMA em RDNA3 e pode alterar OCR ou respostas (`OMEGA_VISION_WMMA=0` para reverter).
 
-A interface de chat integrada oferece suporte a 10 idiomas (English, 日本語, 简体中文, 繁體中文, 한국어, Español, Português (Brasil), Deutsch, Français, English (Australia)).
+A interface web integrada suporta 10 idiomas (English, 日本語, 简体中文, 繁體中文, 한국어, Español, Português (Brasil), Deutsch, Français, English (Australia)).
+
+![Ganhos de velocidade no Qwen4, Qwen3.6 e Muse Glimmer 1.5 (RX 7900 XTX)](../../docs/images/v017-3models-en.png)
+
+## Qwen4-35B-A3B · DFlash 2 · Velocidade de geração (tok/s)
+
+RX 7900 XTX · Q8_0 draft · `ctx=4096` · `temperature=0` · ABBA (OFF → ON → ON → OFF) · `6222F619`
+
+| Quantização | Phase 20 | Prosa | Japonês | Python | Sequências |
+|---|---|---:|---:|---:|---:|
+| `UD-IQ4_XS` | OFF | 210,37 | 192,36 | 264,77 | 266,48 |
+| `UD-IQ4_XS` | ON | **226,71** | **207,10** | **290,86** | **286,69** |
+| `UD-IQ3_XXS` | OFF | 198,92 | 205,46 | 245,60 | 364,11 |
+| `UD-IQ3_XXS` | ON | **214,97** | **222,69** | **286,66** | **411,55** |
+
+A Phase 20 só é ativada quando uma RX 7900 XTX é detectada. A Phase 20 acelerou os oito testes nas duas ordens. Se não for possível alocar memória fixada, as transferências passam a ser síncronas. `QWEN4_PHASE20=0` tem prioridade sobre os ajustes individuais.
+
+Nas 32 execuções, os 12 primeiros dígitos hexadecimais do SHA-256 da saída coincidiram com os de M1. Em um teste separado com 11 entradas por quantização, os logits FP32 dos 248.320 itens do vocabulário coincidiram bit a bit com M1 em 934 posições.
+
+**ABBA + BAAB** (`F86CF897` → `6222F619`) — Com a Phase 20 ativa nas duas versões, o tempo total de geração aumentou 0,025% após a correção. A velocidade em japonês com IQ4_XS caiu 0,62%.
 
 ## Principais novidades
 
-- **Grafos HIP leves de largura curta para DFlash 2 (`active = 2 / 3 / 7`)**: Com `0 B` de VRAM extra, o DFlash 2 supera o MTP integrado em todas as tarefas na RX 7900 XTX (`UD-IQ4_XS` + `DFlash2 Q8_0`, `temp=0`): texto geral `gen_512` **160.10 tok/s** (+12.89%, +5.85% vs MTP), código `code_256` **276.84 tok/s**, edição `code_edit` **251.86 tok/s** e sequência `num_96` **457.52 tok/s**, todos com SHA-256 100% idêntico ao M1.
-- **Cache KV persistente em NVMe de 3 camadas (GPU → RAM → NVMe SSD)**: Persistência automática de conversas longas para Qwen4-35B-A3B e Muse Glimmer 1.5 (padrão `OMEGA_KV_CACHE_GIB=8`, `0` desativa). Restaurar 25.203 tokens (`705.4 MiB .okv`) após reinício completo leva **272.5 ms**, reduzindo o E2E de 5.731 s para **0.416 s (13.76× mais rápido)** com SHA-256 idêntico.
-- **Aliases `-Fast` automáticos e liberação de VRAM para Open WebUI**: `/v1/models` expõe automaticamente `<ModelID>-Fast` em todas as GPUs RDNA3 com WMMA (`gfx1100` / `gfx1101` / `gfx1102`; RDNA4 permanece protegido) sem duplicar arquivos GGUF (`OMEGA_FAST_ALIASES=0` para desativar). Adicionado `POST /v1/models/unload` para liberar VRAM para `0 B` mantendo o roteador ativo, e corrigido o Muse Glimmer 1.5 para aceitar `reasoning_effort: "none"` enviado pelo Open WebUI.
-- **Web UI integrada aprimorada**: Barra lateral recolhível com histórico em IndexedDB (busca, restauração, exclusão, exportação Markdown/JSON e importação JSON), anexo de arquivos UTF-8 de texto/código por botão ou arrastar e soltar (até 2 MB) e seletor de contexto por modelo (`auto / 4K / 16K / 32K / 64K / 128K`).
-
-## Visão nativa (todos os 7 modelos), ViT WMMA RDNA3 e OCR automático de PDF digitalizado
-
-- **Entrada de imagem nativa nos 7 modelos**: Pareamento automático de `mmproj-*.gguf` com `0 B` de VRAM permanente. Validado na RX 7900 XTX (250 questões × 7 modelos: **1.644 / 1.750 exatos**; Muse **250/250** em `2.143 ms`, Qwen4 **240/250** em `435 ms`, Inkling 2 Mini `369 ms`).
-- **Documentos e PDF digitalizado**: Extração local de PDF / DOCX / XLSX / PPTX (até 20 MB), OCR visual automático para PDFs digitalizados, barra lateral deslizante de histórico e selo Vision.
-- Somente os endpoints Ollama abaixo estão disponíveis. Não há suporte a baixar, criar ou excluir modelos.
-
-  GET `/api/version`, `/api/tags`, `/api/ps` · POST `/api/show`, `/api/chat`, `/api/generate`, `/api/embed`, `/api/embeddings`
-
-  Embeddings testados com BGE-small-en-v1.5 F16 em inglês. Outros modelos e idiomas ainda não foram verificados. `POST /v1/embeddings` · `--idle-unload` · CORS · `--api-key` · `openwebui/openwebui_omegahip_tool.py`
+- **Qwen3.6-35B-A3B até 183 tok/s (+38,0% a +39,6%, 100% SHA-256 idêntico)**: GEMV `Q8_0` Wave-per-row de 32 lanes coalescidas, LDS `uint4` de 128 bits e caminhos MoE fundidos atingem **183,03 tok/s** em `ja_256` e **181,66 tok/s** em `gen_512` (`-1,103 s`) na RX 7900 XTX (16/16 execuções ABBA idênticas, `0 B` VRAM extra, `QWEN35_MOE_FAST=0`).
+- **Aceleração bit-exata de decodificação e prefill WMMA longo em modelos densos**: Decodificação `Qwen3.5-9B` **98,9 → 108,0 tok/s (+9,3%)**, `Qwen3.8-27B` **42,7 → 43,7 tok/s (+2,3%)**, `Qwen3.5-27B-Q3_K_M` **49,7 → 50,5 tok/s (+1,6%)** (36/36 SHA-256 idênticas); prefill WMMA longo (`TILE=128`, 3.982 tok) até **2.196 tok/s (+75,2%)** em 9B, **616 tok/s (+39,6%)** em 3.8-27B, **680 tok/s (+51,6%)** em Q3_K_M e **1.607 tok/s (+78,2%)** em Qwen3.6 (`QWEN35_MOE_GEMM=1`).
+- **Cache KV Pinned + NVMe `.okv` de 3 níveis nos 7 modelos**: Unifica os 4 modelos `qwen35` em GPU → RAM fixa → NVMe SSD com controle estrito de orçamento LRU, recuperação segura de DMA e pré-validação `.okv`.
+- **HIP Graphs e verificação de contrato WMMA em 5 ISAs**: Graphs de verificação multilargura no Qwen4 (`active = 2 / 3 / 4`), Verify Graph DFlash 2 + Post-Norm fundido no Muse (`MUSE_VERIFY_GRAPH=1`, +1,8% a +2,9%, até **290,3 tok/s**, 16/16 idênticas) e verificação automática **700/700** (`build_hip_targets.py --verify`).
+- **Inkling 2 Mini Tool Calling + Vision e melhorias de interface**: Suporta `auto`, `none`, `required` e função nomeada com imagens, persistência de configurações na Web UI e ferramenta Open WebUI `v0.1.7`.
 
 ## Instalação ou atualização
 
-1. Baixe `omega-hip-v0.1.6-windows-x64.zip` e seu arquivo `.sha256` do mesmo release e execute no PowerShell. Prossiga apenas se retornar `True`:
+1. Baixe `omega-hip-v0.1.7-windows-x64.zip` e seu `.sha256` da mesma release e execute no PowerShell (continue apenas se retornar `True`):
 
 ~~~powershell
-$z='omega-hip-v0.1.6-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
+$z='omega-hip-v0.1.7-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
 ~~~
 
-2. Extraia em uma nova pasta e mantenha a versão anterior até confirmar o funcionamento.
-3. Mantenha seus arquivos GGUF e DLLs compatíveis (se faltarem DLLs, execute `.\omega-hip.exe setup --dry-run` e depois `.\omega-hip.exe setup --apply`).
+2. Extraia em uma nova pasta e mantenha a instalação anterior até confirmar o funcionamento.
+3. Mantenha seus arquivos GGUF e DLLs de runtime compatíveis (ou execute `.\omega-hip.exe setup --dry-run` e depois `.\omega-hip.exe setup --apply`).
 4. Coloque os modelos em `models/`, execute `.\omega-hip.exe doctor --report` e abra `start-webui.bat` (porta `19488`).

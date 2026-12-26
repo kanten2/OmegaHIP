@@ -276,6 +276,40 @@ async fn show(State(app): State<Shared>, Json(body): Json<Value>) -> Response {
     .into_response()
 }
 
+// Ollama omits the OpenAI type field and may identify results by name only.
+// Keep explicit IDs authoritative. Leave ambiguous/malformed histories for
+// the common validator rather than attaching results to the wrong call.
+fn normalize_ollama_history(messages: &mut [Value]) {
+    let mut pending: Vec<(String, String)> = Vec::new();
+    for (turn, m) in messages.iter_mut().enumerate() {
+        if m["role"] == "assistant" {
+            if let Some(calls) = m["tool_calls"].as_array_mut() {
+                for (index, call) in calls.iter_mut().enumerate() {
+                    if !call.is_object() { continue; }
+                    if call.get("type").is_none() { call["type"] = json!("function"); }
+                    if call["id"].is_null() {
+                        call["id"] = json!(format!("ollama_{turn}_{index}"));
+                    }
+                    if let (Some(id), Some(name)) =
+                        (call["id"].as_str(), call["function"]["name"].as_str())
+                    {
+                        pending.push((id.to_owned(), name.to_owned()));
+                    }
+                }
+            }
+        } else if m["role"] == "tool" {
+            if m["tool_call_id"].is_null() {
+                let name = m["tool_name"].as_str().or_else(|| m["name"].as_str());
+                let mut matches = pending.iter().filter(|(_, n)| name.is_none_or(|s| s == n));
+                if let Some((id, _)) = matches.next() && matches.next().is_none() {
+                    m["tool_call_id"] = json!(id);
+                }
+            }
+            pending.retain(|(id, _)| m["tool_call_id"] != id.as_str());
+        }
+    }
+}
+
 fn translate_ollama_messages(body: &Value, is_generate: bool) -> Vec<Value> {
     let mut out = Vec::new();
     if is_generate {
@@ -324,12 +358,17 @@ fn translate_ollama_messages(body: &Value, is_generate: bool) -> Vec<Value> {
                 if !content.is_empty() {
                     parts.push(json!({"type": "text", "text": content}));
                 }
-                out.push(json!({"role": role, "content": parts}));
+                let mut message = m.clone();
+                message["role"] = json!(role);
+                message["content"] = Value::Array(parts);
+                message.as_object_mut().unwrap().remove("images");
+                out.push(message);
             } else {
                 out.push(m.clone());
             }
         }
     }
+    normalize_ollama_history(&mut out);
     out
 }
 
@@ -675,6 +714,40 @@ pub fn router(state: Shared) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_webui_continuation_and_native_ollama_history() {
+        let body = json!({"messages":[
+            {"role":"assistant","content":"","tool_calls":[
+                {"index":0,"id":"abc","function":{"name":"status","arguments":{}}},
+                {"function":{"name":"list","arguments":{"n":2}}}]},
+            {"role":"tool","tool_name":"list","content":"一覧"},
+            {"role":"tool","tool_call_id":"abc","content":"OK"}
+        ]});
+        for stream in [true,false] {
+            let req = build_openai_from_ollama(&body,"m",stream,false);
+            let m = &req["messages"];
+            let calls = &m[0]["tool_calls"];
+            assert_eq!(calls[0]["type"], "function");
+            assert_eq!(calls[0]["id"], "abc");
+            assert_eq!(calls[1]["function"]["arguments"]["n"], 2);
+            assert_eq!(m[1]["tool_call_id"], "ollama_0_1");
+            assert_eq!(m[2]["tool_call_id"], "abc");
+        }
+    }
+
+    #[test]
+    fn ambiguous_or_invalid_calls_are_not_silently_repaired() {
+        let mut m = vec![json!({"role":"assistant","tool_calls":[null,
+            {"id":"a","type":"invalid","function":{"name":"x"}},
+            {"id":"b","function":{"name":"x"}}]}),
+            json!({"role":"tool","tool_name":"x"}),
+            json!({"role":"tool","tool_call_id":"wrong"})];
+        normalize_ollama_history(&mut m);
+        assert_eq!(m[0]["tool_calls"][1]["type"], "invalid");
+        assert!(m[1]["tool_call_id"].is_null());
+        assert_eq!(m[2]["tool_call_id"], "wrong");
+    }
     use axum::http::Method;
 
     #[tokio::test]

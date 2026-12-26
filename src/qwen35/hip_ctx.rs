@@ -13,6 +13,7 @@ use std::{
 pub(crate) type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 const MIB: usize = 1024 * 1024;
+const PINNED_TRANSFER_CHUNK: usize = 8 * MIB;
 const HIP_MEMCPY_H2D: i32 = 1;
 const HIP_MEMCPY_D2H: i32 = 2;
 const HIP_CAPTURE_MODE_THREAD_LOCAL: i32 = 1;
@@ -80,7 +81,7 @@ const _: () = {
 
 pub(crate) struct HipApi {
     pub(super) target: crate::hip_core::Target,
-    pub(super) verified_xtx: bool,
+    pub(crate) verified_xtx: bool,
     pub(super) free_at_load: usize,
     pub _lib: Library,
     pub malloc: HipMallocFn,
@@ -235,8 +236,68 @@ impl PinnedBytes {
     }
 
     #[inline]
+    pub fn as_mut_ptr(&mut self) -> *mut c_void {
+        self.ptr.cast()
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+
+    #[inline]
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+}
+
+/// Reusable double-buffered pinned host staging slots (2 × 8 MiB) for async batched
+/// H2D/D2H KV cache transfers without per-layer synchronous hipMemcpy barriers.
+struct PinnedTransfer {
+    api: Rc<HipApi>,
+    events: [*mut c_void; 2],
+    bufs: [*mut c_void; 2],
+    chunk_size: usize,
+}
+
+impl PinnedTransfer {
+    fn new(api: &Rc<HipApi>, chunk_size: usize) -> Result<Self> {
+        let mut this = Self {
+            api: Rc::clone(api),
+            events: [ptr::null_mut(); 2],
+            bufs: [ptr::null_mut(); 2],
+            chunk_size,
+        };
+        for i in 0..2 {
+            unsafe {
+                check(
+                    "hipEventCreateWithFlags(PinnedTransfer)",
+                    (api.event_create)(&mut this.events[i], HIP_EVENT_DISABLE_TIMING),
+                )?;
+                check(
+                    "hipHostMalloc(PinnedTransfer)",
+                    (api.host_malloc)(&mut this.bufs[i], chunk_size, 0),
+                )?;
+            }
+        }
+        Ok(this)
+    }
+}
+
+impl Drop for PinnedTransfer {
+    fn drop(&mut self) {
+        unsafe {
+            for &e in &self.events {
+                if !e.is_null() {
+                    let _ = (self.api.event_destroy)(e);
+                }
+            }
+            for &b in &self.bufs {
+                if !b.is_null() {
+                    let _ = (self.api.host_free)(b);
+                }
+            }
+        }
     }
 }
 
@@ -395,6 +456,34 @@ impl Drop for CapturedGraph {
     }
 }
 
+pub(crate) struct MoeFastKernels {
+    pub deltanet_in_proj_w1: *mut c_void,
+    pub q8_0_proj_w1: *mut c_void,
+    pub gqa_qkv_proj_w1: *mut c_void,
+    pub moe_router_scores_w1: *mut c_void,
+    pub moe_top8_select_w1: *mut c_void,
+    pub moe_gate_up_silu_pack_w1: *mut c_void,
+    pub moe_down_accum_add_w1: *mut c_void,
+    pub vocab_proj_w1: *mut c_void,
+    _mod: LoadedModule,
+}
+
+/// Bit-exact 32-bit load + Wave-per-row decode kernels for Dense qwen35/qwen38 models.
+pub(crate) struct DenseU32Kernels {
+    pub q6_gemv: *mut c_void,
+    pub q8_gemv: *mut c_void,
+    pub k_gemv: *mut c_void,
+    pub k_ffn_gu: *mut c_void,
+    pub k_ffn_gu_pack: *mut c_void,
+    pub ordered_1: *mut c_void,
+    pub ordered_ffn_gu: *mut c_void,
+    pub ordered_ffn_gu_pack: *mut c_void,
+    pub controls_wave: *mut c_void,
+    pub multi2: *mut c_void,
+    pub multi3: *mut c_void,
+    pub vocab_q6: *mut c_void,
+}
+
 pub(crate) struct QwenKernels {
     _qwen_mod: LoadedModule,
     _ordered_mod: Option<LoadedModule>,
@@ -461,6 +550,8 @@ pub(crate) struct QwenKernels {
     _gate_pair_mod: Option<LoadedModule>,
     pub moe_gate_up_silu_pack: *mut c_void,
     pub moe_down_accum_add: *mut c_void,
+    pub moe_fast: Option<MoeFastKernels>,
+    pub dense_u32: Option<DenseU32Kernels>,
     pub full1:*mut c_void,
     pub full2:*mut c_void,
     pub gpu_sample_pass1: *mut c_void,
@@ -613,6 +704,69 @@ impl QwenKernels {
         let output = if matches!(mode, Ok("order-mixer")) { alt } else { &qm };
         let moe = if matches!(mode, Ok("order-moe")) { alt } else { &qm };
         let sm = LoadedModule::from_image(api, sample_img)?;
+        let dense_u32 = if let Some(module) = &dm {
+            let use_u32 = match std::env::var("QWEN38_U32_FAST").as_deref() {
+                Ok("0") => false,
+                Ok("1") => true,
+                _ => api.verified_xtx,
+            };
+            if use_u32 {
+                Some(DenseU32Kernels {
+                    q6_gemv: module.func(c"dense_q6_gemv_u32")?,
+                    q8_gemv: module.func(c"dense_q8_gemv_u32")?,
+                    k_gemv: module.func(c"dense_k_gemv_u32")?,
+                    k_ffn_gu: module.func(c"dense_k_ffn_gu_u32")?,
+                    k_ffn_gu_pack: module.func(c"dense_k_ffn_gu_pack_u32")?,
+                    ordered_1: module.func(c"dense_ordered_1_u32")?,
+                    ordered_ffn_gu: module.func(c"dense_ordered_ffn_gu_u32")?,
+                    ordered_ffn_gu_pack: module.func(c"dense_ordered_ffn_gu_pack_u32")?,
+                    controls_wave: module.func(c"dense_decode_controls_wave_u32")?,
+                    multi2: module.func(c"dense_multi2_u32")?,
+                    multi3: module.func(c"dense_multi3_u32")?,
+                    vocab_q6: module.func(c"vocab_proj_q6_u32")?,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let moe_fast_env = std::env::var("QWEN35_MOE_FAST");
+        let moe_experimental_override = topk.is_some()
+            || router.is_some()
+            || gdn_order.is_some()
+            || parallel.is_some()
+            || gdn_tile.is_some()
+            || down.is_some()
+            || ordered_gate
+            || gate_pair.is_some()
+            || down_pair.is_some()
+            || trace_moe
+            || trace_gdn;
+        let use_moe_fast = !dense
+            && !moe_experimental_override
+            && matches!(mode, Ok("0") | Err(std::env::VarError::NotPresent))
+            && match moe_fast_env.as_deref() {
+                Ok("0") => false,
+                Ok("1") => true,
+                _ => api.verified_xtx,
+            };
+        let moe_fast = if use_moe_fast {
+            let mf = LoadedModule::from_image(api, crate::hip_core::hip_images!("qwen35-moe-fast"))?;
+            Some(MoeFastKernels {
+                deltanet_in_proj_w1: mf.func(c"qwen_deltanet_in_proj_w1")?,
+                q8_0_proj_w1: mf.func(c"qwen_q8_0_proj_w1")?,
+                gqa_qkv_proj_w1: mf.func(c"qwen_gqa_qkv_proj_w1")?,
+                moe_router_scores_w1: mf.func(c"qwen_moe_router_scores_w1")?,
+                moe_top8_select_w1: mf.func(c"qwen_moe_top8_select_w1")?,
+                moe_gate_up_silu_pack_w1: mf.func(c"qwen_moe_gate_up_silu_pack_w1")?,
+                moe_down_accum_add_w1: mf.func(c"qwen_moe_down_accum_add_w1")?,
+                vocab_proj_w1: mf.func(c"qwen_vocab_proj_w1")?,
+                _mod: mf,
+            })
+        } else {
+            None
+        };
         let prepack = std::env::var("QWEN38_PREFILL_FAST").as_deref() == Ok("1");
         Ok(Self {
             wide: match &dm {
@@ -754,8 +908,20 @@ impl QwenKernels {
                 dm.as_ref().map(|module| module.func(c"dense_decode_scores")).transpose()?
             } else { None },
             decode_controls: if api.verified_xtx {
+                let use_u32 = match std::env::var("QWEN38_U32_FAST").as_deref() {
+                    Ok("0") => false,
+                    Ok("1") => true,
+                    _ => true,
+                };
                 dm.as_ref()
-                    .map(|module| module.func(c"dense_decode_controls")).transpose()?
+                    .map(|module| {
+                        module.func(if use_u32 {
+                            c"dense_decode_controls_u32"
+                        } else {
+                            c"dense_decode_controls"
+                        })
+                    })
+                    .transpose()?
             } else { None },
             dense_gemv: if let Some(module) = &dm {
                 let mode = std::env::var("QWEN35_DENSE_GEMV");
@@ -837,6 +1003,8 @@ impl QwenKernels {
             moe_gate_up_silu_pack: down.as_ref().filter(|_| ordered_gate).unwrap_or(moe)
                 .func(c"qwen_moe_gate_up_silu_pack")?,
             moe_down_accum_add: down.as_ref().unwrap_or(moe).func(c"qwen_moe_down_accum_add")?,
+            moe_fast,
+            dense_u32,
             _down_mod: down,
             full1:sm.func(c"qwen_full_pass1")?,
             full2:sm.func(c"qwen_full_pass2")?,
@@ -865,6 +1033,7 @@ pub(crate) struct QwenHip {
     pub stream: *mut c_void,
     pub kernels: QwenKernels,
     vision_module: std::cell::OnceCell<LoadedModule>,
+    pinned_transfer: std::cell::RefCell<Option<PinnedTransfer>>,
 }
 
 impl QwenHip {
@@ -903,6 +1072,7 @@ impl QwenHip {
             stream,
             kernels,
             vision_module: std::cell::OnceCell::new(),
+            pinned_transfer: std::cell::RefCell::new(None),
         })
     }
 
@@ -997,6 +1167,305 @@ impl QwenHip {
                 (self.api.memcpy)(dst.as_mut_ptr().cast(), src, dst.len(), HIP_MEMCPY_D2H),
             )
         }
+    }
+
+    /// Whether pinned async KV transfer pipeline is enabled (`OMEGA_PINNED_KV=0` disables for A/B).
+    #[inline]
+    pub fn pinned_kv_enabled() -> bool {
+        std::env::var("OMEGA_PINNED_KV").as_deref() != Ok("0")
+    }
+
+    /// Queue direct async H2D copies from already-pinned host pointers and sync once.
+    /// Synchronizes on early error via RAII guard so no in-flight DMA outlives the caller's buffers.
+    pub fn copy_h2d_pinned_direct(&self, ops: &[(*mut c_void, *const c_void, usize)]) -> Result<()> {
+        struct StreamSyncGuard<'a>(&'a QwenHip, bool);
+        impl Drop for StreamSyncGuard<'_> {
+            fn drop(&mut self) {
+                if self.1 {
+                    let _ = self.0.sync();
+                }
+            }
+        }
+        let mut guard = StreamSyncGuard(self, false);
+        for &(dst, src, len) in ops {
+            if len > 0 {
+                self.copy_h2d_async(dst, src, len)?;
+                guard.1 = true;
+            }
+        }
+        if guard.1 {
+            guard.1 = false;
+            self.sync()?;
+        }
+        Ok(())
+    }
+
+    /// Queue direct async D2H copies into already-pinned host pointers and sync once.
+    /// Synchronizes on early error via RAII guard so no in-flight DMA outlives the caller's buffers.
+    pub fn copy_d2h_pinned_direct(&self, ops: &[(*mut c_void, *const c_void, usize)]) -> Result<()> {
+        struct StreamSyncGuard<'a>(&'a QwenHip, bool);
+        impl Drop for StreamSyncGuard<'_> {
+            fn drop(&mut self) {
+                if self.1 {
+                    let _ = self.0.sync();
+                }
+            }
+        }
+        let mut guard = StreamSyncGuard(self, false);
+        for &(dst, src, len) in ops {
+            if len > 0 {
+                self.copy_d2h_async(dst, src, len)?;
+                guard.1 = true;
+            }
+        }
+        if guard.1 {
+            guard.1 = false;
+            self.sync()?;
+        }
+        Ok(())
+    }
+
+    /// Double-buffered pinned async H2D transfer for multiple pageable host slices.
+    /// Packs small slices into 8 MiB pinned staging buffers, overlaps CPU memcpy with
+    /// PCIe DMA, and issues a single stream synchronize at the end. Falls back cleanly
+    /// to synchronous copies if pinned staging allocation fails.
+    pub fn copy_h2d_batched(&self, ops: &[(*mut c_void, &[u8])]) -> Result<()> {
+        if ops.iter().all(|(_, src)| src.is_empty()) {
+            return Ok(());
+        }
+        if !Self::pinned_kv_enabled() {
+            for &(dst, src) in ops {
+                if !src.is_empty() {
+                    self.copy_h2d_sync(dst, src)?;
+                }
+            }
+            return Ok(());
+        }
+        let mut slot_guard = self.pinned_transfer.borrow_mut();
+        if slot_guard.is_none() {
+            match PinnedTransfer::new(&self.api, PINNED_TRANSFER_CHUNK) {
+                Ok(pt) => *slot_guard = Some(pt),
+                Err(_) => {
+                    drop(slot_guard);
+                    for &(dst, src) in ops {
+                        if !src.is_empty() {
+                            self.copy_h2d_sync(dst, src)?;
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        struct StreamSyncGuard<'a>(&'a QwenHip, bool);
+        impl Drop for StreamSyncGuard<'_> {
+            fn drop(&mut self) {
+                if self.1 {
+                    let _ = self.0.sync();
+                }
+            }
+        }
+        let mut guard = StreamSyncGuard(self, false);
+        let pt = slot_guard.as_ref().unwrap();
+        let chunk_size = pt.chunk_size;
+        let mut in_flight = [false; 2];
+        let mut s = 0usize;
+        let mut slot_off = 0usize;
+        let mut pending: Vec<(usize, *mut c_void, usize)> = Vec::with_capacity(64);
+
+        let flush = |s: &mut usize,
+                     slot_off: &mut usize,
+                     in_flight: &mut [bool; 2],
+                     pending: &mut Vec<(usize, *mut c_void, usize)>,
+                     guard: &mut StreamSyncGuard<'_>|
+         -> Result<()> {
+            if pending.is_empty() {
+                return Ok(());
+            }
+            let cur = *s;
+            unsafe {
+                for (off, dst, len) in pending.drain(..) {
+                    check(
+                        "batched H2D hipMemcpyAsync",
+                        (self.api.memcpy_async)(
+                            dst,
+                            pt.bufs[cur].cast::<u8>().add(off).cast(),
+                            len,
+                            HIP_MEMCPY_H2D,
+                            self.stream,
+                        ),
+                    )?;
+                    guard.1 = true;
+                }
+                check(
+                    "batched H2D hipEventRecord",
+                    (self.api.event_record)(pt.events[cur], self.stream),
+                )?;
+            }
+            in_flight[cur] = true;
+            *s = cur ^ 1;
+            *slot_off = 0;
+            if in_flight[*s] {
+                unsafe {
+                    check(
+                        "batched H2D hipEventSynchronize",
+                        (self.api.event_sync)(pt.events[*s]),
+                    )?;
+                }
+                in_flight[*s] = false;
+            }
+            Ok(())
+        };
+
+        for &(dst, src) in ops {
+            let mut rem = 0usize;
+            while rem < src.len() {
+                if slot_off == chunk_size {
+                    flush(&mut s, &mut slot_off, &mut in_flight, &mut pending, &mut guard)?;
+                }
+                let take = (src.len() - rem).min(chunk_size - slot_off);
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        src.as_ptr().add(rem),
+                        pt.bufs[s].cast::<u8>().add(slot_off),
+                        take,
+                    );
+                    pending.push((slot_off, dst.cast::<u8>().add(rem).cast(), take));
+                }
+                slot_off += take;
+                rem += take;
+            }
+        }
+        flush(&mut s, &mut slot_off, &mut in_flight, &mut pending, &mut guard)?;
+        guard.1 = false;
+        self.sync()?;
+        Ok(())
+    }
+
+    /// Double-buffered pinned async D2H transfer into multiple pageable host slices.
+    /// Overlaps GPU→pinned PCIe DMA on slot `s` with CPU copy out of slot `1 - s`.
+    /// Falls back cleanly to synchronous copies if pinned staging allocation fails.
+    pub fn copy_d2h_batched(&self, ops: &mut [(*mut c_void, &mut [u8])]) -> Result<()> {
+        if ops.iter().all(|(_, dst)| dst.is_empty()) {
+            return Ok(());
+        }
+        if !Self::pinned_kv_enabled() {
+            for (src, dst) in ops.iter_mut() {
+                if !dst.is_empty() {
+                    self.copy_d2h_sync(dst, *src)?;
+                }
+            }
+            return Ok(());
+        }
+        let mut slot_guard = self.pinned_transfer.borrow_mut();
+        if slot_guard.is_none() {
+            match PinnedTransfer::new(&self.api, PINNED_TRANSFER_CHUNK) {
+                Ok(pt) => *slot_guard = Some(pt),
+                Err(_) => {
+                    drop(slot_guard);
+                    for (src, dst) in ops.iter_mut() {
+                        if !dst.is_empty() {
+                            self.copy_d2h_sync(dst, *src)?;
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        struct StreamSyncGuard<'a>(&'a QwenHip, bool);
+        impl Drop for StreamSyncGuard<'_> {
+            fn drop(&mut self) {
+                if self.1 {
+                    let _ = self.0.sync();
+                }
+            }
+        }
+        let mut guard = StreamSyncGuard(self, false);
+        let pt = slot_guard.as_ref().unwrap();
+        let chunk_size = pt.chunk_size;
+        let mut in_flight = [false; 2];
+        let mut pending: [Vec<(usize, *mut u8, usize)>; 2] =
+            [Vec::with_capacity(64), Vec::with_capacity(64)];
+        let mut s = 0usize;
+        let mut slot_off = 0usize;
+
+        let drain_slot = |idx: usize,
+                          in_flight: &mut [bool; 2],
+                          pending: &mut [Vec<(usize, *mut u8, usize)>; 2]|
+         -> Result<()> {
+            if !in_flight[idx] {
+                return Ok(());
+            }
+            unsafe {
+                check(
+                    "batched D2H hipEventSynchronize",
+                    (self.api.event_sync)(pt.events[idx]),
+                )?;
+                for (off, dst_ptr, len) in pending[idx].drain(..) {
+                    ptr::copy_nonoverlapping(
+                        pt.bufs[idx].cast::<u8>().add(off),
+                        dst_ptr,
+                        len,
+                    );
+                }
+            }
+            in_flight[idx] = false;
+            Ok(())
+        };
+
+        let commit_slot = |s: &mut usize,
+                           slot_off: &mut usize,
+                           in_flight: &mut [bool; 2],
+                           pending: &mut [Vec<(usize, *mut u8, usize)>; 2]|
+         -> Result<()> {
+            if pending[*s].is_empty() {
+                return Ok(());
+            }
+            let cur = *s;
+            unsafe {
+                check(
+                    "batched D2H hipEventRecord",
+                    (self.api.event_record)(pt.events[cur], self.stream),
+                )?;
+            }
+            in_flight[cur] = true;
+            let next = cur ^ 1;
+            drain_slot(next, in_flight, pending)?;
+            *s = next;
+            *slot_off = 0;
+            Ok(())
+        };
+
+        for (src, dst) in ops.iter_mut() {
+            let src_dev = *src;
+            let mut rem = 0usize;
+            while rem < dst.len() {
+                if slot_off == chunk_size {
+                    commit_slot(&mut s, &mut slot_off, &mut in_flight, &mut pending)?;
+                }
+                let take = (dst.len() - rem).min(chunk_size - slot_off);
+                unsafe {
+                    check(
+                        "batched D2H hipMemcpyAsync",
+                        (self.api.memcpy_async)(
+                            pt.bufs[s].cast::<u8>().add(slot_off).cast(),
+                            src_dev.cast::<u8>().add(rem).cast(),
+                            take,
+                            HIP_MEMCPY_D2H,
+                            self.stream,
+                        ),
+                    )?;
+                    guard.1 = true;
+                    pending[s].push((slot_off, dst.as_mut_ptr().add(rem), take));
+                }
+                slot_off += take;
+                rem += take;
+            }
+        }
+        commit_slot(&mut s, &mut slot_off, &mut in_flight, &mut pending)?;
+        drain_slot(0, &mut in_flight, &mut pending)?;
+        drain_slot(1, &mut in_flight, &mut pending)?;
+        guard.1 = false;
+        Ok(())
     }
 
     #[inline]
@@ -1126,6 +1595,8 @@ impl QwenHip {
 
 impl Drop for QwenHip {
     fn drop(&mut self) {
+        // Release pinned staging buffers and events before destroying the stream.
+        let _ = self.pinned_transfer.borrow_mut().take();
         if !self.stream.is_null() {
             unsafe {
                 let _ = (self.api.stream_destroy)(self.stream);

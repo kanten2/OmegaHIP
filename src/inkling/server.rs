@@ -95,6 +95,7 @@ struct StreamOptions {
 }
 
 struct Job {
+    req_seq: u64,
     plan: calls::Plan,
     tool_choice: ToolChoice,
     response_format: ResponseFormat,
@@ -307,10 +308,8 @@ async fn chat(State(state): State<ServerState>, Json(mut request): Json<Request>
     .collect();
     let streaming = request.stream;
     let usage_chunk = request.stream_options.as_ref().is_some_and(|v| v.include_usage);
-    let id = format!(
-        "chatcmpl-inkling-{}",
-        NEXT_ID.fetch_add(1, Ordering::Relaxed)
-    );
+    let req_seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let id = format!("chatcmpl-inkling-{req_seq}");
     let begin=std::time::Instant::now();
     let benchmark=request.benchmark;
     let mut ttft=None;
@@ -318,6 +317,7 @@ async fn chat(State(state): State<ServerState>, Json(mut request): Json<Request>
     let (parts, mut receiver) = mpsc::channel(8);
     if queue
         .try_send(Job {
+            req_seq,
             plan,
             tool_choice,
             response_format,
@@ -679,49 +679,33 @@ fn infer(
     cache: &mut PromptCachePool,
     vocab: &Vocabulary,
     end_tokens: &[usize],
+    piece_table: &mut Option<Arc<super::json_constraint::PieceTable>>,
     job: Job,
 ) -> Result<()> {
-    if job.plan.history || !job.plan.tools.is_empty() {
-        let _=job.ready.send(Err("Inkling tool calls are unsupported. Use Qwen or tool_choice none.".into()));
-        return Ok(());
-    }
-    let messages = match ordinary(&job.request) {
-        Ok(m) => m,
-        Err(e) => {
-            let _ = job.ready.send(Err(e.to_string()));
-            return Ok(());
-        }
-    };
-    let image_urls: Vec<String> = messages.iter().flat_map(|m| m.images.iter().cloned()).collect();
-    let has_images = !image_urls.is_empty();
-    let (prompt, image_embeds_map, mm_key) = if has_images {
+    let tool_mode = job.plan.history || !job.plan.tools.is_empty();
+    let encode_inkling_images = |image_urls: &[String]| -> std::result::Result<(Vec<crate::vision::qwen3vl::EncodedImage>, Vec<(u64, u64)>, usize), String> {
         let Some(vision) = engine.vision.as_ref() else {
-            let _ = job.ready.send(Err("Image input requires a paired mmproj GGUF placed beside the Inkling 2 Mini model".into()));
-            return Ok(());
+            return Err("Image input requires a paired mmproj GGUF placed beside the Inkling 2 Mini model".into());
         };
         let mut encoded_images = Vec::with_capacity(image_urls.len());
         let mut img_hashes = Vec::with_capacity(image_urls.len());
-        for url in &image_urls {
-            let raw = match crate::vision::image::decode_data_url(url) {
-                Ok(b) => b,
-                Err(e) => { let _ = job.ready.send(Err(e.to_string())); return Ok(()); }
-            };
+        for url in image_urls {
+            let raw = crate::vision::image::decode_data_url(url).map_err(|e| e.to_string())?;
             img_hashes.push(crate::vision::cache::hash_bytes("inkling2v:2304", &raw));
-            let enc = match crate::vision::cache::get_or_encode("inkling2v:2304", &raw, || {
+            let enc = crate::vision::cache::get_or_encode("inkling2v:2304", &raw, || {
                 let rgb = crate::vision::image::decode_image_bytes(&raw)?;
                 vision.encode_with_runtime(&engine.runtime_bin, &rgb)
-            }) {
-                Ok(enc) => enc,
-                Err(e) => { let _ = job.ready.send(Err(e.to_string())); return Ok(()); }
-            };
+            })
+            .map_err(|e| e.to_string())?;
             encoded_images.push(enc);
         }
-        let counts: Vec<usize> = encoded_images.iter().map(|i| i.grid_h * i.grid_w).collect();
-        let (prompt, inject) = match vocab.chat_prompt_inkling_multimodal(&messages, &counts) {
-            Ok(v) => v,
-            Err(e) => { let _ = job.ready.send(Err(e.to_string())); return Ok(()); }
-        };
-        let proj_dim = vision.projection_dim;
+        Ok((encoded_images, img_hashes, vision.projection_dim))
+    };
+    let build_embeds_and_key = |encoded_images: &[crate::vision::qwen3vl::EncodedImage],
+                                img_hashes: &[(u64, u64)],
+                                counts: &[usize],
+                                proj_dim: usize,
+                                inject: Vec<(usize, usize, usize)>| {
         let mut map = std::collections::HashMap::with_capacity(inject.len());
         let mut first_pos = vec![usize::MAX; encoded_images.len()];
         for (pos, img_i, tok_i) in inject {
@@ -735,16 +719,128 @@ fn infer(
             .map(|i| (first_pos[i], counts[i], img_hashes[i]))
             .collect();
         let mmk = crate::vision::cache::mm_key(&entries);
-        (prompt, Some(map), mmk)
-    } else {
-        match vocab.chat_prompt(&messages) {
-            Ok(prompt) => (prompt, None, 0u64),
+        (map, mmk)
+    };
+    let (mut prompt, image_embeds_map, mm_key) = if tool_mode {
+        let image_urls = match Vocabulary::extract_wire_image_urls(&job.request.messages) {
+            Ok(urls) => urls,
             Err(e) => {
                 let _ = job.ready.send(Err(e.to_string()));
                 return Ok(());
             }
+        };
+        if image_urls.is_empty() {
+            match vocab.chat_prompt_inkling_tools(&job.request.messages, &job.plan.tools, &[]) {
+                Ok((prompt, _)) => (prompt, None, 0u64),
+                Err(e) => {
+                    let _ = job.ready.send(Err(e.to_string()));
+                    return Ok(());
+                }
+            }
+        } else {
+            let (encoded_images, img_hashes, proj_dim) = match encode_inkling_images(&image_urls) {
+                Ok(v) => v,
+                Err(msg) => {
+                    let _ = job.ready.send(Err(msg));
+                    return Ok(());
+                }
+            };
+            let counts: Vec<usize> = encoded_images.iter().map(|i| i.grid_h * i.grid_w).collect();
+            let (prompt, inject) = match vocab.chat_prompt_inkling_tools(&job.request.messages, &job.plan.tools, &counts) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = job.ready.send(Err(e.to_string()));
+                    return Ok(());
+                }
+            };
+            let (map, mmk) = build_embeds_and_key(&encoded_images, &img_hashes, &counts, proj_dim, inject);
+            (prompt, Some(map), mmk)
+        }
+    } else {
+        let messages = match ordinary(&job.request) {
+            Ok(m) => m,
+            Err(e) => {
+                let _ = job.ready.send(Err(e.to_string()));
+                return Ok(());
+            }
+        };
+        let image_urls: Vec<String> = messages.iter().flat_map(|m| m.images.iter().cloned()).collect();
+        if !image_urls.is_empty() {
+            let (encoded_images, img_hashes, proj_dim) = match encode_inkling_images(&image_urls) {
+                Ok(v) => v,
+                Err(msg) => {
+                    let _ = job.ready.send(Err(msg));
+                    return Ok(());
+                }
+            };
+            let counts: Vec<usize> = encoded_images.iter().map(|i| i.grid_h * i.grid_w).collect();
+            let (prompt, inject) = match vocab.chat_prompt_inkling_multimodal(&messages, &counts) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = job.ready.send(Err(e.to_string()));
+                    return Ok(());
+                }
+            };
+            let (map, mmk) = build_embeds_and_key(&encoded_images, &img_hashes, &counts, proj_dim, inject);
+            (prompt, Some(map), mmk)
+        } else {
+            match vocab.chat_prompt(&messages) {
+                Ok(prompt) => (prompt, None, 0u64),
+                Err(e) => {
+                    let _ = job.ready.send(Err(e.to_string()));
+                    return Ok(());
+                }
+            }
         }
     };
+    let forced_tool = matches!(job.tool_choice, ToolChoice::Required | ToolChoice::Named(_));
+    let mut forced_tool_prefill: Option<Vec<u8>> = None;
+    let mut multi_tool_names: Option<Vec<String>> = None;
+    if forced_tool {
+        let single_name: Option<String> = match &job.tool_choice {
+            ToolChoice::Named(name) => Some(name.clone()),
+            ToolChoice::Required if job.plan.tools.len() == 1 => job.plan.tools[0]["function"]["name"]
+                .as_str()
+                .map(str::to_owned),
+            _ => None,
+        };
+        if let Some(name) = single_name {
+            let name_json = match serde_json::to_string(&name) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = job.ready.send(Err(e.to_string()));
+                    return Ok(());
+                }
+            };
+            let json_prefix = format!("{{\"name\":{name_json},\"args\":");
+            if let Err(e) = vocab
+                .append(&mut prompt, &name, false, false)
+                .and_then(|()| vocab.append(&mut prompt, "<|content_invoke_tool_json|>", false, true))
+                .and_then(|()| vocab.append(&mut prompt, &json_prefix, false, false))
+            {
+                let _ = job.ready.send(Err(e.to_string()));
+                return Ok(());
+            }
+            forced_tool_prefill = Some(json_prefix.into_bytes());
+        } else {
+            let names: Vec<String> = job
+                .plan
+                .tools
+                .iter()
+                .filter_map(|t| t["function"]["name"].as_str().map(str::to_owned))
+                .collect();
+            let json_prefix = "{\"name\":\"";
+            if let Err(e) = vocab
+                .append(&mut prompt, "<|content_invoke_tool_json|>", false, true)
+                .and_then(|()| vocab.append(&mut prompt, json_prefix, false, false))
+            {
+                let _ = job.ready.send(Err(e.to_string()));
+                return Ok(());
+            }
+            forced_tool_prefill = Some(json_prefix.as_bytes().to_vec());
+            multi_tool_names = Some(names);
+        }
+    }
     let max = match generation_limit(engine.context, prompt.len(), job.request.max_tokens, false) {
         Ok(n) => n,
         Err(message) => {
@@ -769,12 +865,183 @@ fn infer(
         repeat_penalty: job.request.repeat_penalty.unwrap_or(1.),
         seed: job.request.seed,
     });
+    if let Some(names) = multi_tool_names {
+        let table = piece_table
+            .get_or_insert_with(|| {
+                super::json_constraint::PieceTable::build(
+                    vocab.vocab_size(),
+                    end_tokens.to_vec(),
+                    |id, buf| {
+                        let _ = vocab.piece_bytes(id, buf, false);
+                    },
+                )
+            })
+            .clone();
+        sampler.set_constraint(super::json_constraint::TokenConstraint::tool_name_with_suffix(
+            table, &names, "\"",
+        ));
+    }
     let emit = |part| job.parts.blocking_send(part).is_ok();
     let mut timings = GenerationTimings::default();
     if job.request.benchmark {
         cache.forget_benchmark(&prompt);
     }
-    let finish = if let Some(embeds_map) = image_embeds_map {
+
+    let mut emitted_calls: usize = 0;
+    let use_tool_parser = tool_mode && !job.plan.tools.is_empty();
+    let finish = if use_tool_parser {
+        let tok_text = vocab.special_token_id("<|content_text|>");
+        let tok_think = vocab.special_token_id("<|content_thinking|>");
+        let tok_tool = vocab.special_token_id("<|content_invoke_tool_json|>");
+        let tok_end = vocab.special_token_id("<|end_message|>");
+        let tok_model = vocab.special_token_id("<|message_model|>");
+        let tok_stop = vocab.special_token_id("<|content_model_end_sampling|>");
+        let mut active_end: Vec<usize> = end_tokens
+            .iter()
+            .copied()
+            .filter(|&id| Some(id) != tok_end)
+            .collect();
+        if let Some(s) = tok_stop
+            && !active_end.contains(&s)
+        {
+            active_end.push(s);
+        }
+        if active_end.is_empty() {
+            active_end.extend_from_slice(end_tokens);
+        }
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum InkState { Header, Text, Thinking, ToolJson }
+        let (mut st, mut tool_buf) = match forced_tool_prefill {
+            Some(buf) => (InkState::ToolJson, buf),
+            None => (InkState::Header, Vec::new()),
+        };
+        let allowed_names: Vec<String> = match &job.tool_choice {
+            ToolChoice::Named(name) => vec![name.clone()],
+            _ => job
+                .plan
+                .tools
+                .iter()
+                .filter_map(|t| t["function"]["name"].as_str().map(str::to_owned))
+                .collect(),
+        };
+        let on_tool_tok = |id: usize| -> Result<bool> {
+            count += 1;
+            if active_end.contains(&id) {
+                return Ok(true);
+            }
+            if Some(id) == tok_text {
+                st = InkState::Text;
+                pending.clear();
+                return Ok(true);
+            }
+            if Some(id) == tok_think {
+                st = InkState::Thinking;
+                pending.clear();
+                return Ok(true);
+            }
+            if Some(id) == tok_tool {
+                st = InkState::ToolJson;
+                tool_buf.clear();
+                return Ok(true);
+            }
+            if Some(id) == tok_model {
+                st = InkState::Header;
+                pending.clear();
+                return Ok(true);
+            }
+            if Some(id) == tok_end {
+                match st {
+                    InkState::Text => {
+                        let tail = take_text(&mut pending, true);
+                        if !tail.is_empty() && !emit(Part::Text(tail)) {
+                            return Ok(false);
+                        }
+                    }
+                    InkState::Thinking => {
+                        let tail = take_text(&mut pending, true);
+                        if !tail.is_empty() && !emit(Part::Reasoning(tail)) {
+                            return Ok(false);
+                        }
+                    }
+                    InkState::ToolJson => {
+                        let raw = String::from_utf8_lossy(&tool_buf);
+                        if (job.plan.parallel || emitted_calls == 0)
+                            && let Ok(v) = serde_json::from_str::<Value>(raw.trim())
+                            && let Some(name) = v["name"].as_str()
+                            && allowed_names.iter().any(|a| a == name)
+                        {
+                            let args_val = match v.get("args") {
+                                None => Some(json!({})),
+                                Some(a) if a.is_object() => Some(a.clone()),
+                                Some(_) => None,
+                            };
+                            if let Some(args_obj) = args_val {
+                                let args_str = serde_json::to_string(&args_obj).unwrap_or_else(|_| "{}".into());
+                                let idx = emitted_calls;
+                                emitted_calls += 1;
+                                let call = json!({
+                                    "id": format!("call_ink_{}_{idx}", job.req_seq),
+                                    "type": "function",
+                                    "function": { "name": name, "arguments": args_str }
+                                });
+                                if !emit(Part::Call(idx, call)) {
+                                    return Ok(false);
+                                }
+                            }
+                        }
+                        tool_buf.clear();
+                    }
+                    InkState::Header => {}
+                }
+                st = InkState::Header;
+                return Ok(true);
+            }
+            match st {
+                InkState::Header => Ok(true),
+                InkState::Text => {
+                    vocab.append_piece(id, &mut pending)?;
+                    let text = take_text(&mut pending, false);
+                    let (safe, stop) = filter_stop(&mut withheld, &job.stops, text, false);
+                    matched = stop;
+                    Ok((safe.is_empty() || emit(Part::Text(safe))) && !stop)
+                }
+                InkState::Thinking => {
+                    vocab.append_piece(id, &mut pending)?;
+                    let text = take_text(&mut pending, false);
+                    Ok(text.is_empty() || emit(Part::Reasoning(text)))
+                }
+                InkState::ToolJson => {
+                    vocab.append_piece(id, &mut tool_buf)?;
+                    Ok(true)
+                }
+            }
+        };
+        if let Some(embeds_map) = image_embeds_map {
+            engine.generate_chat_multimodal(
+                cache,
+                prompt,
+                mm_key,
+                embeds_map,
+                max,
+                &active_end,
+                &mut sampler,
+                &mut timings,
+                || job.parts.is_closed(),
+                on_tool_tok,
+            )?
+        } else {
+            engine.generate_chat(
+                cache,
+                prompt,
+                max,
+                &active_end,
+                &mut sampler,
+                &mut timings,
+                || job.parts.is_closed(),
+                on_tool_tok,
+            )?
+        }
+    } else if let Some(embeds_map) = image_embeds_map {
         engine.generate_chat_multimodal(
             cache,
             prompt,
@@ -818,7 +1085,7 @@ fn infer(
         )?
     };
     if finish.is_some() || matched {
-        let (text, last_stop) = if matched {
+        let (text, last_stop) = if matched || emitted_calls > 0 {
             (String::new(), false)
         } else {
             filter_stop(
@@ -831,7 +1098,9 @@ fn infer(
         if !text.is_empty() && !emit(Part::Text(text)) {
             return Ok(());
         }
-        let reason = if finish == Some("eog") || matched || last_stop {
+        let reason = if emitted_calls > 0 {
+            "tool_calls"
+        } else if finish == Some("eog") || matched || last_stop {
             "stop"
         } else {
             "length"
@@ -1262,12 +1531,13 @@ async fn serve_with_options(
             if ready.send(Ok(())).is_err() {
                 return;
             }
+            let mut piece_table: Option<Arc<super::json_constraint::PieceTable>> = None;
             while let Some(job) = receiver.blocking_recv() {
                 if job.parts.is_closed() {
                     continue;
                 }
                 let parts = job.parts.clone();
-                if let Err(e) = infer(&mut engine, &mut cache, &vocab, &end_tokens, job) {
+                if let Err(e) = infer(&mut engine, &mut cache, &vocab, &end_tokens, &mut piece_table, job) {
                     eprintln!("Inkling inference failed: {e}");
                     let _ = parts.blocking_send(Part::Error(e.to_string()));
                 }
@@ -1758,8 +2028,15 @@ fn run_qwen_worker(
                 .map_err(|e| e.to_string())
         });
         let mut engine = crate::qwen35::Qwen35Engine::load(&bin, &model, context, 4)?;
-        if let Some(path)=draft { timed("draft_load_ms",||startup::draft(||engine.preload_dflash(&model,&path)))?; startup::set("dflash2",true); }
+        if let Some(path)=draft.as_ref() { timed("draft_load_ms",||startup::draft(||engine.preload_dflash(&model,path)))?; startup::set("dflash2",true); }
         if let Some(path)=mmproj { timed("vision_load_ms",||engine.load_vision(&path))?; startup::set("vision",true); }
+        let q35_fp = crate::kv_disk_cache::compute_fingerprint(
+            "qwen35",
+            std::slice::from_ref(&model),
+            draft.as_deref(),
+            &engine.mode_tag(),
+        );
+        engine.set_disk_cache(crate::kv_disk_cache::KvDiskCache::from_env(q35_fp));
         if std::env::var("QWEN_SAMPLE_CHECK").as_deref()==Ok("1"){engine.check_sampling()?;}
         let end_tokens = timed("gguf_open_ms",||GgufModel::open_any(&model))?.end_tokens()?;
         let wait=std::time::Instant::now();
@@ -1795,8 +2072,11 @@ fn run_qwen_worker(
             engine.invalidate_session();
             eprintln!("Qwen35 inference failed: {e}");
             let _ = parts.blocking_send(Part::Error(e.to_string()));
+        } else {
+            engine.maybe_persist_active();
         }
     }
+    engine.flush_active_to_disk();
 }
 
 

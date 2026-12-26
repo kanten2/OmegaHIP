@@ -1,9 +1,10 @@
 # OmegaHIP · Windows setup for coding agents
 
 Given a repository URL, aim for one working local conversation. Use the [English guide](../README.md) or [日本語](../README.ja.md) for the exact filenames and PowerShell tests. Keep a record of what you started and verified.
-## v0.1.6
 
-Faster Qwen4 DFlash 2, persistent NVMe conversation cache, image and document input, and Open WebUI integration.
+## v0.1.7
+
+This release adds faster Qwen4 DFlash 2 decoding on RX 7900 XTX, a three-tier KV cache and support for using Inkling tool calls with images.
 
 Images require a matching projector (`mmproj`). FP16 WMMA on RDNA3 can change OCR and answers. Set `OMEGA_VISION_WMMA=0` before starting to revert the vision path. Text hash comparisons do not cover images.
 
@@ -16,10 +17,10 @@ Embedding checks cover BGE-small-en-v1.5 F16 in English. Other models and langua
 
 The built-in UI defaults to Japanese for Japanese browser locales and English otherwise. A manual selection at the top right overrides this for the same origin when storage is available. Look for “GPU load complete” or “GPU へのロード完了”. Changing the interface language does not set the response language.
 
-Download the Windows ZIP and its .zip.sha256 from the [official release](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.6). Before extraction, run this line in PowerShell in the download folder. Continue only if it prints **True** and you trust the source. A checksum alone cannot identify the publisher.
+Download the Windows ZIP and its .zip.sha256 from the [official release](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.7). Before extraction, run this line in PowerShell in the download folder. Continue only if it prints **True** and you trust the source. A checksum alone cannot identify the publisher.
 
 ~~~powershell
-$z='omega-hip-v0.1.6-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
+$z='omega-hip-v0.1.7-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
 ~~~
 
 The executable is unsigned. If SmartScreen warns about an unrecognized app, check the filename and source before choosing **More info → Run anyway**. Stop on errors, a policy block or a malware alert. Keep protection enabled.
@@ -75,7 +76,7 @@ On the RX 7900 XTX, 16/16 two-turn checks reused the prefix across four Qwen mod
 
 ## Before downloading
 
-1. Confirm the repository, tag and destination. Prefer its Windows x64 release over a source build. For v0.1.6 look for `omega-hip-v0.1.6-windows-x64.zip` and `omega-hip-v0.1.6-windows-x64.zip.sha256`. Compare the ZIP hash with the first field of the sidecar. Stop on mismatch. If assets are missing, check for a user-provided local copy and report what is missing. Do not substitute an unrelated binary.
+1. Confirm the repository, tag and destination. Prefer its Windows x64 release over a source build. For v0.1.7 look for `omega-hip-v0.1.7-windows-x64.zip` and `omega-hip-v0.1.7-windows-x64.zip.sha256`. Compare the ZIP hash with the first field of the sidecar. Stop on mismatch. If assets are missing, check for a user-provided local copy and report what is missing. Do not substitute an unrelated binary.
 2. Check the Radeon model, dedicated VRAM, RAM, Windows driver and free space. First locate the user's existing weights. Before large downloads confirm model, quantization, source, license, destination and total size including all shards, optional drafts and temporary copies. Do not silently download every model or overwrite existing files.
 3. Inspect and extract the archive into a new directory. Look for trusted HIP installations via HIP_PATH, AMD ROCm version folders under Program Files and PATH. Setup checks these sources and ROCM_PATH. Serving uses the runtime search order in the README. Use a matched set from the README. The file-drop launcher requires runtime/bin next to the executable.
 4. Never stop another inference process, reclaim a busy GPU, change firewall rules or enable Docker features without authorization. Follow applicable GPU coordination rules. If GPU availability cannot be verified, perform only offline checks and report what remains. If 19488 is occupied, use a verified free loopback port with `--listen`. Do not mistake another listener for your server.

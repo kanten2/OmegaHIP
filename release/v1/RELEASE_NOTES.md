@@ -1,69 +1,81 @@
-# OmegaHIP v0.1.6 for Windows x64
+# OmegaHIP v0.1.7 for Windows x64
 
-**Faster Qwen4 DFlash 2, persistent NVMe conversation cache, image and document input, and Open WebUI integration.**
+**Phase 20 increased Qwen4-35B-A3B DFlash 2 decode throughput by 7.59% to 16.72% over the same build with Phase 20 disabled.**
 
-Matching hashes refer to generated output on the listed text tests. Vision uses FP16 WMMA on RDNA3 and may change OCR or answers. `OMEGA_VISION_WMMA=0` · Vision Bench 1 (RX 7900 XTX, Phase 12-E, SHA-256 `B15EB005…A199`)
+Other highlights include Qwen3.6-35B-A3B decode up to 183 tok/s (+39.6%), dense 3-model decode (+9.3%) & long-prompt WMMA prefill (+39.6% to +78.2%), 3-tier Pinned+NVMe KV cache across all 7 models, and Inkling 2 Mini native Tool Calling + Vision.
+
+Matching hashes refer to generated output on the listed text decode tests. RDNA3 FP16 WMMA prefill (`QWEN35_GEMM_PREFILL=0` to revert) and Vision (`OMEGA_VISION_WMMA=0` to revert) use FP16 WMMA and may change generated tokens or OCR on some models.
 
 The built-in chat interface supports 10 languages (English, 日本語, 简体中文, 繁體中文, 한국어, Español, Português (Brasil), Deutsch, Français, English (Australia)).
 
-## DFlash 2 short-width lightweight graphs (beats built-in MTP on all tasks)
+![Speed gains for Qwen4, Qwen3.6 and Muse Glimmer 1.5 (RX 7900 XTX)](../../docs/images/v017-3models-en.png)
 
-Pre-captured lightweight HIP graphs (`active = 2 / 3 / 7`) eliminate the fixed 7-token vocabulary projection overhead whenever DFlash 2 adapts to shorter draft widths (`0 B` extra VRAM, `QWEN4_DFLASH_SHORT_GRAPH=0` to revert).
+## Qwen4-35B-A3B · DFlash 2 · Decode speed (tok/s)
 
-| Task (`UD-IQ4_XS` + `DFlash2 Q8_0`, `temp=0`, RX 7900 XTX) | Built-in MTP | v0.1.5 DFlash 2 | **v0.1.6 DFlash 2** | Verification |
-|---|---:|---:|---:|---|
-| General prose `gen_512` (511 tok) | 151.25 tok/s | 141.82 tok/s | **160.10 tok/s** (+12.89% / +5.85% vs MTP) | 100% SHA-256 match vs M1 |
-| Code generation `code_256` (255 tok) | 225.41 tok/s | 247.65 tok/s | **276.84 tok/s** (+11.79% / +22.82% vs MTP) | 100% SHA-256 match vs M1 |
-| Code edit `code_edit` (255 tok) | 199.38 tok/s | 228.47 tok/s | **251.86 tok/s** (+10.24% / +26.32% vs MTP) | 100% SHA-256 match vs M1 |
-| Number sequence `num_96` (95 tok) | 258.24 tok/s | 450.48 tok/s | **457.52 tok/s** (+1.56% / +77.17% vs MTP) | 100% SHA-256 match vs M1 |
+RX 7900 XTX · Q8_0 draft · `ctx=4096` · `temperature=0` · ABBA (OFF → ON → ON → OFF) · `6222F619`
 
-## 3-tier persistent NVMe disk KV cache (GPU → Host RAM → NVMe SSD)
+| Quantization | Phase 20 | Prose | Japanese | Python | Sequences |
+|---|---|---:|---:|---:|---:|
+| `UD-IQ4_XS` | OFF | 210.37 | 192.36 | 264.77 | 266.48 |
+| `UD-IQ4_XS` | ON | **226.71** | **207.10** | **290.86** | **286.69** |
+| `UD-IQ3_XXS` | OFF | 198.92 | 205.46 | 245.60 | 364.11 |
+| `UD-IQ3_XXS` | ON | **214.97** | **222.69** | **286.66** | **411.55** |
 
-Long conversations for **Qwen4-35B-A3B** and **Muse Glimmer 1.5** now persist automatically to NVMe (`OMEGAKV2` format with 32-byte model/mode fingerprint, streaming 256-bit integrity checksum, atomic writes, and LRU budget; defaults: `OMEGA_KV_CACHE_GIB=8`, `OMEGA_KV_CACHE_MIN_TOKENS=512`, `0` to disable, `0 B` extra GPU VRAM).
+Phase 20 is enabled only on a verified RX 7900 XTX. Phase 20 speeds up all eight tests in both orders. If pinned memory is unavailable, transfers fall back to synchronous copies. `QWEN4_PHASE20=0` overrides individual switches.
 
-| 25,203-token follow-up after full server restart (`UD-IQ4_XS` Fast) | `cache_n` | Prompt processing | End-to-end | Verification |
-|---|---:|---:|---:|---|
-| Cold (`OMEGA_KV_CACHE_GIB=0`) | 0 | 5,670.6 ms | 5.731 s | Baseline |
-| **NVMe persistent restore (`705.4 MiB .okv`)** | **25,203** | **358.2 ms** (disk restore `272.5 ms`) | **0.416 s** (**13.76× faster**, `-5.315 s`) | 100% SHA-256 match vs Cold |
-| Mode switch (Fast → Standard) | **0** | Strict fingerprint isolation | — | 0 B cross-mode contamination |
+All 32 runs matched the first 12 hex digits of the M1 output SHA-256. In a separate test, FP32 logits matched M1 bit for bit across all 248,320 vocabulary entries at 934 positions (11 prompts per quantization).
 
-## Open WebUI automatic `-Fast` aliases & VRAM unload
+**ABBA + BAAB** (`F86CF897` → `6222F619`) — With Phase 20 enabled in both builds, combined decode time rose by 0.025%. Japanese on IQ4_XS was 0.62% slower in throughput.
 
-- **Virtual `<ModelID>-Fast` aliases in `/v1/models`**: Automatically exposed on all WMMA-capable RDNA3 GPUs (`gfx1100` / `gfx1101` / `gfx1102`; RDNA4 stays safely gated off) for Qwen4 and Muse models with **zero GGUF duplication** (`OMEGA_FAST_ALIASES=0` to disable). Switching between `<ID>-Fast` and `<ID>` in Open WebUI automatically toggles Fast and Standard prefill modes.
-- **Router VRAM unload API**: Added `POST /v1/models/unload` (same-origin JSON `{}`) to release GPU VRAM to `0 B` while keeping the router alive.
-- **Muse Glimmer 1.5 Open WebUI compatibility**: Accepted `reasoning_effort: "none"` (and `off` / `disabled` / `minimal` / empty string), mapping safely to Muse's minimum reasoning strength instead of returning HTTP 400.
+## Qwen3.6-35B-A3B decode up to 183 tok/s (+38.0% to +39.6%, 100% SHA-256 match)
 
-## Upgraded built-in Web UI
+Coalesced 32-lane Wave-per-row `Q8_0` GEMV, 128-bit `uint4` LDS transfers, and fused MoE Top-8 / router / down-projection paths accelerate **Qwen3.6-35B-A3B** while preserving exact sequential `fmaf` reduction order (`0 B` extra GPU VRAM, `QWEN35_MOE_FAST=0` to revert).
 
-- **Collapsible IndexedDB conversation history sidebar**: Local browser storage (`omegahip.chats.v1`) with search, restore, delete, Markdown/JSON export, and JSON import.
-- **Text & code file attachment**: Attach button and drag-and-drop for UTF-8 text/code files (up to 2 MB, with token estimate chips and binary rejection).
-- **Per-model context length selector**: Choose `auto` / `4K` / `16K` / `32K` / `64K` / `128K` directly from Settings (wired to `/api/models/load`).
-- Clean model picker: hides virtual `-Fast` aliases inside the built-in Web UI while keeping its dedicated Standard/Fast toggle button.
+| Task (`UD-Q4_K_XL`, `temp=0`, RX 7900 XTX, same-binary ABBA) | Baseline (`OFF`) | **v0.1.7 (`ON`)** | Speedup | Decode saved | Verification |
+|---|---:|---:|---:|---:|---|
+| Number sequence `num_96` (96 tok) | 131.99 tok/s (7.576 ms/tok) | **182.13 tok/s** (5.491 ms/tok) | **+37.98%** | -0.198 s | 4/4 SHA-256 match |
+| Code generation `code_256` (256 tok) | 131.05 tok/s (7.631 ms/tok) | **182.78 tok/s** (5.471 ms/tok) | **+39.48%** | -0.551 s | 4/4 SHA-256 match |
+| General prose `gen_512` (512 tok) | 130.48 tok/s (7.664 ms/tok) | **181.66 tok/s** (5.505 ms/tok) | **+39.22%** | **-1.103 s** | 4/4 SHA-256 match |
+| Japanese prose `ja_256` (256 tok) | 131.15 tok/s (7.625 ms/tok) | **183.03 tok/s** (5.464 ms/tok) | **+39.55%** | -0.551 s | 4/4 SHA-256 match |
 
-## Native Vision (all 7 models), RDNA3 WMMA ViT, and scanned PDF OCR
+## Dense 3-model bit-exact decode speedup (`QWEN38_U32_FAST`) & long-prompt WMMA prefill (`QWEN35_GEMM_PREFILL`)
 
-- **All 7 model families support native image input**: Auto-pairs `mmproj-*.gguf` with `capabilities.vision: true`, zero extra crates (Windows WIC decode), and `0 B` permanent Vision VRAM.
-- **RDNA3 FP16 WMMA ViT + async DMA + Host RAM Vision cache + `mm_key` KV reuse**: Verified across all 250 questions × 7 models on RX 7900 XTX (**1,644 / 1,750 exact**; Muse Glimmer 1.5 **250/250** at `2,143 ms` vs `9,377 ms` baseline = **4.38×**, Qwen4 **240/250** at `435 ms` = **4.01×**, Inkling 2 Mini `369 ms`). Set `OMEGA_VISION_WMMA=0` for the previous ViT path.
-- **Local document & scanned PDF extraction**: Browser-side PDF / DOCX / XLSX / PPTX extraction (`web/doc_extract.js`, up to 20 MB); text-free scanned PDFs automatically extract page images and route them to Vision OCR when a Vision model is selected.
+Coalesced 32-bit loads, Wave-per-row `Q6_K` / `Q8_0` / `vocab_proj`, loop-hoisted `Q4_K` / `Q5_K` / `Q3_K` loads, 64-bit `IQ4_XS` loads, multi-projection `qkv+gate` / `Q+K+V` input-sharing GEMV, fused 9B DeltaNet controls, and fused `M=1` FFN `gate+up+SwiGLU` (plus CU-aligned direct `Q8ActBlock` pack on 9B) improve decode speed in both forward and reverse ABBA order across all 9 benchmark tasks on the 3 dense Qwen models (`0 B` extra GPU VRAM, `QWEN38_U32_FAST=0` to revert, 36/36 runs SHA-256 bit-exact):
 
-## Open WebUI · Ollama API · `/v1/embeddings`
+- **Qwen3.5-9B-Q4_K_M**: `98.9 → 108.0 tok/s` (**+9.2% to +9.3%**)
+- **Qwen3.8-27B-UD-Q4_K_M**: `42.7 → 43.7 tok/s` (**+2.1% to +2.3%**)
+- **Qwen3.5-27B-Q3_K_M**: `49.7 → 50.5 tok/s` (**+1.4% to +1.6%**, all 12 runs SHA-256 bit-exact)
 
-- Selected Ollama endpoints only. Model downloads, creation and deletion are unsupported.
+Long-prompt RDNA3 FP16 WMMA prefill (`rdna3-fp16-gemm`, default `QWEN35_GEMM_TILE=128` with fused residual-add / SwiGLU epilogues, `Q6_K` dequant, and 64 MiB MALL tiling; `QWEN35_GEMM_PREFILL=0` to revert) accelerates 3,982-token prefill across all 3 dense models (and opt-in `QWEN35_MOE_GEMM=1` for Qwen3.6):
 
-  GET `/api/version`, `/api/tags`, `/api/ps` · POST `/api/show`, `/api/chat`, `/api/generate`, `/api/embed`, `/api/embeddings`
+- **Qwen3.5-9B-Q4_K_M**: `1,254 → 2,196 tok/s` (**+75.2%**, `-1.36 s`, SHA-256 identical to OFF)
+- **Qwen3.8-27B-UD-Q4_K_M**: `441 → 616 tok/s` (**+39.6%**, `-2.56 s`, SHA-256 identical to OFF)
+- **Qwen3.5-27B-Q3_K_M**: `448 → 680 tok/s` (**+51.6%**, `-3.02 s`)
+- **Qwen3.6-35B-A3B-UD-Q4_K_XL** (`QWEN35_MOE_GEMM=1` opt-in): `902 → 1,607 tok/s` (**+78.2%**, `-1.94 s`)
 
-  Embedding checks cover BGE-small-en-v1.5 F16 in English. Other models and languages need separate validation.
-- Chat options include `keep_alive: 0` one-click VRAM unload, `keep_alive` timer, `options.num_ctx`, `:latest` alias, `tool_calls` JSON object conversion, `--ollama-port` for `127.0.0.1:11434`.
-- **Auto idle unload, CORS & Bearer auth**: `--idle-unload <sec>` (`OMEGA_IDLE_UNLOAD_SEC`), `--cors-origin` (`OMEGA_CORS_ORIGIN`), and optional `--api-key` (`OMEGA_API_KEY`; required for non-loopback `--listen`).
-- **Native GGUF embeddings (`POST /v1/embeddings`, `/api/embed`, `/api/embeddings`)**: Supports `bert`, `nomic-bert`, `jina-bert-v2`, `xlm-roberta`, `qwen3`, `qwen2`, and `llama` embedding GGUFs with Matryoshka `dimensions` and `float`/`base64` output — runs with `0 B` extra GPU VRAM without evicting your active chat model.
-- **Bundled Open WebUI Control Tool**: Import `openwebui/openwebui_omegahip_tool.py` into Open WebUI to inspect VRAM/speeds, switch Standard/Fast mode, rescan models, and unload VRAM directly from chat.
+## Direct Pinned KV Slab + 3-tier NVMe `.okv` cache unified across all 7 models
+
+- **All 4 `qwen35` models** (`Qwen3.6-35B-A3B`, `Qwen3.8-27B`, `Qwen3.5-27B`, `Qwen3.5-9B`) now share the same 3-tier KV cache hierarchy (**GPU → Host Pinned RAM → NVMe SSD `.okv`**) alongside Qwen4 and Muse Glimmer 1.5 (`OMEGA_KV_CACHE_GIB=8`, `0` to disable, `0 B` extra GPU VRAM).
+- **Pinned DMA & safety hardening**: Strict LRU pinned-memory budget enforcement (counting active restore slabs), RAII stream-sync guards with synchronous fallback on staging OOM, and full pre-restore `.okv` DFlash/ring validation before writing GPU state.
+
+## HIP Graphs & WMMA type-contract verification
+
+- **Qwen4-35B-A3B multi-width verify HIP Graphs** (`m = 2 / 3 / 4 / 8`, `QWEN4_VERIFY_GRAPH=0` / `QWEN4_DFLASH_VERIFY_GRAPH=0` switches) paired with `PinnedBox` async DFlash 2 I/O (`QWEN4_DFLASH_PINNED_IO=0` to revert) and zero extra permanent VRAM.
+- **Muse Glimmer 1.5 DFlash 2 Verify HIP Graph & Fused Post-Norm** (`MUSE_VERIFY_GRAPH=1` default ON on RX 7900 XTX, `=0` to revert): Replays DFlash 2 verification inside a single HIP Graph with fused post-norm + Tile-16 Q8 packing (+1.8% to +2.9%, up to **290.3 tok/s**, 16/16 ABBA runs SHA-256 bit-exact). Opt-in M1 Decode Graph (`MUSE_DECODE_GRAPH=1`, default off) uses `hipEvent_t`-synchronized pinned H2D parameter transfers.
+- **Automated 5-ISA WMMA type-contract gate**: `build_hip_targets.py --verify` validates **700/700** kernel targets across `gfx1100/1101/1102/1200/1201` with `0` RDNA4 WMMA instructions and `0` VGPR spills.
+
+## Inkling 2 Mini native Tool Calling + Vision, Web UI & Open WebUI Manager Tool
+
+- **Inkling 2 Mini native Tool Calling + Vision combined**: Supports `auto`, `none`, `required`, and named `tool_choice` alongside image attachments (including Open WebUI with `omegahip_manager` enabled), with unique per-request `call_ink_{seq}_{idx}` IDs, strict `parallel_tool_calls` / JSON-object argument validation, and HTTP 400 rejection of non-`data:` remote image URLs.
+- **Built-in Web UI & Open WebUI Control Tool (`openwebui/openwebui_omegahip_tool.py` v0.1.7)**: Generation settings (`temperature`, `topP`, `system`, `stops`) persist in `localStorage`, the status bar dynamically displays the running server version, and the bilingual Open WebUI manager tool reports dedicated VRAM usage (%) separately from GPU compute utilization along with MTP / DFlash 2 status across all 7 model families.
+- Selected Ollama endpoints only (`GET /api/version`, `/api/tags`, `/api/ps`; `POST /api/show`, `/api/chat`, `/api/generate`, `/api/embed`, `/api/embeddings`). Model downloads, creation, and deletion are unsupported.
 
 ## Install or upgrade
 
-1. Download `omega-hip-v0.1.6-windows-x64.zip` and its `.sha256` file from the same release. In that folder, run the following PowerShell command. Continue only if it returns `True`.
+1. Download `omega-hip-v0.1.7-windows-x64.zip` and its `.sha256` file from the same release. In that folder, run the following PowerShell command. Continue only if it returns `True`.
 
 ~~~powershell
-$z='omega-hip-v0.1.6-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
+$z='omega-hip-v0.1.7-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
 ~~~
 
 2. Extract to a new folder. Keep the previous installation until the new one works. The unsigned app may trigger SmartScreen. Check the source and filename before choosing **More info → Run anyway**. Stop on a threat warning.

@@ -96,6 +96,28 @@ impl Plan {
         let mut indices=Vec::new();
         let mut calls = Vec::new();
         let mut system=self.instructions(q4);
+        // Generic zero-argument guidance for XML tool-calling models (helps all parameterless tools).
+        let has_zero_arg = self.tools.iter().any(|t| {
+            let p = &t["function"]["parameters"];
+            p["type"] == "object"
+                && p["properties"] == json!({})
+                && (p["required"].is_null() || p["required"] == json!([]))
+        });
+        if !q4 && has_zero_arg {
+            system.push_str("\nFor functions without arguments, omit all <parameter> tags:\n<tool_call>\n<function=function_name>\n</function>\n</tool_call>");
+        }
+        // Scope the live-data policy to requests with the OmegaHIP manager (bilingual EN/JA).
+        let has = |name: &str| self.tools.iter().any(|t| t["function"]["name"] == name);
+        if has("get_omegahip_status") && has("list_omegahip_models") {
+            let policy = "\nOmegaHIP 管理ツールを利用できます。現在のGPU・VRAM・メモリ・速度は get_omegahip_status、ローカルモデル一覧・画像認識対応は list_omegahip_models を呼び出して確認してください。結果が届いたら再実行せず、その値だけに基づき質問に答えてください。取得に失敗した場合は未確認と明記し、推測しないでください。状態変更はユーザーが明示的に依頼した場合のみ行ってください。 (For live GPU/VRAM/RAM/speed call get_omegahip_status; for local models/Vision call list_omegahip_models; only call load/unload/rescan on explicit request.)";
+            if q4 {
+                // Qwen4 encodes the terminal example with special control IDs.
+                let pos = system.rfind("</tools>").ok_or("missing tool definitions")? + "</tools>".len();
+                system.insert_str(pos, policy);
+            } else {
+                system.push_str(policy);
+            }
+        }
         if !q4 && !system.is_empty() && !self.parallel { system.push_str("\nCall at most one function."); }
         if !q4 && !system.is_empty() {
             out.push(Message{role:Role::System,content:std::mem::take(&mut system),reasoning_content:None,images:vec![]});
@@ -164,6 +186,17 @@ impl Plan {
             let (n,rest)=xml.split_once('>')?;
             let mut tail=rest.strip_suffix("</function>")?.trim();
             let f=&self.tools.iter().find(|t| t["function"]["name"]==n)?["function"];
+            // Qwen3.5-27B sometimes emits one orphan closing tag for a
+            // parameterless query. Never discard actual arguments or repair
+            // state-changing calls, unknown tools or non-empty schemas.
+            if tail == "</parameter>"
+                && matches!(n, "get_omegahip_status" | "list_omegahip_models")
+                && f["parameters"]["type"] == "object"
+                && f["parameters"]["properties"] == json!({})
+                && (f["parameters"]["required"].is_null() || f["parameters"]["required"] == json!([]))
+            {
+                tail = "";
+            }
             let mut args=json!({});
             while !tail.is_empty() {
                 let (k,rest)=tail.strip_prefix("<parameter=")?.split_once('>')?;
@@ -299,6 +332,45 @@ impl Decoder {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn manager_empty_argument_recovery_is_read_only() {
+        for name in ["list_omegahip_models", "get_omegahip_status", "unload_omegahip_model", "other"] {
+            let mut tool = json!({"type":"function","function":{"name":name,
+                "parameters":{"type":"object","properties":{}}}});
+            let body = format!("<function={name}>\n</parameter>\n</function>");
+            let plan = Plan::new(vec![tool.clone()],true,&[]).unwrap();
+            let parsed = plan.parse(&body);
+            if name.starts_with("get_") || name.starts_with("list_") {
+                assert_eq!(parsed.unwrap()["function"]["arguments"], "{}");
+            } else {
+                assert!(parsed.is_none());
+            }
+            assert!(plan.parse(&body.replace("</parameter>", "value</parameter>")).is_none());
+            tool["function"]["parameters"]["properties"] = json!({"model":{"type":"string"}});
+            assert!(Plan::new(vec![tool],true,&[]).unwrap().parse(&body).is_none());
+        }
+    }
+
+    #[test]
+    fn manager_policy_only_for_paired_tools() {
+        let mut tools = Vec::new();
+        for (i, name) in ["get_omegahip_status", "list_omegahip_models"].iter().enumerate() {
+            tools.push(serde_json::json!({"type":"function","function":{"name":name,"parameters":{"type":"object","properties":{}}}}));
+            let plan = Plan::new(tools.clone(),true,&[]).unwrap();
+            for q4 in [true,false] {
+                let (messages,system,_,_) = plan.prepare(&[],q4).unwrap();
+                let text = if q4 { &system } else { &messages[0].content };
+                assert_eq!(text.contains("OmegaHIP 管理ツール"), i == 1);
+                if q4 {
+                    let original = plan.instructions(true);
+                    let (_, suffix) = original.rsplit_once("</tools>").unwrap();
+                    assert!(text.ends_with(suffix) && text.ends_with(CLOSE));
+                }
+                assert_eq!(text.contains("<function=function_name>\n</function>"), !q4);
+            }
+        }
+    }
 
     #[test]
     fn qwen4_gguf_tools_reference() -> super::super::Result<()> {

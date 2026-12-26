@@ -1,4 +1,4 @@
-OmegaHIP v0.1.6
+OmegaHIP v0.1.7
 
 Copyright (c) 2026 kanten2
 OmegaHIP 本体は MIT OR Apache-2.0 です。LICENSE-MIT または LICENSE-APACHE のいずれかを選択できます。

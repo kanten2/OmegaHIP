@@ -1,11 +1,12 @@
 [package]
 name = "omega-hip"
-version = "0.1.6"
+version = "0.1.7"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [features]
 attention-profile = []
+qwen4-logits-test = []
 
 [dependencies]
 axum = "0.8"

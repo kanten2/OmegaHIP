@@ -17,8 +17,7 @@ ASSETS = ROOT / "release/v1"
 IMAGES = tuple(f"docs/images/{chart}-{lang}.png"
                for lang in ("en", "ja") for chart in ("chat", "overview", "switch", "prefill", "decode",
                                                           "v016-chat", "v016-speed", "v016-switch"))
-NOTE_IMAGES = tuple(f"docs/images/v015-launch-{kind}-{lang}.png"
-                    for lang in ("en", "ja") for kind in ("decode", "prefill", "openwebui", "switch"))
+NOTE_IMAGES = tuple(f"docs/images/v017-3models-{lang}.png" for lang in ("en", "ja"))
 NOTES = tuple("release/v1/" + note_name(locale) for locale, _ in LANGUAGES)
 QUICK_GUIDES = tuple(f"README.{locale}.md" for locale, _ in LANGUAGES if locale not in ("", "ja"))
 

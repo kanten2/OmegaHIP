@@ -3407,32 +3407,41 @@ extern "C" __global__ __launch_bounds__(128) void mg_gqa_batch_q4_split4_dev(
     }
     __syncthreads();
 
-    const int tid = threadIdx.x;
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        if (q_valid[i]) {
-            float m_max = -INFINITY;
-            for (int s = 0; s < 4; ++s) {
-                if (sh_l[i][s] > 0.0f) m_max = fmaxf(m_max, sh_m[i][s]);
-            }
-            float l_tot = 0.0f;
-            float acc = 0.0f;
-            for (int s = 0; s < 4; ++s) {
-                const float ls = sh_l[i][s];
-                if (ls > 0.0f) {
-                    const float w = expf(sh_m[i][s] - m_max);
-                    l_tot = fmaf(w, ls, l_tot);
-                    acc = fmaf(w, sh_o[i][s][tid], acc);
-                }
-            }
-            const size_t q_off = (size_t(m_base + i) * size_t(n_head) + size_t(h)) * 128 + size_t(tid);
-            const float g = gate[q_off];
-            out[q_off] = (acc / l_tot) / (1.0f + expf(-g));
+    // Wave `wid` combines and writes query `m_base + wid` (exact same combine as mg_gqa_batch_q4_split4).
+    const int m_out = m_base + wid;
+    if (m_out < M) {
+        float m_max = -INFINITY;
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            if (sh_l[wid][s] > 0.0f) m_max = fmaxf(m_max, sh_m[wid][s]);
         }
+        float l_tot = 0.0f;
+        float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, r3 = 0.0f;
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            if (sh_l[wid][s] > 0.0f) {
+                const float w = expf(sh_m[wid][s] - m_max);
+                l_tot = fmaf(w, sh_l[wid][s], l_tot);
+                r0 = fmaf(w, sh_o[wid][s][lane * 4 + 0], r0);
+                r1 = fmaf(w, sh_o[wid][s][lane * 4 + 1], r1);
+                r2 = fmaf(w, sh_o[wid][s][lane * 4 + 2], r2);
+                r3 = fmaf(w, sh_o[wid][s][lane * 4 + 3], r3);
+            }
+        }
+        const float inv_l = 1.0f / l_tot;
+        const size_t q_off = (size_t(m_out) * size_t(n_head) + size_t(h)) * 128;
+        const float4 g4 = reinterpret_cast<const float4*>(gate + q_off)[lane];
+        float4 res;
+        res.x = (r0 * inv_l) / (1.0f + expf(-g4.x));
+        res.y = (r1 * inv_l) / (1.0f + expf(-g4.y));
+        res.z = (r2 * inv_l) / (1.0f + expf(-g4.z));
+        res.w = (r3 * inv_l) / (1.0f + expf(-g4.w));
+        reinterpret_cast<float4*>(out + q_off)[lane] = res;
     }
 }
 
 // Grid: (n_splits, n_head / 4, (M + 3) / 4), Block: (128, 1, 1)
+// Exact device-param counterpart of mg_gqa_m16_split_kv (Block-8 LDS exp2f, 100% bit-exact).
 extern "C" __global__ __launch_bounds__(128) void mg_gqa_m16_split_kv_dev(
     const float* __restrict__ q,
     const __half* __restrict__ k_cache,
@@ -3449,6 +3458,9 @@ extern "C" __global__ __launch_bounds__(128) void mg_gqa_m16_split_kv_dev(
     float kq_scale,
     int M
 ) {
+    __shared__ uint2 sm_k[8][32];
+    __shared__ uint2 sm_v[8][32];
+
     const int s = blockIdx.x;
     const int group4 = blockIdx.y;
     const int m_base = blockIdx.z * 4;
@@ -3460,77 +3472,145 @@ extern "C" __global__ __launch_bounds__(128) void mg_gqa_m16_split_kv_dev(
     if (h >= n_head) return;
     const int kv_h = h / (n_head / n_kv);
 
-    float4 q4[4];
-    int q_pos[4];
-    int q_start[4];
-    bool q_valid[4];
+    const int m_cnt = min(4, M - m_base);
+    const bool full_tile = (m_cnt == 4);
+    const int pos_first = pos0 + m_base;
+    const int pos_last = pos0 + m_base + m_cnt - 1;
+    const int start_first = (swa_window > 0 && pos_first >= swa_window) ? (pos_first - swa_window + 1) : 0;
+    const int start_last = (swa_window > 0 && pos_last >= swa_window) ? (pos_last - swa_window + 1) : 0;
+
+    constexpr float LOG2E = 1.44269504088896340736f;
+    constexpr float LN2   = 0.69314718055994530942f;
+    const float kq_scale_log2 = kq_scale * LOG2E;
+
+    float4 qv[4];
+    float mi[4];
+    float li[4];
+    float4 oi[4];
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        const int m = m_base + i;
-        q_valid[i] = (m < M);
-        q_pos[i] = pos0 + m;
-        q_start[i] = (swa_window > 0 && q_pos[i] >= swa_window) ? (q_pos[i] - swa_window + 1) : 0;
-        if (q_valid[i]) {
-            const size_t q_off = (size_t(m) * size_t(n_head) + size_t(h)) * 128;
-            q4[i] = reinterpret_cast<const float4*>(q + q_off)[lane];
+        if (i < m_cnt) {
+            qv[i] = reinterpret_cast<const float4*>(q + (size_t(m_base + i) * size_t(n_head) + size_t(h)) * 128)[lane];
         } else {
-            q4[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            qv[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         }
+        mi[i] = -INFINITY;
+        li[i] = 0.0f;
+        oi[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     }
 
-    const int last_m = min(M - 1, m_base + 3);
-    const int t_min = q_start[0];
-    const int t_max = pos0 + last_m;
+    const int t_min = start_first;
+    const int t_max = pos_last;
     const int total_t = t_max - t_min + 1;
     const int chunk = (total_t + n_splits - 1) / n_splits;
     const int t_lo = t_min + s * chunk;
     const int t_hi = min(t_max + 1, t_lo + chunk);
+    const int n_blks = (t_hi > t_lo) ? ((t_hi - t_lo + 7) >> 3) : 0;
 
-    float m_i[4] = { -INFINITY, -INFINITY, -INFINITY, -INFINITY };
-    float l_i[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-    float o0[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-    float o1[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-    float o2[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-    float o3[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-
-    for (int t = t_lo; t < t_hi; ++t) {
-        const int slot = (swa_slots > 0) ? (t % swa_slots) : t;
-        const size_t base = (size_t(slot) * size_t(n_kv) + size_t(kv_h)) * 128;
-        const uint2 k_raw = reinterpret_cast<const uint2*>(k_cache + base)[lane];
-        const float2 kf0 = __half22float2(*reinterpret_cast<const __half2*>(&k_raw.x));
-        const float2 kf1 = __half22float2(*reinterpret_cast<const __half2*>(&k_raw.y));
-        const uint2 v_raw = reinterpret_cast<const uint2*>(v_cache + base)[lane];
-        const float2 vf0 = __half22float2(*reinterpret_cast<const __half2*>(&v_raw.x));
-        const float2 vf1 = __half22float2(*reinterpret_cast<const __half2*>(&v_raw.y));
-
+    for (int b = 0; b < n_blks; ++b) {
+        const int tb0 = t_lo + b * 8;
+        const int tb_cnt = min(8, t_hi - tb0);
         #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            if (q_valid[i] && t >= q_start[i] && t <= q_pos[i]) {
-                const float dot = fmaf(q4[i].x, kf0.x, fmaf(q4[i].y, kf0.y, fmaf(q4[i].z, kf1.x, q4[i].w * kf1.y)));
-                const float score = wave_reduce_sum(dot) * kq_scale;
-                const float m_new = fmaxf(m_i[i], score);
-                const float alpha = (l_i[i] > 0.0f) ? expf(m_i[i] - m_new) : 0.0f;
-                const float p = expf(score - m_new);
-                o0[i] = fmaf(o0[i], alpha, p * vf0.x);
-                o1[i] = fmaf(o1[i], alpha, p * vf0.y);
-                o2[i] = fmaf(o2[i], alpha, p * vf1.x);
-                o3[i] = fmaf(o3[i], alpha, p * vf1.y);
-                l_i[i] = fmaf(l_i[i], alpha, p);
-                m_i[i] = m_new;
+        for (int u = 0; u < 2; ++u) {
+            const int k_idx = wid * 2 + u;
+            if (k_idx < tb_cnt) {
+                const int t = tb0 + k_idx;
+                const int slot = (swa_slots > 0) ? (t % swa_slots) : t;
+                const size_t base = (size_t(slot) * size_t(n_kv) + size_t(kv_h)) * 128;
+                sm_k[k_idx][lane] = reinterpret_cast<const uint2*>(k_cache + base)[lane];
+                sm_v[k_idx][lane] = reinterpret_cast<const uint2*>(v_cache + base)[lane];
             }
         }
+        __syncthreads();
+
+        const bool fast_blk = full_tile && (tb_cnt == 8) && (tb0 >= start_last) && (tb0 + 7 <= pos_first);
+        if (fast_blk) {
+            float sc[4][8];
+            float m_blk[4] = { -INFINITY, -INFINITY, -INFINITY, -INFINITY };
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const uint2 kr = sm_k[k][lane];
+                const float2 kf0 = __half22float2(*reinterpret_cast<const __half2*>(&kr.x));
+                const float2 kf1 = __half22float2(*reinterpret_cast<const __half2*>(&kr.y));
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float dot = fmaf(qv[i].x, kf0.x, fmaf(qv[i].y, kf0.y, fmaf(qv[i].z, kf1.x, qv[i].w * kf1.y)));
+                    const float s_val = __int_as_float(__builtin_amdgcn_readfirstlane(__float_as_int(wave_reduce_sum(dot) * kq_scale_log2)));
+                    sc[i][k] = s_val;
+                    m_blk[i] = fmaxf(m_blk[i], s_val);
+                }
+            }
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float m_new = fmaxf(mi[i], m_blk[i]);
+                if (m_new > mi[i]) {
+                    const float alpha = (li[i] > 0.0f) ? exp2f(mi[i] - m_new) : 0.0f;
+                    oi[i].x *= alpha;
+                    oi[i].y *= alpha;
+                    oi[i].z *= alpha;
+                    oi[i].w *= alpha;
+                    li[i] *= alpha;
+                    mi[i] = m_new;
+                }
+            }
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const uint2 vr = sm_v[k][lane];
+                const float2 vf0 = __half22float2(*reinterpret_cast<const __half2*>(&vr.x));
+                const float2 vf1 = __half22float2(*reinterpret_cast<const __half2*>(&vr.y));
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float p = exp2f(sc[i][k] - mi[i]);
+                    oi[i].x = fmaf(p, vf0.x, oi[i].x);
+                    oi[i].y = fmaf(p, vf0.y, oi[i].y);
+                    oi[i].z = fmaf(p, vf1.x, oi[i].z);
+                    oi[i].w = fmaf(p, vf1.y, oi[i].w);
+                    li[i] += p;
+                }
+            }
+        } else {
+            #pragma nounroll
+            for (int k = 0; k < tb_cnt; ++k) {
+                const int t = tb0 + k;
+                const uint2 kr = sm_k[k][lane];
+                const float2 kf0 = __half22float2(*reinterpret_cast<const __half2*>(&kr.x));
+                const float2 kf1 = __half22float2(*reinterpret_cast<const __half2*>(&kr.y));
+                const uint2 vr = sm_v[k][lane];
+                const float2 vf0 = __half22float2(*reinterpret_cast<const __half2*>(&vr.x));
+                const float2 vf1 = __half22float2(*reinterpret_cast<const __half2*>(&vr.y));
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    if (i >= m_cnt) continue;
+                    const int pos_i = pos0 + m_base + i;
+                    const int start_i = (swa_window > 0 && pos_i >= swa_window) ? (pos_i - swa_window + 1) : 0;
+                    if (t < start_i || t > pos_i) continue;
+                    const float dot = fmaf(qv[i].x, kf0.x, fmaf(qv[i].y, kf0.y, fmaf(qv[i].z, kf1.x, qv[i].w * kf1.y)));
+                    const float s_val = __int_as_float(__builtin_amdgcn_readfirstlane(__float_as_int(wave_reduce_sum(dot) * kq_scale_log2)));
+                    const float m_new = fmaxf(mi[i], s_val);
+                    const float alpha = (li[i] > 0.0f) ? exp2f(mi[i] - m_new) : 0.0f;
+                    const float p = exp2f(s_val - m_new);
+                    oi[i].x = fmaf(oi[i].x, alpha, p * vf0.x);
+                    oi[i].y = fmaf(oi[i].y, alpha, p * vf0.y);
+                    oi[i].z = fmaf(oi[i].z, alpha, p * vf1.x);
+                    oi[i].w = fmaf(oi[i].w, alpha, p * vf1.y);
+                    li[i] = fmaf(li[i], alpha, p);
+                    mi[i] = m_new;
+                }
+            }
+        }
+        __syncthreads();
     }
 
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        if (q_valid[i]) {
+        if (i < m_cnt) {
             const int m = m_base + i;
             const size_t idx = (size_t(m) * size_t(n_head) + size_t(h)) * size_t(n_splits) + size_t(s);
             if (lane == 0) {
-                part_m[idx] = m_i[i];
-                part_l[idx] = l_i[i];
+                part_m[idx] = (li[i] > 0.0f) ? (mi[i] * LN2) : -INFINITY;
+                part_l[idx] = li[i];
             }
-            reinterpret_cast<float4*>(part_o + idx * 128)[lane] = make_float4(o0[i], o1[i], o2[i], o3[i]);
+            reinterpret_cast<float4*>(part_o + idx * 128)[lane] = oi[i];
         }
     }
 }
@@ -3592,6 +3672,85 @@ extern "C" __global__ __launch_bounds__(256) void mg_rms_norm_pack_batch_t16(
     for (int blk = wid; blk < nblk; blk += 8) {
         const int idx = (blk << 5) + lane;
         const float v = xm[idx] * inv * w[idx];
+        const float amax = wave_reduce_max(fabsf(v));
+        const float sum_v = wave_reduce_sum(v);
+        const float d = amax / 127.0f;
+        const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        qbuf[tid] = static_cast<int8_t>(rintf(v * id));
+        __syncwarp();
+        if (lane == 0) {
+            const int base = wid << 5;
+            uint32_t p[8];
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const int b = base + (k << 2);
+                p[k] = (uint32_t(uint8_t(qbuf[b + 0]))) |
+                       (uint32_t(uint8_t(qbuf[b + 1])) << 8) |
+                       (uint32_t(uint8_t(qbuf[b + 2])) << 16) |
+                       (uint32_t(uint8_t(qbuf[b + 3])) << 24);
+            }
+            const uint4 vq0 = make_uint4(p[0], p[1], p[2], p[3]);
+            const uint4 vq1 = make_uint4(p[4], p[5], p[6], p[7]);
+            pt[blk].d_half[ml & 1][ml >> 1] = d;
+            pt[blk].s_half[ml & 1][ml >> 1] = sum_v;
+            pt[blk].q0[ml] = vq0;
+            pt[blk].q1[ml] = vq1;
+            if (m == M - 1) {
+                for (int pad = ml + 1; pad < 16; ++pad) {
+                    pt[blk].d_half[pad & 1][pad >> 1] = d;
+                    pt[blk].s_half[pad & 1][pad >> 1] = sum_v;
+                    pt[blk].q0[pad] = vq0;
+                    pt[blk].q1[pad] = vq1;
+                }
+            }
+        }
+    }
+}
+
+// Fused post-norm residual add + next RMSNorm + Tile-16 Q8 pack (eliminates 104 launches & 34 MB residual round-trips/round).
+// Grid: (M, 1, 1), Block: (256, 1, 1)
+extern "C" __global__ __launch_bounds__(256) void mg_post_norm_add_rms_pack_batch_t16(
+    const float* __restrict__ branch,
+    const float* __restrict__ post_w,
+    float* __restrict__ residual,
+    const float* __restrict__ next_w,
+    Q8ActTile16* __restrict__ packed,
+    int M,
+    int dim,
+    float eps
+) {
+    __shared__ float sh_b[8];
+    __shared__ float sh_r[8];
+    __shared__ int8_t qbuf[256];
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const float* bm = branch + size_t(m) * size_t(dim);
+    float* rm = residual + size_t(m) * size_t(dim);
+    float sq_b = 0.0f;
+    for (int j = tid; j < dim; j += 256) {
+        const float v = bm[j];
+        sq_b = fmaf(v, v, sq_b);
+    }
+    const float total_sq_b = block256_reduce_sum(sq_b, sh_b);
+    const float inv_b = rsqrtf(total_sq_b / float(dim) + 1e-8f);
+    float sq_r = 0.0f;
+    for (int j = tid; j < dim; j += 256) {
+        const float r = rm[j] + bm[j] * inv_b * post_w[j];
+        rm[j] = r;
+        sq_r = fmaf(r, r, sq_r);
+    }
+    const float total_sq_r = block256_reduce_sum(sq_r, sh_r);
+    const float inv_r = rsqrtf(total_sq_r / float(dim) + eps);
+    const int nblk = dim >> 5;
+    const int mt = m >> 4;
+    const int ml = m & 15;
+    Q8ActTile16* pt = packed + size_t(mt) * size_t(nblk);
+    for (int blk = wid; blk < nblk; blk += 8) {
+        const int idx = (blk << 5) + lane;
+        const float v = rm[idx] * inv_r * next_w[idx];
         const float amax = wave_reduce_max(fabsf(v));
         const float sum_v = wave_reduce_sum(v);
         const float d = amax / 127.0f;
