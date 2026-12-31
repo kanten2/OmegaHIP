@@ -12,6 +12,10 @@
 
 **[下载 Windows x64 版](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.8)** · [发行说明 · v0.1.8](release/v1/RELEASE_NOTES.zh-Hans.md)
 
+<!-- github-banner -->
+![适用于 Windows 和 AMD Radeon 的 OmegaHIP v0.1.8](https://github.com/kanten2/OmegaHIP/raw/79a32553a127d8413480d002c3351b244be069c7/docs/images/v018-promo-01-hero-zh-Hans.png)
+<!-- /github-banner -->
+
 ## 快速入门
 
 1. 安装兼容的 AMD 驱动和 Microsoft Visual C++ x64 运行库。下载 ZIP 和同名校验文件，核对 SHA-256 后解压。
@@ -21,6 +25,15 @@
 3. 将 GGUF 放入 `models/`。Qwen4 需要两个分片。图片和扫描版 PDF 还需要匹配的 `mmproj`。
 4. 双击 `start-webui.bat`，在浏览器中选择模型。 [http://127.0.0.1:19488/](http://127.0.0.1:19488/)
 
+<!-- github-banner -->
+<details>
+<summary>功能与四步安装指南</summary>
+
+![功能与四步安装指南](https://github.com/kanten2/OmegaHIP/raw/79a32553a127d8413480d002c3351b244be069c7/docs/images/v018-promo-04-start-zh-Hans.png)
+
+</details>
+<!-- /github-banner -->
+
 ## 选择模型
 
 显存较少时先试 Qwen3.5-9B。编程和长对话可选 Qwen4。其余模型也支持图片。
@@ -28,6 +41,10 @@
 Qwen3.5-9B · Qwen3.5-27B · Qwen3.6-35B-A3B · Qwen3.8-27B · Qwen4-35B-A3B · Muse Glimmer 1.5 30B · Inkling 2 Mini
 
 ## 实测性能 · RX 7900 XTX 24 GiB
+
+<!-- github-banner -->
+![Qwen4 生成 Python 代码的速度为 334.2 tok/s。32K 输入标准及高速模式下，Qwen4 为 3,334 和 5,008 tok/s，Muse 为 790 和 1,397 tok/s。](https://github.com/kanten2/OmegaHIP/raw/79a32553a127d8413480d002c3351b244be069c7/docs/images/v018-promo-02-speed-zh-Hans.png)
+<!-- /github-banner -->
 
 **32K 输入处理 · RX 7900 XTX 24 GiB · T = 0 · E7 `78194915`**
 
@@ -48,6 +65,15 @@ E7 测试版两次运行的平均输入速度，单位为 token/s。每次输入
 实际硬件仅测试了 RX 7900 XTX。图片处理采用 FP16 WMMA，可能影响 OCR 和回答。
 
 完整指南 · [English](README.md) · [日本語](README.ja.md)
+
+<!-- github-banner -->
+<details>
+<summary>自研 HIP 内核与 120,931,840 个 FP32 logits 的逐位一致性验证</summary>
+
+![自研 HIP 内核与 120,931,840 个 FP32 logits 的逐位一致性验证](https://github.com/kanten2/OmegaHIP/raw/79a32553a127d8413480d002c3351b244be069c7/docs/images/v018-promo-03-engine-zh-Hans.png)
+
+</details>
+<!-- /github-banner -->
 
 ## 版本历程
 

@@ -12,6 +12,10 @@ Die native HIP-Engine bietet einen integrierten Chat in 10 Sprachen. Python und 
 
 **[Für Windows x64 herunterladen](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.8)** · [Versionshinweise · v0.1.8](release/v1/RELEASE_NOTES.de.md)
 
+<!-- github-banner -->
+![OmegaHIP v0.1.8 für Windows und AMD Radeon](https://github.com/kanten2/OmegaHIP/raw/79a32553a127d8413480d002c3351b244be069c7/docs/images/v018-promo-01-hero-de.png)
+<!-- /github-banner -->
+
 ## Erste Schritte
 
 1. Installiere einen passenden AMD-Treiber und die Microsoft Visual C++ x64-Laufzeitbibliotheken. Lade das ZIP und die Prüfsummendatei herunter. Prüfe vor dem Entpacken den SHA-256-Wert.
@@ -21,6 +25,15 @@ Die native HIP-Engine bietet einen integrierten Chat in 10 Sprachen. Python und 
 3. Lege die GGUF-Datei in `models/` ab. Qwen4 benötigt beide Teile. Für Bilder und gescannte PDFs ist zusätzlich die passende `mmproj`-Datei erforderlich.
 4. Starte `start-webui.bat` per Doppelklick und wähle im Browser ein Modell aus. [http://127.0.0.1:19488/](http://127.0.0.1:19488/)
 
+<!-- github-banner -->
+<details>
+<summary>Funktionen und Einrichtung in vier Schritten</summary>
+
+![Funktionen und Einrichtung in vier Schritten](https://github.com/kanten2/OmegaHIP/raw/79a32553a127d8413480d002c3351b244be069c7/docs/images/v018-promo-04-start-de.png)
+
+</details>
+<!-- /github-banner -->
+
 ## Modellwahl
 
 Bei wenig VRAM empfiehlt sich Qwen3.5-9B. Für Code und lange Gespräche eignet sich Qwen4. Alle Modelle unterstützen Bilder.
@@ -28,6 +41,10 @@ Bei wenig VRAM empfiehlt sich Qwen3.5-9B. Für Code und lange Gespräche eignet 
 Qwen3.5-9B · Qwen3.5-27B · Qwen3.6-35B-A3B · Qwen3.8-27B · Qwen4-35B-A3B · Muse Glimmer 1.5 30B · Inkling 2 Mini
 
 ## Messwerte · RX 7900 XTX 24 GiB
+
+<!-- github-banner -->
+![Qwen4 erzeugt Python-Code mit 334,2 tok/s. Bei 32K Eingabetokens erreicht es 3.334 bzw. 5.008 tok/s, Muse 790 bzw. 1.397 tok/s.](https://github.com/kanten2/OmegaHIP/raw/79a32553a127d8413480d002c3351b244be069c7/docs/images/v018-promo-02-speed-de.png)
+<!-- /github-banner -->
 
 **Verarbeitung von 32K Eingabetokens · RX 7900 XTX 24 GiB · T = 0 · E7 `78194915`**
 
@@ -48,6 +65,15 @@ Qwen4 und Muse verwenden gemeinsame Anfragepräfixe erneut, wenn das RAM-Budget 
 Bisher nur auf einer RX 7900 XTX getestet. FP16 WMMA kann die Texterkennung und die Antworten auf Bildfragen beeinflussen.
 
 Vollständige Anleitung · [English](README.md) · [日本語](README.ja.md)
+
+<!-- github-banner -->
+<details>
+<summary>Eigene HIP-Kernel und Prüfung von 120.931.840 FP32-Logits ohne Bitabweichung</summary>
+
+![Eigene HIP-Kernel und Prüfung von 120.931.840 FP32-Logits ohne Bitabweichung](https://github.com/kanten2/OmegaHIP/raw/79a32553a127d8413480d002c3351b244be069c7/docs/images/v018-promo-03-engine-de.png)
+
+</details>
+<!-- /github-banner -->
 
 ## Versionsverlauf
 

@@ -12,9 +12,20 @@ OmegaHIP runs GGUF models on your GPU using native HIP. The built-in chat suppor
 >
 > In a Qwen4 restart test, restoring 25,203 tokens from NVMe let OmegaHIP finish a follow-up answer in **0.416 seconds**.
 
+<!-- github-banner -->
+![OmegaHIP v0.1.8 for Windows and AMD Radeon](https://github.com/kanten2/OmegaHIP/raw/79a32553a127d8413480d002c3351b244be069c7/docs/images/v018-promo-01-hero-en.png)
+
+<details>
+<summary>See an image recognition example in the built-in chat</summary>
+<!-- /github-banner -->
+
 ![Qwen4 reads an uploaded bar chart and identifies the fastest and slowest tasks with their values.](docs/images/v016-chat-en.png)
 
 Actual chat with **Qwen4-35B-A3B UD-IQ3_XXS**. The chat speed indicator measures this reply. The uploaded chart shows a separate text benchmark.
+
+<!-- github-banner -->
+</details>
+<!-- /github-banner -->
 
 **[Download for Windows x64](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.8)** · [What's new in v0.1.8](release/v1/RELEASE_NOTES.md) · [Agent setup guide](docs/AGENT_SETUP.md) · [Release history](#release-history)
 
@@ -49,6 +60,15 @@ The executable is unsigned. If SmartScreen warns about an unrecognized app, chec
 
 </details>
 
+<!-- github-banner -->
+<details>
+<summary>Features and setup in four steps</summary>
+
+![Features and setup in four steps](https://github.com/kanten2/OmegaHIP/raw/79a32553a127d8413480d002c3351b244be069c7/docs/images/v018-promo-04-start-en.png)
+
+</details>
+<!-- /github-banner -->
+
 ## Choose a model
 
 Start with **Qwen3.5-9B** for lower memory use, or **Qwen4** for code and long conversations. All seven support images with the matching projector. A draft is optional.
@@ -66,6 +86,10 @@ Start with **Qwen3.5-9B** for lower memory use, or **Qwen4** for code and long c
 These are **observed VRAM peaks**, not minimum requirements. Vision Bench used a 4,096-token context with speculation off. Longer contexts, other quantizations and drafts can use more. Only the **RX 7900 XTX (24 GiB)** has been tested on hardware. Smaller cards and RDNA4 remain unverified.
 
 ## Performance on RX 7900 XTX
+
+<!-- github-banner -->
+![Qwen4 generates Python at 334.2 tok/s. At 32K, Standard and Fast process 3,334 and 5,008 tok/s on Qwen4, 790 and 1,397 tok/s on Muse.](https://github.com/kanten2/OmegaHIP/raw/79a32553a127d8413480d002c3351b244be069c7/docs/images/v018-promo-02-speed-en.png)
+<!-- /github-banner -->
 
 **32K prompt processing · RX 7900 XTX 24 GiB · T = 0 · E7 `78194915`**
 
@@ -107,6 +131,15 @@ Images require a matching projector (`mmproj`). FP16 WMMA on RDNA3 can change OC
 Each destination was loaded once from each of the other ten configurations. Lines show the range and dots mark the median.
 
 </details>
+
+<!-- github-banner -->
+<details>
+<summary>Custom HIP kernels and 120,931,840 bit-identical FP32 logits in the Qwen4 verification run</summary>
+
+![Custom HIP kernels and 120,931,840 bit-identical FP32 logits in the Qwen4 verification run](https://github.com/kanten2/OmegaHIP/raw/79a32553a127d8413480d002c3351b244be069c7/docs/images/v018-promo-03-engine-en.png)
+
+</details>
+<!-- /github-banner -->
 
 ## Release history
 

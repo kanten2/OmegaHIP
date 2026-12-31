@@ -12,6 +12,10 @@
 
 **[Windows x64 다운로드](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.8)** · [릴리스 노트 · v0.1.8](release/v1/RELEASE_NOTES.ko.md)
 
+<!-- github-banner -->
+![Windows 및 AMD Radeon용 OmegaHIP v0.1.8](https://github.com/kanten2/OmegaHIP/raw/79a32553a127d8413480d002c3351b244be069c7/docs/images/v018-promo-01-hero-ko.png)
+<!-- /github-banner -->
+
 ## 시작하기
 
 1. 호환되는 AMD 드라이버와 Microsoft Visual C++ x64 런타임을 설치하세요. ZIP과 체크섬 파일을 내려받고 SHA-256을 확인한 후 압축을 푸세요.
@@ -21,6 +25,15 @@
 3. GGUF를 `models/`에 넣으세요. Qwen4는 두 조각이 모두 필요합니다. 이미지와 스캔한 PDF에는 모델에 맞는 `mmproj`도 필요합니다.
 4. `start-webui.bat`를 두 번 클릭하고 브라우저에서 모델을 선택하세요. [http://127.0.0.1:19488/](http://127.0.0.1:19488/)
 
+<!-- github-banner -->
+<details>
+<summary>기능과 4단계 설치 안내</summary>
+
+![기능과 4단계 설치 안내](https://github.com/kanten2/OmegaHIP/raw/79a32553a127d8413480d002c3351b244be069c7/docs/images/v018-promo-04-start-ko.png)
+
+</details>
+<!-- /github-banner -->
+
 ## 모델 선택
 
 VRAM이 적다면 Qwen3.5-9B부터 시작하세요. 코드 작성과 긴 대화에는 Qwen4를 권합니다. 다른 모델도 이미지를 지원합니다.
@@ -28,6 +41,10 @@ VRAM이 적다면 Qwen3.5-9B부터 시작하세요. 코드 작성과 긴 대화�
 Qwen3.5-9B · Qwen3.5-27B · Qwen3.6-35B-A3B · Qwen3.8-27B · Qwen4-35B-A3B · Muse Glimmer 1.5 30B · Inkling 2 Mini
 
 ## 성능 측정 · RX 7900 XTX 24 GiB
+
+<!-- github-banner -->
+![Qwen4 Python 생성 속도 334.2 tok/s. 32K 입력의 표준 및 고속 모드에서 Qwen4는 3,334 및 5,008 tok/s, Muse는 790 및 1,397 tok/s.](https://github.com/kanten2/OmegaHIP/raw/79a32553a127d8413480d002c3351b244be069c7/docs/images/v018-promo-02-speed-ko.png)
+<!-- /github-banner -->
 
 **32K 입력 처리 · RX 7900 XTX 24 GiB · T = 0 · E7 `78194915`**
 
@@ -48,6 +65,15 @@ RAM 예산이 허용되면 Qwen4와 Muse는 여러 요청의 공통 앞부분에
 실제 하드웨어 테스트는 RX 7900 XTX에서만 진행했습니다. FP16 WMMA 이미지 처리는 OCR과 답변에 영향을 줄 수 있습니다.
 
 전체 가이드 · [English](README.md) · [日本語](README.ja.md)
+
+<!-- github-banner -->
+<details>
+<summary>자체 HIP 커널과 FP32 로짓 120,931,840개 비트 일치 검증</summary>
+
+![자체 HIP 커널과 FP32 로짓 120,931,840개 비트 일치 검증](https://github.com/kanten2/OmegaHIP/raw/79a32553a127d8413480d002c3351b244be069c7/docs/images/v018-promo-03-engine-ko.png)
+
+</details>
+<!-- /github-banner -->
 
 ## 버전별 변경 사항
 

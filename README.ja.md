@@ -12,9 +12,20 @@ GGUF モデルを自分の PC で動かせる、ネイティブ HIP 推論エン
 >
 > Qwen4 の再起動後、NVMe から 25,203 トークンを再利用した試験では、追加の質問から回答完了まで **0.416 秒**。
 
+<!-- github-banner -->
+![Windows の AMD Radeon 向けローカル推論エンジン OmegaHIP v0.1.8](https://github.com/kanten2/OmegaHIP/raw/79a32553a127d8413480d002c3351b244be069c7/docs/images/v018-promo-01-hero-ja.png)
+
+<details>
+<summary>内蔵チャットで画像を読み取る例</summary>
+<!-- /github-banner -->
+
 ![Qwen4 が添付した棒グラフを読み取り、数列が最速、一般文章が最も遅いと数値付きで回答した画面](docs/images/v016-chat-ja.png)
 
 内蔵チャットで **Qwen4-35B-A3B UD-IQ3_XXS** にグラフを添付した実例です。画面の生成速度はこの回答の実測値で、グラフ内の数値は別のテキスト生成試験の結果です。
+
+<!-- github-banner -->
+</details>
+<!-- /github-banner -->
 
 **[Windows x64 版を入手](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.8)** · [v0.1.8 の変更点](release/v1/RELEASE_NOTES.ja.md) · [セットアップをエージェントに任せる](docs/AGENT_SETUP.md) · [バージョン別の歩み](#バージョン別の歩み)
 
@@ -49,6 +60,15 @@ $z='omega-hip-v0.1.8-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256
 
 </details>
 
+<!-- github-banner -->
+<details>
+<summary>主な機能と 4 ステップの導入手順</summary>
+
+![主な機能と 4 ステップの導入手順](https://github.com/kanten2/OmegaHIP/raw/79a32553a127d8413480d002c3351b244be069c7/docs/images/v018-promo-04-start-ja.png)
+
+</details>
+<!-- /github-banner -->
+
 ## モデルを選ぶ
 
 メモリを抑えるなら **Qwen3.5-9B**、コードや長文なら **Qwen4** が出発点です。7 モデルとも対応するプロジェクターで画像を扱えます。投機生成用のドラフトは任意です。
@@ -66,6 +86,10 @@ $z='omega-hip-v0.1.8-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256
 表は **専用 VRAM の実測ピーク**です。必要最低容量ではありません。Vision Bench はコンテキスト 4,096、投機生成なしで測定しました。長い入力、別の量子化、ドラフトの追加で使用量は変わります。実機検証は **RX 7900 XTX（24 GiB）** のみ。物理 8〜16 GiB カードと RDNA4 は未検証です。
 
 ## RX 7900 XTX での実測
+
+<!-- github-banner -->
+![Qwen4 の Python 生成は 334.2 tok/s。32K 入力の標準・高速は Qwen4 で 3,334・5,008 tok/s、Muse で 790・1,397 tok/s。](https://github.com/kanten2/OmegaHIP/raw/79a32553a127d8413480d002c3351b244be069c7/docs/images/v018-promo-02-speed-ja.png)
+<!-- /github-banner -->
 
 **32K の入力処理 · RX 7900 XTX 24 GiB · T = 0 · E7 `78194915`**
 
@@ -107,6 +131,15 @@ Qwen4 の標準モードでは、RX 7900 XTX で丸め順が変わりました�
 各構成へほかの 10 構成から 1 回ずつ切り替えました。横線は最短から最長、丸印は中央値です。
 
 </details>
+
+<!-- github-banner -->
+<details>
+<summary>独自 HIP カーネルと Qwen4 の全語彙 FP32 検証。120,931,840 個の値がビット単位で一致。</summary>
+
+![独自 HIP カーネルと Qwen4 の全語彙 FP32 検証。120,931,840 個の値がビット単位で一致。](https://github.com/kanten2/OmegaHIP/raw/79a32553a127d8413480d002c3351b244be069c7/docs/images/v018-promo-03-engine-ja.png)
+
+</details>
+<!-- /github-banner -->
 
 ## バージョン別の歩み
 
