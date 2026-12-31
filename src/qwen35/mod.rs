@@ -397,7 +397,9 @@ pub(crate) struct Qwen35Engine {
     active: Option<Qwen35State>,
     parked: Vec<CacheEntry>,
     max_slots: usize,
+    ram_budget_bytes: usize,
     pinned_budget_bytes: usize,
+    telemetry: crate::prefix_budget::PrefixTelemetry,
     pub vision: Option<crate::vision::qwen3vl::Qwen3VlVision>,
     pos_3d_buf: Option<DeviceBuffer>,
     decode_fast: u8,
@@ -508,11 +510,18 @@ struct DenseGemm {
     tile_m:usize,
     b_cap_bytes:usize,
     _module: hip_ctx::LoadedModule,
+    _marlin_mod: Option<hip_ctx::LoadedModule>,
+    marlin_q4k: Option<[*mut c_void; 3]>,
+    marlin_q6k: Option<[*mut c_void; 3]>,
     input: *mut c_void,
     product: *mut c_void,
     product_res: *mut c_void,
     product_swiglu: *mut c_void,
     expand: [*mut c_void;24],
+}
+
+fn qwen35_marlin_eligible(fmt: i32, m: usize) -> bool {
+    fmt == 12 || (fmt == 14 && m <= 384)
 }
 
 impl DenseGemm {
@@ -522,6 +531,24 @@ impl DenseGemm {
         for fmt in [8,11,12,13,14,23] {
             expand[fmt]=module.func(&std::ffi::CString::new(format!("dequant_{fmt}"))?)?;
         }
+        let use_marlin = hip.api.target == crate::hip_core::Target::parse("gfx1100")?
+            && std::env::var("QWEN35_MARLIN_RDNA3").as_deref() != Ok("0");
+        let (marlin_mod, marlin_q4k, marlin_q6k) = if use_marlin {
+            let mm = hip_ctx::LoadedModule::from_image(&hip.api, crate::hip_core::hip_images!("marlin-rdna3-q4k"))?;
+            let q4 = [
+                mm.func(c"mr_raw_q4k_m128n64")?,
+                mm.func(c"mr_raw_q4k_m128n64_res")?,
+                mm.func(c"mr_raw_q4k_m128n64_swiglu")?,
+            ];
+            let q6 = [
+                mm.func(c"mr_raw_q6k_m128n64")?,
+                mm.func(c"mr_raw_q6k_m128n64_res")?,
+                mm.func(c"mr_raw_q6k_m128n64_swiglu")?,
+            ];
+            (Some(mm), Some(q4), Some(q6))
+        } else {
+            (None, None, None)
+        };
         let tile_m = if std::env::var("QWEN35_GEMM_TILE").as_deref() == Ok("64") { 64 } else { 128 };
         let (product, product_res, product_swiglu) = if tile_m == 128 {
             (module.func(c"gemm_128x128")?, module.func(c"gemm_128x128_res")?, module.func(c"gemm_128x128_swiglu")?)
@@ -553,6 +580,9 @@ impl DenseGemm {
             product_res,
             product_swiglu,
             expand, _module:module,
+            _marlin_mod: marlin_mod,
+            marlin_q4k,
+            marlin_q6k,
         })
     }
 
@@ -578,6 +608,27 @@ impl DenseGemm {
         if op!=2 {
             launch!(hip,self.input,((total_packs as u32).div_ceil(128),1,1),(128,1,1),0,stream;
                 x,a.ptr(),total_packs)?;
+        }
+        // Phase 4 Marlin-RDNA3: single-launch fused online-dequant + FP16 WMMA for raw GGUF Q4_K & Q6_K
+        // (0-bit exact with dequant_12/dequant_14 + gemm_128x128{,_res,_swiglu}, 0 extra VRAM, 0 repacking).
+        let mr_funcs = if qwen35_marlin_eligible(fmt, m) {
+            if fmt == 12 { self.marlin_q4k } else { self.marlin_q6k }
+        } else {
+            None
+        };
+        if let Some([f_plain, f_res, f_swiglu]) = mr_funcs {
+            let grid = (n.div_ceil(64) as u32, m.div_ceil(128) as u32, 1);
+            if !res.is_null() {
+                launch!(hip, f_res, grid, (128, 1, 1), 0, stream;
+                    w, a.ptr(), y, res, m as i32, n as i32, k as i32, n as i32, 0i32)?;
+            } else if op == 2 {
+                launch!(hip, f_swiglu, grid, (128, 1, 1), 0, stream;
+                    w, a.ptr(), y, m as i32, n as i32, k as i32, n as i32, 0i32)?;
+            } else {
+                launch!(hip, f_plain, grid, (128, 1, 1), 0, stream;
+                    w, a.ptr(), y, m as i32, n as i32, k as i32, n as i32, 0i32)?;
+            }
+            return Ok(());
         }
         for start in (0..n).step_by(stripe) {
             let rows=stripe.min(n-start);
@@ -998,16 +1049,18 @@ impl Qwen35Engine {
             context,
             load_ms
         );
-        let pinned_mib = if !QwenHip::pinned_kv_enabled() {
-            0
-        } else {
-            std::env::var("OMEGA_PINNED_KV_MIB")
-                .ok()
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .unwrap_or(512)
-                .min(4096)
-        };
-        Ok(Self {
+        let budget = crate::prefix_budget::PrefixBudget::resolve(
+            "QWEN35",
+            !compact && cache_slots > 1,
+            QwenHip::pinned_kv_enabled(),
+        );
+        eprintln!(
+            "Qwen35 prefix pool slots={} ram_budget={} MiB pinned_budget={} MiB",
+            budget.max_slots,
+            budget.ram_budget_bytes / (1024 * 1024),
+            budget.pinned_budget_bytes / (1024 * 1024)
+        );
+        let engine = Self {
             token_embd: dev("token_embd.weight")?,
             output_norm: dev("output_norm.weight")?,
             output: dev("output.weight")?,
@@ -1021,8 +1074,10 @@ impl Qwen35Engine {
             active: Some(active),
             parked: Vec::new(),
             decode_fast, decode_attn_v2, gemm, prefill_width,
-            max_slots: cache_slots.clamp(1, 16),
-            pinned_budget_bytes: pinned_mib * 1024 * 1024,
+            max_slots: budget.max_slots,
+            ram_budget_bytes: budget.ram_budget_bytes,
+            pinned_budget_bytes: budget.pinned_budget_bytes,
+            telemetry: crate::prefix_budget::PrefixTelemetry::new("qwen35"),
             vision: None,
             pos_3d_buf: None,
             clock: 0,
@@ -1035,7 +1090,9 @@ impl Qwen35Engine {
             disk: None,
             last_disk_tokens: Vec::new(),
             load_ms,
-        })
+        };
+        engine.publish_telemetry();
+        Ok(engine)
     }
 
     pub(crate) fn set_disk_cache(&mut self, disk: Option<crate::kv_disk_cache::KvDiskCache>) {
@@ -2050,21 +2107,22 @@ impl Qwen35Engine {
         self.finish_pick(id, sampler, sample.u)
     }
 
-    fn finish_pick(&mut self, id: i32, sampler: &crate::inkling::Sampler, u: f64) -> Result<usize> {
-        if !sampler.greedy() && !sampler.qwen_gpu() {
-            return Ok(sampler.select_with_draw(&self.read_logits()?, u));
-        }
-        if id >= 0 && (id as usize) < self.d.vocab {
-            return Ok(id as usize);
-        }
-        if id == -2 {
+    fn finish_pick(&mut self, id: i32, sampler: &mut crate::inkling::Sampler, u: f64) -> Result<usize> {
+        let picked = if !sampler.greedy() && !sampler.qwen_gpu() {
+            sampler.select_with_draw(&self.read_logits()?, u)
+        } else if id >= 0 && (id as usize) < self.d.vocab {
+            id as usize
+        } else if id == -2 {
             if self.ctrl_host.get().sample.top_p==1. && std::env::var("QWEN_SAMPLE_TRACE").as_deref()==Ok("1") {
                 eprintln!("QWEN_FULL_FALLBACK");
             }
             let logits = self.read_logits()?;
-            return Ok(sampler.select_with_draw(&logits, u));
-        }
-        Err(format!("GPU sampling produced invalid token {id} (NaN logits?)").into())
+            sampler.select_with_draw(&logits, u)
+        } else {
+            return Err(format!("GPU sampling produced invalid token {id} (NaN logits?)").into());
+        };
+        sampler.observe(picked);
+        Ok(picked)
     }
 
     fn pick_after_prefill(&mut self, sampler: &mut crate::inkling::Sampler) -> Result<usize> {
@@ -2094,6 +2152,27 @@ impl Qwen35Engine {
             hip_ctx_d2d(&self.hip, ssm.ptr(), st.ssm.ptr(), st.recurrent_bytes[1])?;
         }
         Ok(Snapshot { conv, ssm, len, ring:self.save_ring(len)? })
+    }
+
+    fn used_ram_bytes(&self) -> usize {
+        self.parked
+            .iter()
+            .map(|e| e.parked.bytes().saturating_add(e.ring.len()))
+            .sum()
+    }
+
+    fn publish_telemetry(&self) {
+        crate::prefix_budget::publish_stats(self.telemetry.to_json(
+            self.used_ram_bytes(),
+            self.ram_budget_bytes,
+            self.used_pinned_bytes(),
+            self.pinned_budget_bytes,
+            self.parked.len(),
+            self.max_slots,
+            0,
+            0,
+            0,
+        ));
     }
 
     fn used_pinned_bytes(&self) -> usize {
@@ -2407,9 +2486,12 @@ impl Qwen35Engine {
                                 df.restore_ring(&self.hip, d_len, &ring)?;
                             }
                             self.last_disk_tokens = parked.tokens;
+                            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                            self.telemetry.record_checkout(crate::prefix_budget::HitKind::Disk, d_len, ms);
+                            self.publish_telemetry();
                             eprintln!(
                                 "Qwen35 disk KV hit: restored {d_len} tokens in {:.1} ms",
-                                t0.elapsed().as_secs_f64() * 1000.0
+                                ms
                             );
                             return Ok(d_len);
                         }
@@ -2419,6 +2501,8 @@ impl Qwen35Engine {
         }
 
         if active_len > 0 && active_len >= parked_best.map_or(0, |p| p.1) {
+            self.telemetry.record_checkout(crate::prefix_budget::HitKind::GpuLive, active_len, 0.0);
+            self.publish_telemetry();
             return Ok(active_len);
         }
         // Parking can evict or shift any index. Reserve the exact match first,
@@ -2434,11 +2518,13 @@ impl Qwen35Engine {
         st.tokens.clear();
         st.mm_key = mm_key;
         if let Some(mut entry) = selected {
+            let t0 = Instant::now();
             st.unpark(&self.hip, &self.d, &entry.parked)?;
             st.mm_key = mm_key;
             if let Some(df)=&self.draft {
                 df.restore_ring(&self.hip,entry.tokens.len(),&entry.ring)?;
             }
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
             let len = entry.tokens.len();
             // Retain the pre-think checkpoint across repeat -> follow-up.
             entry.hits = entry.hits.saturating_add(1);
@@ -2446,9 +2532,13 @@ impl Qwen35Engine {
             self.parked.push(entry);
             self.trim_parked();
             self.enforce_pinned_budget();
+            self.telemetry.record_checkout(crate::prefix_budget::HitKind::RamLive, len, ms);
+            self.publish_telemetry();
             return Ok(len);
         }
         st.reset(&self.hip)?;
+        self.telemetry.record_checkout(crate::prefix_budget::HitKind::Miss, 0, 0.0);
+        self.publish_telemetry();
         Ok(0)
     }
 
@@ -2457,22 +2547,24 @@ impl Qwen35Engine {
     }
 
     fn park_active_with_reserved(&mut self, extra_reserved: usize) -> Result<()> {
-        let (want_disk, needed, n_tokens, already_parked, mm_key) = {
+        let (want_disk, fits_ram, needed, n_tokens, already_parked, mm_key) = {
             let Some(st) = self.active.as_ref() else { return Ok(()) };
             let want_disk = st.mm_key == 0
                 && self.disk.as_ref().is_some_and(|d| st.tokens.len() >= d.min_tokens());
-            if (self.max_slots <= 1 && !want_disk) || st.tokens.is_empty() {
+            let used = st.kv_used_bytes(&self.d, st.tokens.len());
+            let needed = st.recurrent_bytes[0] + st.recurrent_bytes[1] + used * st.n_attn * 2;
+            let fits_ram = self.max_slots > 1
+                && (self.ram_budget_bytes == 0 || needed <= self.ram_budget_bytes);
+            if (!fits_ram && !want_disk) || st.tokens.is_empty() {
                 return Ok(());
             }
             let already = self.parked.iter().any(|e| e.mm_key == st.mm_key && e.tokens == st.tokens);
-            let used = st.kv_used_bytes(&self.d, st.tokens.len());
-            let needed = st.recurrent_bytes[0] + st.recurrent_bytes[1] + used * st.n_attn * 2;
-            (want_disk, needed, st.tokens.len(), already, st.mm_key)
+            (want_disk, fits_ram, needed, st.tokens.len(), already, st.mm_key)
         };
         if already_parked {
             return Ok(());
         }
-        let try_pinned = self.max_slots > 1 && self.reserve_pinned_budget_with_reserved(needed, extra_reserved);
+        let try_pinned = fits_ram && self.reserve_pinned_budget_with_reserved(needed, extra_reserved);
         let parked = {
             let st = self.active.as_ref().unwrap();
             st.park(&self.hip, &self.d, try_pinned)?
@@ -2481,7 +2573,7 @@ impl Qwen35Engine {
         if want_disk {
             self.persist_parked_to_disk(&parked, &ring);
         }
-        if self.max_slots > 1 {
+        if fits_ram {
             self.parked.push(CacheEntry {
                 ring,
                 tokens: parked.tokens.clone(),
@@ -2492,17 +2584,22 @@ impl Qwen35Engine {
             });
             self.trim_parked();
             self.enforce_pinned_budget();
+            self.publish_telemetry();
         }
         Ok(())
     }
 
     fn trim_parked(&mut self) {
-        while self.parked.len() >= self.max_slots {
+        let max_parked = self.max_slots.saturating_sub(1);
+        while !self.parked.is_empty()
+            && (self.parked.len() > max_parked
+                || (self.ram_budget_bytes > 0 && self.used_ram_bytes() > self.ram_budget_bytes))
+        {
             let victim = self
                 .parked
                 .iter()
                 .enumerate()
-                // Preserve recent pre-think checkpoints even when three old
+                // Preserve recent pre-think checkpoints even when old
                 // long conversations have already filled the parked slots.
                 .min_by_key(|(_, e)| (e.hits > 1, e.last_used, e.tokens.len()))
                 .map(|(i, _)| i)
@@ -2601,7 +2698,7 @@ impl Qwen35Engine {
             if cancelled(){break None}
             let st=self.active.as_ref().unwrap();
             let pos=st.tokens.len();
-            if let Some(df)=self.draft.as_ref().filter(|_|spec) {
+            if let Some(df)=self.draft.as_ref().filter(|_|spec && sampler.greedy()) {
                 let started=Instant::now();
                 let round=self.verify_round(st,df,pos,next,max_tokens-produced,end_tokens,pad,true)?;
                 rounds+=1;
@@ -2803,7 +2900,7 @@ impl Qwen35Engine {
             if cancelled() { break None; }
             let st_ref = self.active.as_ref().unwrap();
             let kv_pos = st_ref.tokens.len();
-            if let Some(df) = self.draft.as_ref().filter(|_| spec) {
+            if let Some(df) = self.draft.as_ref().filter(|_| spec && sampler.greedy()) {
                 let started = Instant::now();
                 let round = self.verify_round_mm(
                     st_ref,
@@ -3008,6 +3105,17 @@ fn q3k_dispatch_only_full_ffn_tiles() {
 
 fn wmma_eligible(m: usize, cols: usize, rows: usize, projection: bool, projection_min: usize) -> bool {
     m >= 16 && cols % 256 == 0 && rows % 16 == 0 && (!projection || m >= projection_min)
+}
+
+#[cfg(test)]
+#[test]
+fn qwen35_marlin_dispatch_policy() {
+    for m in [192, 256, 384, 512] {
+        assert!(qwen35_marlin_eligible(12, m));
+        assert_eq!(qwen35_marlin_eligible(14, m), m <= 384);
+        assert!(!qwen35_marlin_eligible(13, m));
+        assert!(!qwen35_marlin_eligible(23, m));
+    }
 }
 
 #[cfg(test)]

@@ -121,6 +121,8 @@ struct PleGpu<'a> {
     hip: &'a QwenHip,
     _module: LoadedModule,
     unpack: *mut c_void,
+    wait_ready: *mut c_void,
+    unpack_coherent: *mut c_void,
     input: DeviceBuffer,
     output: DeviceBuffer,
     row_bytes: usize,
@@ -136,7 +138,11 @@ impl<'a> PleGpu<'a> {
         if output > u32::MAX as usize - 255 {return Err("PLE grid overflow".into());}
         let module = LoadedModule::from_image(&hip.api,crate::hip_core::hip_images!("qwen4-ple"))?;
         Ok(Self {
-            hip, unpack:module.func(c"ple_unpack_iq4_nl")?, _module:module,
+            hip,
+            unpack: module.func(c"ple_unpack_iq4_nl")?,
+            wait_ready: module.func(c"ple_wait_ready")?,
+            unpack_coherent: module.func(c"ple_unpack_iq4_nl_coherent")?,
+            _module: module,
             input:hip.alloc(input)?, output:hip.alloc(output*4)?, row_bytes:tensor.row_bytes,
         })
     }

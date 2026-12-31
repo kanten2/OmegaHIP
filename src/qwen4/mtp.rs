@@ -83,9 +83,11 @@ impl Draft {
             let dst=state.wrapping_byte_add(s*d*4);
             let p6b1=std::env::var("QWEN4_P6_B1").as_deref()!=Ok("0");
             if p6b1 && bw&BW_DENSE!=0 && self.eh.fmt==13 && o.funcs.contains_key("q4_bw_q5k_wave1") {
-                go!(o,"q4_bw_q5k_wave1",(grid(self.eh.n,4).0,1,1),128,0;self.eh.w,packed,dst,self.eh.k,self.eh.n);
+                let kname = if o.funcs.contains_key("q4_b32_q5k_wave1") { "q4_b32_q5k_wave1" } else { "q4_bw_q5k_wave1" };
+                go!(o,kname,(grid(self.eh.n,4).0,1,1),128,0;self.eh.w,packed,dst,self.eh.k,self.eh.n);
             }else if p6b1 && bw&BW_DENSE!=0 && self.eh.fmt==12 && o.funcs.contains_key("q4_bw_q4k_wave1") {
-                go!(o,"q4_bw_q4k_wave1",(grid(self.eh.n,4).0,1,1),128,0;self.eh.w,packed,dst,self.eh.k,self.eh.n);
+                let kname = if o.funcs.contains_key("q4_b32_q4k_wave1") { "q4_b32_q4k_wave1" } else { "q4_bw_q4k_wave1" };
+                go!(o,kname,(grid(self.eh.n,4).0,1,1),128,0;self.eh.w,packed,dst,self.eh.k,self.eh.n);
             }else{
                 o.dense(self.eh,packed,dst)?;
             }
@@ -98,22 +100,31 @@ impl Draft {
     if let Some(w)=index{o.index(w,pos,1,up,down,scores,ids)?;}
     let p6b1=std::env::var("QWEN4_P6_B1").as_deref()!=Ok("0");
     if bw&BW_DENSE!=0 && q.fmt==8 {
-        go!(o,"q4_bw_q8_wave1",(grid(q.n,4).0,1,1),128,0;q.w,packed,qz,q.k,q.n,q.k/32,q.n);
+        let kname = if o.funcs.contains_key("q4_b32_q8_wave1") { "q4_b32_q8_wave1" } else { "q4_bw_q8_wave1" };
+        go!(o,kname,(grid(q.n,4).0,1,1),128,0;q.w,packed,qz,q.k,q.n,q.k/32,q.n);
     }else if bw&BW_DENSE!=0 && q.fmt==13 {
-        go!(o,"q4_bw_q5k_wave1",(grid(q.n,4).0,1,1),128,0;q.w,packed,qz,q.k,q.n);
+        let kname = if o.funcs.contains_key("q4_b32_q5k_wave1") { "q4_b32_q5k_wave1" } else { "q4_bw_q5k_wave1" };
+        go!(o,kname,(grid(q.n,4).0,1,1),128,0;q.w,packed,qz,q.k,q.n);
     }else if p6b1 && bw&BW_DENSE!=0 && q.fmt==12 && o.funcs.contains_key("q4_bw_q4k_wave1") {
-        go!(o,"q4_bw_q4k_wave1",(grid(q.n,4).0,1,1),128,0;q.w,packed,qz,q.k,q.n);
+        let kname = if o.funcs.contains_key("q4_b32_q4k_wave1") { "q4_b32_q4k_wave1" } else { "q4_bw_q4k_wave1" };
+        go!(o,kname,(grid(q.n,4).0,1,1),128,0;q.w,packed,qz,q.k,q.n);
     }else{
         o.dense(*q,packed,qz)?;
     }
     if bw&BW_SMALL!=0 && wk.fmt==8 && wv.fmt==8 && wk.k==wv.k && wk.n==wv.n {
-        go!(o,"q4_bw_q8_pair_cta256",(wk.n as u32,2,1),256,0;wk.w,wv.w,packed,k,v,wk.k,wk.n,wk.n,0);
+        if o.funcs.contains_key("q4_b32_q8_pair_cta256") {
+            go!(o,"q4_b32_q8_pair_cta256",(wk.n as u32,2,1),256,0;wk.w,wv.w,packed,k,v,wk.k,wk.n,wk.n,0);
+        }else{
+            go!(o,"q4_bw_q8_pair_cta256",(wk.n as u32,2,1),256,0;wk.w,wv.w,packed,k,v,wk.k,wk.n,wk.n,0);
+        }
     }else if p6b1 && bw&BW_DENSE!=0 && wk.fmt==13 && wv.fmt==13 {
-        go!(o,"q4_bw_q5k_wave1",(grid(wk.n,4).0,1,1),128,0;wk.w,packed,k,wk.k,wk.n);
-        go!(o,"q4_bw_q5k_wave1",(grid(wv.n,4).0,1,1),128,0;wv.w,packed,v,wv.k,wv.n);
+        let kname = if o.funcs.contains_key("q4_b32_q5k_wave1") { "q4_b32_q5k_wave1" } else { "q4_bw_q5k_wave1" };
+        go!(o,kname,(grid(wk.n,4).0,1,1),128,0;wk.w,packed,k,wk.k,wk.n);
+        go!(o,kname,(grid(wv.n,4).0,1,1),128,0;wv.w,packed,v,wv.k,wv.n);
     }else if p6b1 && bw&BW_DENSE!=0 && wk.fmt==12 && wv.fmt==12 && o.funcs.contains_key("q4_bw_q4k_wave1") {
-        go!(o,"q4_bw_q4k_wave1",(grid(wk.n,4).0,1,1),128,0;wk.w,packed,k,wk.k,wk.n);
-        go!(o,"q4_bw_q4k_wave1",(grid(wv.n,4).0,1,1),128,0;wv.w,packed,v,wv.k,wv.n);
+        let kname = if o.funcs.contains_key("q4_b32_q4k_wave1") { "q4_b32_q4k_wave1" } else { "q4_bw_q4k_wave1" };
+        go!(o,kname,(grid(wk.n,4).0,1,1),128,0;wk.w,packed,k,wk.k,wk.n);
+        go!(o,kname,(grid(wv.n,4).0,1,1),128,0;wv.w,packed,v,wv.k,wv.n);
     }else{
         o.dense(*wk,packed,k)?;
         o.dense(*wv,packed,v)?;
@@ -123,7 +134,7 @@ impl Draft {
     // During catch-up only K, V and the index survive this row.
     if !predict && trace.is_none(){return Ok(0)}
     let scale=(x.hd as f32).sqrt().recip().to_bits();
-    if let Some(buf)=attention.filter(|_|pos>=64){
+    if let Some(buf)=attention.filter(|_|o.compact_sparse || pos>=64){
         let heads=x.heads as u32;
         if o.compact_sparse {
             let parts=(pos+1).min(2051).div_ceil(4).min(128) as u32;
@@ -140,11 +151,14 @@ impl Draft {
         go!(o,"qwen_gqa_half_v",grid(x.heads,1),x.hd,(64+x.hd+2)*4;qn,gate,kc.ptr(),vc.ptr(),p,packed,x.heads,x.kv,scale);
     }
     if bw&BW_DENSE!=0 && out.fmt==8 {
-        go!(o,"q4_bw_q8_wave1",(grid(out.n,4).0,1,1),128,0;out.w,packed,branch,out.k,out.n,out.k/32,out.n);
+        let kname = if o.funcs.contains_key("q4_b32_q8_wave1") { "q4_b32_q8_wave1" } else { "q4_bw_q8_wave1" };
+        go!(o,kname,(grid(out.n,4).0,1,1),128,0;out.w,packed,branch,out.k,out.n,out.k/32,out.n);
     }else if bw&BW_DENSE!=0 && out.fmt==13 {
-        go!(o,"q4_bw_q5k_wave1",(grid(out.n,4).0,1,1),128,0;out.w,packed,branch,out.k,out.n);
+        let kname = if o.funcs.contains_key("q4_b32_q5k_wave1") { "q4_b32_q5k_wave1" } else { "q4_bw_q5k_wave1" };
+        go!(o,kname,(grid(out.n,4).0,1,1),128,0;out.w,packed,branch,out.k,out.n);
     }else if p6b1 && bw&BW_DENSE!=0 && out.fmt==12 && o.funcs.contains_key("q4_bw_q4k_wave1") {
-        go!(o,"q4_bw_q4k_wave1",(grid(out.n,4).0,1,1),128,0;out.w,packed,branch,out.k,out.n);
+        let kname = if o.funcs.contains_key("q4_b32_q4k_wave1") { "q4_b32_q4k_wave1" } else { "q4_bw_q4k_wave1" };
+        go!(o,kname,(grid(out.n,4).0,1,1),128,0;out.w,packed,branch,out.k,out.n);
     }else{
         o.dense(*out,packed,branch)?;
     }
@@ -153,7 +167,10 @@ impl Draft {
     o.hc(state,&l.ffn)?;
     go!(o,"q4_router_rows",grid(x.ne+1,1),256,0;l.router,l.shared_router,mixed,scores,d,x.ne);
     go!(o,"q4_router_select",grid(1,1),32,0;scores,ids,weights,x.ne,x.top);
-    if bw&BW_MOE!=0 && l.gate.fmt==l.up.fmt && matches!(l.gate.fmt,18|21|23) && l.gate.stride==l.up.stride {
+    if l.gate.fmt==23 && l.up.fmt==23 && l.gate.stride==l.up.stride && o.funcs.contains_key("q4_b32_moe_gu_iq4xs") {
+        go!(o,"q4_b32_moe_gu_iq4xs",(grid(x.ff,4).0,1,x.top as u32),128,0;
+            l.gate.w,l.up.w,packed,gate,up,d,x.ff,ids,l.gate.stride,x.top);
+    }else if bw&BW_MOE!=0 && l.gate.fmt==l.up.fmt && matches!(l.gate.fmt,18|21|23) && l.gate.stride==l.up.stride {
         go!(o,"q4_bw_moe_gu_fused",(grid(x.ff,4).0,1,x.top as u32),128,0;
             l.gate.w,l.up.w,l.gate.fmt,packed,gate,up,d,x.ff,ids,l.gate.stride,x.top);
     }else if p6b1 && bw&BW_MOE!=0 && l.gate.fmt==l.up.fmt && matches!(l.gate.fmt,12|13) && l.gate.stride==l.up.stride {
@@ -164,15 +181,21 @@ impl Draft {
         o.routed(l.up,ids,false,up)?;
     }
     if bw&BW_SMALL!=0 && l.sg.fmt==8 && l.su.fmt==8 {
-        go!(o,"q4_bw_q8_pair_cta256",(x.ff as u32,2,1),256,0;l.sg.w,l.su.w,packed,gate,up,d,x.ff,(x.top+1)*x.ff,x.top*x.ff);
+        if o.funcs.contains_key("q4_b32_q8_pair_cta256") {
+            go!(o,"q4_b32_q8_pair_cta256",(x.ff as u32,2,1),256,0;l.sg.w,l.su.w,packed,gate,up,d,x.ff,(x.top+1)*x.ff,x.top*x.ff);
+        }else{
+            go!(o,"q4_bw_q8_pair_cta256",(x.ff as u32,2,1),256,0;l.sg.w,l.su.w,packed,gate,up,d,x.ff,(x.top+1)*x.ff,x.top*x.ff);
+        }
     }else if p6b1 && bw&BW_DENSE!=0 && l.sg.fmt==13 && l.su.fmt==13 {
         let off=x.top*x.ff*4;
-        go!(o,"q4_bw_q5k_wave1",(grid(l.sg.n,4).0,1,1),128,0;l.sg.w,packed,gate.wrapping_byte_add(off),l.sg.k,l.sg.n);
-        go!(o,"q4_bw_q5k_wave1",(grid(l.su.n,4).0,1,1),128,0;l.su.w,packed,up.wrapping_byte_add(off),l.su.k,l.su.n);
+        let kname = if o.funcs.contains_key("q4_b32_q5k_wave1") { "q4_b32_q5k_wave1" } else { "q4_bw_q5k_wave1" };
+        go!(o,kname,(grid(l.sg.n,4).0,1,1),128,0;l.sg.w,packed,gate.wrapping_byte_add(off),l.sg.k,l.sg.n);
+        go!(o,kname,(grid(l.su.n,4).0,1,1),128,0;l.su.w,packed,up.wrapping_byte_add(off),l.su.k,l.su.n);
     }else if p6b1 && bw&BW_DENSE!=0 && l.sg.fmt==12 && l.su.fmt==12 && o.funcs.contains_key("q4_bw_q4k_wave1") {
         let off=x.top*x.ff*4;
-        go!(o,"q4_bw_q4k_wave1",(grid(l.sg.n,4).0,1,1),128,0;l.sg.w,packed,gate.wrapping_byte_add(off),l.sg.k,l.sg.n);
-        go!(o,"q4_bw_q4k_wave1",(grid(l.su.n,4).0,1,1),128,0;l.su.w,packed,up.wrapping_byte_add(off),l.su.k,l.su.n);
+        let kname = if o.funcs.contains_key("q4_b32_q4k_wave1") { "q4_b32_q4k_wave1" } else { "q4_bw_q4k_wave1" };
+        go!(o,kname,(grid(l.sg.n,4).0,1,1),128,0;l.sg.w,packed,gate.wrapping_byte_add(off),l.sg.k,l.sg.n);
+        go!(o,kname,(grid(l.su.n,4).0,1,1),128,0;l.su.w,packed,up.wrapping_byte_add(off),l.su.k,l.su.n);
     }else{
         let off=x.top*x.ff*4;
         o.dense(l.sg,packed,gate.wrapping_byte_add(off))?;
@@ -183,7 +206,8 @@ impl Draft {
         go!(o,"q4_bw_moe_down_sub16",(grid(l.down.n,8).0,1,x.top as u32),128,0;
             l.down.w,l.down.fmt,packed,down,l.down.k,l.down.n,ids,l.down.stride,x.top);
     }else if bw&BW_MOE!=0 && l.down.fmt==12 {
-        go!(o,"q4_bw_moe_down_q4k",(grid(l.down.n,16).0,1,x.top as u32),128,0;
+        let kname = if o.funcs.contains_key("q4_b32_moe_down_q4k") { "q4_b32_moe_down_q4k" } else { "q4_bw_moe_down_q4k" };
+        go!(o,kname,(grid(l.down.n,16).0,1,x.top as u32),128,0;
             l.down.w,packed,down,l.down.k,l.down.n,ids,l.down.stride,x.top);
     }else if p6b1 && bw&BW_MOE!=0 && l.down.fmt==13 {
         go!(o,"q4_bw_moe_down_q5k",(grid(l.down.n,16).0,1,x.top as u32),128,0;
@@ -197,11 +221,14 @@ impl Draft {
     let sd_in=packed.wrapping_byte_add(x.top*l.sd.k/32*40);
     let sd_out=down.wrapping_byte_add(x.top*l.sd.n*4);
     if bw&BW_SMALL!=0 && l.sd.fmt==8 {
-        go!(o,"q4_bw_q8_wave1",(grid(l.sd.n,4).0,1,1),128,0;l.sd.w,sd_in,sd_out,l.sd.k,l.sd.n,l.sd.k/32,l.sd.n);
+        let kname = if o.funcs.contains_key("q4_b32_q8_wave1") { "q4_b32_q8_wave1" } else { "q4_bw_q8_wave1" };
+        go!(o,kname,(grid(l.sd.n,4).0,1,1),128,0;l.sd.w,sd_in,sd_out,l.sd.k,l.sd.n,l.sd.k/32,l.sd.n);
     }else if p6b1 && bw&BW_DENSE!=0 && l.sd.fmt==13 {
-        go!(o,"q4_bw_q5k_wave1",(grid(l.sd.n,4).0,1,1),128,0;l.sd.w,sd_in,sd_out,l.sd.k,l.sd.n);
+        let kname = if o.funcs.contains_key("q4_b32_q5k_wave1") { "q4_b32_q5k_wave1" } else { "q4_bw_q5k_wave1" };
+        go!(o,kname,(grid(l.sd.n,4).0,1,1),128,0;l.sd.w,sd_in,sd_out,l.sd.k,l.sd.n);
     }else if p6b1 && bw&BW_DENSE!=0 && l.sd.fmt==12 && o.funcs.contains_key("q4_bw_q4k_wave1") {
-        go!(o,"q4_bw_q4k_wave1",(grid(l.sd.n,4).0,1,1),128,0;l.sd.w,sd_in,sd_out,l.sd.k,l.sd.n);
+        let kname = if o.funcs.contains_key("q4_b32_q4k_wave1") { "q4_b32_q4k_wave1" } else { "q4_bw_q4k_wave1" };
+        go!(o,kname,(grid(l.sd.n,4).0,1,1),128,0;l.sd.w,sd_in,sd_out,l.sd.k,l.sd.n);
     }else{
         o.dense(l.sd,sd_in,sd_out)?;
     }
@@ -461,6 +488,178 @@ pub fn prompt_lookup(history: &[u32], max_draft: usize) -> Option<&[u32]> {
         }
     }
     None
+}
+
+/// Phase 26-B: Zero-dependency O(1)-amortized Suffix Automaton (SAM) for exact longest-suffix
+/// matching across arbitrary context lengths (0 B GPU VRAM, ~O(N) compact CPU RAM).
+/// Each `push_and_match(tok)` returns `(match_len, end_pos)` of the longest suffix ending at
+/// the newly pushed token that occurred strictly earlier in the stream, then updates the SAM.
+struct SamState {
+    len: u32,
+    link: i32,
+    latest_pos: u32,
+    next: Vec<(u32, u32)>,
+}
+
+impl SamState {
+    #[inline]
+    fn get(&self, tok: u32) -> Option<u32> {
+        self.next.iter().find(|&&(k, _)| k == tok).map(|&(_, v)| v)
+    }
+
+    #[inline]
+    fn set(&mut self, tok: u32, dst: u32) {
+        if let Some(entry) = self.next.iter_mut().find(|(k, _)| *k == tok) {
+            entry.1 = dst;
+        } else {
+            self.next.push((tok, dst));
+        }
+    }
+}
+
+pub struct SuffixAutomaton {
+    states: Vec<SamState>,
+    last: usize,
+    synced: usize,
+    last_match: (usize, usize),
+}
+
+impl SuffixAutomaton {
+    pub fn with_capacity(tokens: usize) -> Self {
+        let mut states = Vec::with_capacity((tokens * 2).max(16));
+        states.push(SamState { len: 0, link: -1, latest_pos: 0, next: Vec::new() });
+        Self { states, last: 0, synced: 0, last_match: (0, 0) }
+    }
+
+    /// Extends the automaton with `tok` at 0-based stream index `idx` and returns
+    /// `(match_len, prev_end_pos)` for the longest suffix of `history[0..=idx]` that
+    /// occurred strictly earlier (`prev_end_pos < idx`).
+    pub fn push_and_match(&mut self, tok: u32, idx: usize) -> (usize, usize) {
+        let cur = self.states.len();
+        let new_len = self.states[self.last].len + 1;
+        self.states.push(SamState {
+            len: new_len,
+            link: 0,
+            latest_pos: idx as u32,
+            next: Vec::new(),
+        });
+        let mut p = self.last as i32;
+        while p != -1 && self.states[p as usize].get(tok).is_none() {
+            self.states[p as usize].set(tok, cur as u32);
+            p = self.states[p as usize].link;
+        }
+        let matched = if p == -1 {
+            self.states[cur].link = 0;
+            (0, 0)
+        } else {
+            let q = self.states[p as usize].get(tok).unwrap() as usize;
+            let match_len = self.states[p as usize].len as usize + 1;
+            let prev_end = self.states[q].latest_pos as usize;
+            if self.states[p as usize].len + 1 == self.states[q].len {
+                self.states[cur].link = q as i32;
+                self.states[q].latest_pos = idx as u32;
+            } else {
+                let clone = self.states.len();
+                let clone_next = self.states[q].next.clone();
+                let clone_link = self.states[q].link;
+                self.states.push(SamState {
+                    len: self.states[p as usize].len + 1,
+                    link: clone_link,
+                    latest_pos: idx as u32,
+                    next: clone_next,
+                });
+                while p != -1 && self.states[p as usize].get(tok) == Some(q as u32) {
+                    self.states[p as usize].set(tok, clone as u32);
+                    p = self.states[p as usize].link;
+                }
+                self.states[q].link = clone as i32;
+                self.states[cur].link = clone as i32;
+            }
+            (match_len, prev_end)
+        };
+        self.last = cur;
+        self.synced = idx + 1;
+        self.last_match = matched;
+        matched
+    }
+
+    /// Synchronizes the SAM up to and including `history[pos]` and returns `(match_len, cont)`
+    /// containing up to `max_draft` continuation tokens (wrapping periodic suffixes when `end_pos`
+    /// is close to `pos`, always drawing strictly from `history[..=pos]`).
+    pub fn sync_and_query(&mut self, history: &[u32], pos: usize, max_draft: usize) -> (usize, Vec<u32>) {
+        if pos >= history.len() {
+            return (0, Vec::new());
+        }
+        if self.synced > pos + 1 {
+            *self = Self::with_capacity(pos + 64);
+        }
+        while self.synced <= pos {
+            let idx = self.synced;
+            let _ = self.push_and_match(history[idx], idx);
+        }
+        let (match_len, end_pos) = self.last_match;
+        if match_len == 0 || max_draft == 0 || end_pos >= pos {
+            return (0, Vec::new());
+        }
+        let period = pos - end_pos;
+        let mut out = Vec::with_capacity(max_draft);
+        for k in 0..max_draft {
+            let src = if end_pos + 1 + k <= pos {
+                end_pos + 1 + k
+            } else {
+                end_pos + 1 + (k % period)
+            };
+            out.push(history[src]);
+        }
+        (match_len, out)
+    }
+}
+
+#[test]
+fn suffix_automaton_matches_bruteforce_reference() {
+    // Exhaustive verification against O(N^2) longest-suffix reference on random, code-like, and periodic inputs.
+    let mut seed = 0x1234_5678_9abc_def0u64;
+    let mut next_u32 = || -> u32 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as u32
+    };
+    let mut cases: Vec<Vec<u32>> = vec![
+        vec![1, 1, 1, 1, 1, 1, 1, 1],
+        vec![10, 20, 30, 10, 20, 30, 10, 20, 30, 40],
+        vec![10, 20, 30, 40, 50, 60, 70, 99, 10, 20, 30, 40],
+        vec![1, 2, 1, 2, 3, 1, 2, 1, 2, 1, 2, 3],
+    ];
+    for alphabet in [2u32, 4, 16] {
+        let seq: Vec<u32> = (0..180).map(|_| next_u32() % alphabet).collect();
+        cases.push(seq);
+    }
+    for seq in &cases {
+        let mut sam = SuffixAutomaton::with_capacity(seq.len());
+        for pos in 0..seq.len() {
+            let (mlen, cont) = sam.sync_and_query(seq, pos, 7);
+            // Reference: exact maximum suffix length matching any earlier end_pos < pos.
+            let mut ref_len = 0usize;
+            for e in 0..pos {
+                let mut l = 0usize;
+                while l <= e && seq[e - l] == seq[pos - l] {
+                    l += 1;
+                }
+                if l > ref_len {
+                    ref_len = l;
+                }
+            }
+            assert_eq!(mlen, ref_len, "pos={pos} seq_len={}", seq.len());
+            if mlen > 0 {
+                let end_pos = sam.last_match.1;
+                assert!(end_pos < pos);
+                assert_eq!(&seq[end_pos + 1 - mlen..=end_pos], &seq[pos + 1 - mlen..=pos]);
+                assert_eq!(cont.len(), 7);
+                assert_eq!(cont[0], seq[end_pos + 1]);
+            } else {
+                assert!(cont.is_empty());
+            }
+        }
+    }
 }
 
 #[test]

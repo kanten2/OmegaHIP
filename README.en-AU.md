@@ -7,12 +7,12 @@
 
 The native HIP engine includes a chat interface in 10 languages. You don't need to install Python or the ROCm SDK.
 
-> **Code generation 290.86 tok/s**　·　**General writing 226.71 tok/s**<br>
-> RX 7900 XTX · Qwen4-35B-A3B UD-IQ4_XS · DFlash 2 Q8_0 · T = 0
+> **32K prompt processing · Standard 3334 token/s · Fast 5008 token/s**<br>
+> Qwen4-35B-A3B UD-IQ4_XS · RX 7900 XTX 24 GiB · T = 0 · E7 `78194915`
 >
 > In a Qwen4 restart test, restoring 25,203 tokens from NVMe let OmegaHIP finish a follow-up answer in **0.416 seconds**.
 
-**[Download for Windows x64](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.7)** · [Release notes · v0.1.7](release/v1/RELEASE_NOTES.en-AU.md)
+**[Download for Windows x64](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.8)** · [Release notes · v0.1.8](release/v1/RELEASE_NOTES.en-AU.md)
 
 ## Get started
 
@@ -31,19 +31,18 @@ Qwen3.5-9B · Qwen3.5-27B · Qwen3.6-35B-A3B · Qwen3.8-27B · Qwen4-35B-A3B · 
 
 ## Measured performance · RX 7900 XTX 24 GiB
 
-**Qwen4-35B-A3B · DFlash 2 Q8_0 · tok/s**<br>
-RX 7900 XTX · `ctx=4096` · `T=0` · ABBA (OFF → ON → ON → OFF) · `6222F619`
+**32K prompt processing · RX 7900 XTX 24 GiB · T = 0 · E7 `78194915`**
 
-| Quantisation | Phase 20 | Prose (511) | Japanese (255) | Python (255) | Sequences (95) |
-|---|---|---:|---:|---:|---:|
-| `UD-IQ4_XS` | OFF | 210.37 | 192.36 | 264.77 | 266.48 |
-| `UD-IQ4_XS` | ON | **226.71** | **207.10** | **290.86** | **286.69** |
-| `UD-IQ3_XXS` | OFF | 198.92 | 205.46 | 245.60 | 364.11 |
-| `UD-IQ3_XXS` | ON | **214.97** | **222.69** | **286.66** | **411.55** |
+| Model | Standard | Fast |
+|---|---:|---:|
+| Qwen4-35B-A3B UD-IQ4_XS | 3334 | **5008** |
+| Muse Glimmer 1.5 30B INT4-Q4_K | 790 | **1397** |
 
-Phase 20 is enabled only on a verified RX 7900 XTX. Phase 20 speeds up all eight tests in both orders. If pinned memory is unavailable, transfers fall back to synchronous copies. `QWEN4_PHASE20=0` overrides individual switches.
+Input tokens per second, averaged over two runs on the E7 benchmark build. Each prompt contained 32,768 tokens. No draft or KV reuse.
 
-Counts exclude the first output token. Each rate is the mean of two runs, excluding prompt processing.
+Start with Standard. For long documents, try Fast in the chat input bar. Fast changes rounding and can change the answer.
+
+Qwen4 and Muse can reuse common prompt prefixes in RAM when the cache budget allows. Compatible clients can send JSON or stream events through `POST /v1/messages`.
 
 **Vision Bench 1 (v0.1.6)** · 7 × 250 · **1644 / 1750**<br>
 **Model switching** · v0.1.5 · median across 110 directions · **4.96 s**
@@ -56,7 +55,8 @@ Full guide · [English](README.md) · [日本語](README.ja.md)
 
 | Version | What changed |
 |---|---|
-| **[v0.1.7](release/v1/RELEASE_NOTES.en-AU.md)** | Faster Qwen4 DFlash 2 decode, three-tier KV cache and Inkling tool calls with images |
+| **[v0.1.8](release/v1/RELEASE_NOTES.en-AU.md)** | Faster long prompts for Qwen4 and Muse, shared prefix caching and the Anthropic Messages API |
+| [v0.1.7](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.7) | Faster Qwen4 DFlash 2 decode, three-tier KV cache and Inkling tool calls with images |
 | [v0.1.6](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.6) | Image and document input, persistent NVMe cache and a 10-language chat UI |
 | [v0.1.5](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.5)<br>2026-12-24 | Qwen4 DFlash 2, more 4-bit formats and Open WebUI integration |
 | [v0.1.4](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.4)<br>2026-12-22 | Muse Glimmer 1.5 and a choice of Standard or Fast prompt processing |

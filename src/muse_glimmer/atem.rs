@@ -105,6 +105,15 @@ fn esc_attr(value: &str) -> String {
         .replace('>', "&gt;")
 }
 
+pub(crate) fn forced_named_call_prefix(name: &str) -> String {
+    format!(
+        " to={}{}<atem:function_calls>\n<atem:invoke name=\"{}\">\n",
+        esc_header(name),
+        MESSAGE,
+        esc_attr(name)
+    )
+}
+
 fn render_atem_call(tc: &AtemToolCall) -> String {
     let mut out = String::new();
     out.push_str("<atem:function_calls>\n<atem:invoke name=\"");

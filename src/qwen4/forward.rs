@@ -281,6 +281,252 @@ fn gather_ple_rows(ple:&Ple, row_bytes:usize, data:&[u8], history:&[u32], pos:us
     }
 }
 
+/// Gathers `m` tokens' IQ4_NL PLE rows directly into a pre-allocated destination slice
+/// (zero intermediate `Vec` copy; used for Phase 26-D zero-copy mapped host PLE buffer).
+#[allow(clippy::too_many_arguments)]
+fn gather_ple_into_slice(
+    ple: &Ple,
+    row_bytes: usize,
+    data: &[u8],
+    history: &mut Vec<u32>,
+    pos: usize,
+    inputs: &[u32],
+    cur_split: usize,
+    rows: &mut Vec<usize>,
+    dst: &mut [u8],
+) {
+    let m = inputs.len();
+    let hist_len = history.len();
+    let mut out_off = 0usize;
+    if cur_split > 0 {
+        history.extend_from_slice(&inputs[1..cur_split]);
+        for r in 0..cur_split {
+            ple.indices(&history[..pos + r], history[pos + r], rows);
+            for &row in rows.iter() {
+                let off = row * row_bytes;
+                dst[out_off..out_off + row_bytes].copy_from_slice(&data[off..off + row_bytes]);
+                out_off += row_bytes;
+            }
+        }
+        history.truncate(hist_len);
+        history.extend_from_slice(&inputs[cur_split..m]);
+        for k in 0..(m - cur_split) {
+            ple.indices(&history[..pos + 1 + k], history[pos + 1 + k], rows);
+            for &row in rows.iter() {
+                let off = row * row_bytes;
+                dst[out_off..out_off + row_bytes].copy_from_slice(&data[off..off + row_bytes]);
+                out_off += row_bytes;
+            }
+        }
+        history.truncate(hist_len);
+    } else {
+        history.extend_from_slice(&inputs[1..]);
+        for j in pos..pos + m {
+            ple.indices(&history[..j], history[j], rows);
+            for &row in rows.iter() {
+                let off = row * row_bytes;
+                dst[out_off..out_off + row_bytes].copy_from_slice(&data[off..off + row_bytes]);
+                out_off += row_bytes;
+            }
+        }
+        history.truncate(hist_len);
+    }
+    debug_assert_eq!(out_off, dst.len());
+}
+
+const P26D_MAILBOX_BYTES: usize = 16384;
+const P26D_CTRL_OFF: usize = 0;
+const P26D_PROP_OFF: usize = 64;
+const P26D_PLE_READY_WORD: usize = 48; // byte 192
+const P26D_PLE_READY_OFF: usize = P26D_PLE_READY_WORD * 4;
+const P26D_VER_OFF: usize = 256; // word 64
+const P26D_TIMEOUT_OFF: usize = P26D_VER_OFF + 4; // word 65
+const P26D_STAGE_WORD: usize = 80; // byte 320 (20 u32 = 80 B: pos[8], tok[8], lazy[4])
+const P26D_STAGE_OFF: usize = P26D_STAGE_WORD * 4;
+const P26D_PLE_DATA_OFF: usize = 448; // 8 * 1152 = 9216 B -> ends at 9664 < 16384 B
+
+/// Phase 26-D Single-Stream Zero-VRAM Mailbox Runtime: owns only a 16 KiB zero-copy mapped
+/// pinned host mailbox on the existing `hip.stream` (0 extra HIP streams, 0.0 MiB extra GPU VRAM).
+struct P26dRuntime<'a> {
+    hip: &'a QwenHip,
+    mailbox: crate::qwen35::hip_ctx::MappedHostBuf,
+    seq: u32,
+}
+
+impl<'a> P26dRuntime<'a> {
+    fn try_new(hip: &'a QwenHip) -> Option<Self> {
+        let mailbox = hip.alloc_mapped_host(P26D_MAILBOX_BYTES)?;
+        Some(Self { hip, mailbox, seq: 0 })
+    }
+
+    #[inline]
+    fn next_seq(&mut self) -> u32 {
+        self.seq = self.seq.wrapping_add(1);
+        if self.seq == 0 {
+            self.seq = 1;
+            // Reset mailbox completion flags on u32 wraparound (~4B rounds).
+            self.mailbox.host_atomic_u32(16).store(0, std::sync::atomic::Ordering::Release);
+            self.mailbox.host_atomic_u32(P26D_PLE_READY_WORD).store(0, std::sync::atomic::Ordering::Release);
+            self.mailbox.host_atomic_u32(64).store(0, std::sync::atomic::Ordering::Release);
+        }
+        self.seq
+    }
+
+    #[inline]
+    fn write_ctrl(&self, words: &[u32; 13]) {
+        unsafe {
+            let dst = self.mailbox.host_u32_ptr(0);
+            for (i, &w) in words.iter().enumerate() {
+                std::ptr::write_volatile(dst.add(i), w);
+            }
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[inline]
+    fn write_p31_hints(
+        &self,
+        sag: crate::suffix_cache::SaguaroHint,
+        tts: crate::suffix_cache::TtsHint,
+        flags: u32,
+    ) {
+        let words: [u32; 10] = [
+            sag.len.min(3) as u32,
+            sag.tokens[0],
+            sag.tokens[1],
+            sag.tokens[2],
+            tts.corr_tok,
+            tts.corr_bonus.to_bits(),
+            tts.rej_tok,
+            tts.rej_penalty.to_bits(),
+            flags,
+            sag.match_len as u32,
+        ];
+        unsafe {
+            let dst = self.mailbox.host_u32_ptr(52);
+            for (i, &w) in words.iter().enumerate() {
+                std::ptr::write_volatile(dst.add(i), w);
+            }
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[inline]
+    fn write_stage(&self, pos: usize, ids: &[u32], lazy: [i32; 4]) {
+        unsafe {
+            let dst = self.mailbox.host_u32_ptr(P26D_STAGE_WORD);
+            for (i, &id) in ids.iter().enumerate() {
+                std::ptr::write_volatile(dst.add(i), (pos + i) as u32);
+                std::ptr::write_volatile(dst.add(8 + i), id);
+            }
+            for (i, &v) in lazy.iter().enumerate() {
+                std::ptr::write_volatile(dst.add(16 + i), v as u32);
+            }
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[inline]
+    fn live_ple(&self, gpu: &PleGpu, wait_live: bool) -> batch::LivePle {
+        batch::LivePle {
+            wait_ready: gpu.wait_ready,
+            unpack_coherent: gpu.unpack_coherent,
+            ctrl_seq_dev: self.mailbox.dev_offset(P26D_CTRL_OFF),
+            ple_ready_dev: self.mailbox.dev_offset(P26D_PLE_READY_OFF),
+            timeout_flag_dev: self.mailbox.dev_offset(P26D_TIMEOUT_OFF),
+            host_ple_dev: self.mailbox.dev_offset(P26D_PLE_DATA_OFF),
+            wait_live,
+        }
+    }
+
+    fn wait_prop(&self, seq: u32) -> Result<(usize, [u32; 8], [u32; 15])> {
+        let start = Instant::now();
+        let flag = self.mailbox.host_atomic_u32(16);
+        let mut spins = 0u32;
+        loop {
+            if flag.load(std::sync::atomic::Ordering::Acquire) >= seq {
+                break;
+            }
+            std::hint::spin_loop();
+            spins = spins.wrapping_add(1);
+            if (spins & 0xFFF) == 0 {
+                let elapsed = start.elapsed();
+                if elapsed >= std::time::Duration::from_secs(2) {
+                    let _ = self.hip.sync();
+                    return Err("Phase 26-D propose completion timed out".into());
+                }
+                if elapsed >= std::time::Duration::from_millis(30) {
+                    std::thread::yield_now();
+                }
+            }
+        }
+        unsafe {
+            let base = self.mailbox.host_u32_ptr(16);
+            let cur_split = std::ptr::read_volatile(base.add(1)) as usize;
+            let mut inputs = [0u32; 8];
+            for i in 0..8 {
+                inputs[i] = std::ptr::read_volatile(base.add(2 + i));
+            }
+            let mut raw_out = [0u32; 15];
+            for i in 0..15 {
+                raw_out[i] = std::ptr::read_volatile(base.add(10 + i));
+            }
+            Ok((cur_split, inputs, raw_out))
+        }
+    }
+
+    #[inline]
+    fn publish_ple_ready(&self, seq: u32) {
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        self.mailbox
+            .host_atomic_u32(P26D_PLE_READY_WORD)
+            .store(seq, std::sync::atomic::Ordering::Release);
+    }
+
+    fn wait_ver(&self, seq: u32, m: usize, vocab: usize) -> Result<[u32; 8]> {
+        let start = Instant::now();
+        let flag = self.mailbox.host_atomic_u32(64);
+        let mut spins = 0u32;
+        loop {
+            if flag.load(std::sync::atomic::Ordering::Acquire) >= seq {
+                break;
+            }
+            std::hint::spin_loop();
+            spins = spins.wrapping_add(1);
+            if (spins & 0xFFF) == 0 {
+                let elapsed = start.elapsed();
+                if elapsed >= std::time::Duration::from_secs(2) {
+                    self.hip.sync()?;
+                    if flag.load(std::sync::atomic::Ordering::Acquire) < seq {
+                        return Err("Phase 26-D verify completion timed out".into());
+                    }
+                    break;
+                }
+                if elapsed >= std::time::Duration::from_millis(30) {
+                    std::thread::yield_now();
+                }
+            }
+        }
+        unsafe {
+            let base = self.mailbox.host_u32_ptr(64);
+            let timed_out = std::ptr::read_volatile(base.add(1));
+            if timed_out != 0 {
+                let _ = self.hip.sync();
+                return Err("Phase 26-D live PLE GPU wait timed out".into());
+            }
+            let mut ids = [0u32; 8];
+            for i in 0..m {
+                let v = std::ptr::read_volatile(base.add(2 + i));
+                if v as usize >= vocab {
+                    return Err(format!("invalid Phase 26-D GPU argmax {v}").into());
+                }
+                ids[i] = v;
+            }
+            Ok(ids)
+        }
+    }
+}
+
 fn pick_token(
     o:&Ops<'_>, av:&ArenaViews, logits:&DeviceBuffer, vocab:usize, pos:usize,
     gpu_greedy:bool, local_top:bool, verify:Option<&batch::Batch<'_>>,
@@ -417,7 +663,15 @@ impl Ops<'_>{
     Ok(())
  }
  fn dense(&self,w:Matrix,input:Ptr,out:Ptr)->Result<()>{
-    go!(self,"dense_proj",grid(w.n,16),128,0;w.w,w.fmt,input,out,w.k,w.n,0,0);
+    if w.fmt==13 && self.funcs.contains_key("q4_b32_q5k_wave1") {
+        go!(self,"q4_b32_q5k_wave1",(grid(w.n,4).0,1,1),128,0;w.w,input,out,w.k,w.n);
+    }else if w.fmt==12 && self.funcs.contains_key("q4_b32_q4k_wave1") {
+        go!(self,"q4_b32_q4k_wave1",(grid(w.n,4).0,1,1),128,0;w.w,input,out,w.k,w.n);
+    }else if w.fmt==8 && self.funcs.contains_key("q4_b32_q8_wave1") {
+        go!(self,"q4_b32_q8_wave1",(grid(w.n,4).0,1,1),128,0;w.w,input,out,w.k,w.n,w.k/32,w.n);
+    }else{
+        go!(self,"dense_proj",grid(w.n,16),128,0;w.w,w.fmt,input,out,w.k,w.n,0,0);
+    }
     Ok(())
  }
  fn pair(&self,a:Matrix,b:Matrix,u:Ptr,v:Ptr)->Result<()>{
@@ -448,23 +702,46 @@ impl Ops<'_>{
             go!(self,"hc_norm_pack",grid(x.h,1),x.d/4,x.d*4;state,h.norm,self.normed,self.packed,x.d,x.eps.to_bits());
         }
         if let Some(partials)=hc_scratch {
-            go!(self,"q4_bw_hc_down_split4",(h.down.n as u32,4,1),64,0;h.down.w,self.packed,partials,x.hidden,h.down.n);
-            go!(self,"q4_bw_hc_down_reduce",(h.down.n as u32,1,1),32,0;partials,self.low,h.down.n,x.r,x.h);
+            if self.funcs.contains_key("q4_b32_hc_down_split4") && self.funcs.contains_key("q4_b32_hc_down_reduce") {
+                go!(self,"q4_b32_hc_down_split4",(h.down.n as u32,4,1),32,0;h.down.w,self.packed,partials,x.hidden,h.down.n);
+                go!(self,"q4_b32_hc_down_reduce",(grid(h.down.n,32).0,1,1),32,0;partials,self.low,h.down.n,x.r,x.h);
+            }else{
+                go!(self,"q4_bw_hc_down_split4",(h.down.n as u32,4,1),64,0;h.down.w,self.packed,partials,x.hidden,h.down.n);
+                go!(self,"q4_bw_hc_down_reduce",(h.down.n as u32,1,1),32,0;partials,self.low,h.down.n,x.r,x.h);
+            }
+        }else if self.funcs.contains_key("q4_b32_hc_down_m1") {
+            go!(self,"q4_b32_hc_down_m1",(h.down.n as u32,1,1),256,0;h.down.w,self.packed,self.low,x.hidden,x.r,x.h);
+        }else if self.funcs.contains_key("q4_b32_hc_down_any") {
+            go!(self,"q4_b32_hc_down_any",(h.down.n as u32,1,1),128,0;h.down.w,self.packed,self.low,x.hidden,x.r,x.h,1i32);
         }else{
             go!(self,"hc_down_act",grid(h.down.n,1),256,0;h.down.w,self.packed,self.low,x.hidden,x.r,x.h);
         }
-        if x.r==256 && x.h==4 && h.up.fmt==14 && std::env::var("QWEN4_HC_UP_FUSED").as_deref()!=Ok("0")
-            && self.funcs.contains_key("q4_bw_hc_up_mix_q6_m1") {
-            go!(self,"q4_bw_hc_up_mix_q6_m1",((x.d/32) as u32,1,1),256,0;h.up.w,self.low,self.normed,self.mixed,self.packed,x.d);
-            return Ok(())
+        if x.r==256 && x.h==4 && std::env::var("QWEN4_HC_UP_FUSED").as_deref()!=Ok("0") {
+            if h.up.fmt==14 && self.funcs.contains_key("q4_b32_hc_up_mix_q6_wide") {
+                go!(self,"q4_b32_hc_up_mix_q6_wide",((x.d/32) as u32,1,1),256,0;h.up.w,self.low,self.normed,self.mixed,self.packed,x.d);
+                return Ok(())
+            }
+            if h.up.fmt==8 && self.funcs.contains_key("q4_b32_hc_up_mix_q8_wide") {
+                go!(self,"q4_b32_hc_up_mix_q8_wide",((x.d/32) as u32,1,1),256,0;h.up.w,self.low,self.normed,self.mixed,self.packed,x.d);
+                return Ok(())
+            }
+            if h.up.fmt==14 && !self.funcs.contains_key("q4_b32_q6_wave1")
+                && self.funcs.contains_key("q4_bw_hc_up_mix_q6_m1") {
+                go!(self,"q4_bw_hc_up_mix_q6_m1",((x.d/32) as u32,1,1),256,0;h.up.w,self.low,self.normed,self.mixed,self.packed,x.d);
+                return Ok(())
+            }
         }
         self.pack(self.low,x.r)?;
         if h.up.fmt==14 {
-            if self.funcs.contains_key("q4_bw_q6_wave1") {
+            if self.funcs.contains_key("q4_b32_q6_wave1") {
+                go!(self,"q4_b32_q6_wave1",(grid(x.hidden,8).0,1,1),64,0;h.up.w,self.packed,self.gates,x.r,x.hidden);
+            }else if self.funcs.contains_key("q4_bw_q6_wave1") {
                 go!(self,"q4_bw_q6_wave1",(grid(x.hidden,4).0,1,1),128,0;h.up.w,self.packed,self.gates,x.r,x.hidden);
             }else{
                 self.dense(h.up,self.packed,self.gates)?;
             }
+        }else if self.funcs.contains_key("q4_b32_q8_wave1") {
+            go!(self,"q4_b32_q8_wave1",(grid(x.hidden,4).0,1,1),128,0;h.up.w,self.packed,self.gates,x.r,x.hidden,x.r/32,x.hidden);
         }else{
             go!(self,"hc_up_wave",grid(x.hidden,4),128,0;h.up.w,self.packed,self.gates,x.r);
         }
@@ -474,10 +751,20 @@ impl Ops<'_>{
     if let Some(branch)=residual{self.add(state,branch)?;}
     self.norm(state,h.norm,self.normed)?;
     self.pack(self.normed,x.hidden)?;
-    self.dense(h.down,self.packed,self.low)?;
-    go!(self,"hc_low",grid(h.down.n,256),256,0;self.low,x.r,x.h);
+    if (h.down.n==x.r+x.h || h.down.n==x.r) && h.down.fmt==8 && x.hidden==8192 && self.funcs.contains_key("q4_b32_hc_down_m1") {
+        go!(self,"q4_b32_hc_down_m1",(h.down.n as u32,1,1),256,0;h.down.w,self.packed,self.low,x.hidden,x.r,x.h);
+    }else if h.down.n==x.r+x.h && h.down.fmt==8 && x.hidden==8192 && self.funcs.contains_key("q4_b32_hc_down_any") {
+        go!(self,"q4_b32_hc_down_any",(h.down.n as u32,1,1),128,0;h.down.w,self.packed,self.low,x.hidden,x.r,x.h,1i32);
+    }else{
+        self.dense(h.down,self.packed,self.low)?;
+        go!(self,"hc_low",grid(h.down.n,256),256,0;self.low,x.r,x.h);
+    }
     self.pack(self.low,x.r)?;
-    self.dense(h.up,self.packed,self.gates)?;
+    if h.up.fmt==14 && self.funcs.contains_key("q4_b32_q6_wave1") {
+        go!(self,"q4_b32_q6_wave1",(grid(h.up.n,8).0,1,1),64,0;h.up.w,self.packed,self.gates,h.up.k,h.up.n);
+    }else{
+        self.dense(h.up,self.packed,self.gates)?;
+    }
     // A head has no per-stream injection rows.
     let mix=if h.down.n==x.r {"hc_head_mix"}else{"hc_mix"};
     go!(self,mix,grid(x.d,256),256,0;self.normed,self.gates,self.mixed,x.d,x.h);
@@ -491,7 +778,10 @@ impl Ops<'_>{
  fn routed(&self,w:Matrix,ids:Ptr,down:bool,out:Ptr)->Result<()>{
     let top=self.x.top;
     let gx=grid(w.n,4).0;
-    if w.fmt==18 {
+    if down && w.fmt==12 && self.funcs.contains_key("q4_b32_moe_down_q4k") {
+        go!(self,"q4_b32_moe_down_q4k",(grid(w.n,16).0,1,top as u32),128,0;
+            w.w,self.packed,out,w.k,w.n,ids,w.stride,top);
+    }else if w.fmt==18 {
         go!(self,"iq3_mmvq",(gx,top as u32,1),128,0;w.w,self.packed,out,w.k,w.n,ids,w.experts);
     }else{
         go!(self,"routed_projection",(gx,1,top as u32),128,0;w.w,w.fmt,self.packed,out,w.k,w.n,ids,down,w.stride);
@@ -586,13 +876,23 @@ impl Ops<'_>{
                 if bw&BW_DENSE!=0 && w.fmt==14 {
                     go!(self,"q4_bw_q6_wave1",(grid(w.n,4).0,1,1),128,0;w.w,packed,qz,w.k,w.n);
                 }else if bw&BW_DENSE!=0 && w.fmt==13 {
-                    go!(self,"q4_bw_q5k_wave1",(grid(w.n,4).0,1,1),128,0;w.w,packed,qz,w.k,w.n);
+                    if self.funcs.contains_key("q4_b32_q5k_wave1") {
+                        go!(self,"q4_b32_q5k_wave1",(grid(w.n,4).0,1,1),128,0;w.w,packed,qz,w.k,w.n);
+                    }else{
+                        go!(self,"q4_bw_q5k_wave1",(grid(w.n,4).0,1,1),128,0;w.w,packed,qz,w.k,w.n);
+                    }
                 }else if bw&BW_DENSE!=0 && w.fmt==8 {
-                    go!(self,"q4_bw_q8_wave1",(grid(w.n,4).0,1,1),128,0;w.w,packed,qz,w.k,w.n,w.k/32,w.n);
+                    if self.funcs.contains_key("q4_b32_q8_wave1") {
+                        go!(self,"q4_b32_q8_wave1",(grid(w.n,4).0,1,1),128,0;w.w,packed,qz,w.k,w.n,w.k/32,w.n);
+                    }else{
+                        go!(self,"q4_bw_q8_wave1",(grid(w.n,4).0,1,1),128,0;w.w,packed,qz,w.k,w.n,w.k/32,w.n);
+                    }
                 }else{
                     self.dense(*w,packed,qz)?;
                 }
-                if scalar&1!=0 && ba.fmt==8 {
+                if scalar&1!=0 && ba.fmt==8 && self.funcs.contains_key("q4_b32_decode_ba") {
+                    go!(self,"q4_b32_decode_ba",grid(ba.n,16),128,0;ba.w,packed,k,*a,*bias,ba.k,x.vh);
+                }else if scalar&1!=0 && ba.fmt==8 && !self.funcs.contains_key("q4_b32_q8_wave1") {
                     go!(self,"q4_decode_ba",grid(ba.n,16),128,0;ba.w,packed,k,*a,*bias,ba.k,x.vh);
                 }else{
                     self.dense(*ba,packed,k)?;
@@ -606,7 +906,11 @@ impl Ops<'_>{
                 mark!("delta_state");
                 dump!(format!("raw-{idx}"),qn,x.vh*x.vd);
                 if bw&BW_DENSE!=0 && out.fmt==8 {
-                    go!(self,"q4_bw_q8_wave1",(grid(out.n,4).0,1,1),128,0;out.w,packed,branch,out.k,out.n,out.k/32,out.n);
+                    if self.funcs.contains_key("q4_b32_q8_wave1") {
+                        go!(self,"q4_b32_q8_wave1",(grid(out.n,4).0,1,1),128,0;out.w,packed,branch,out.k,out.n,out.k/32,out.n);
+                    }else{
+                        go!(self,"q4_bw_q8_wave1",(grid(out.n,4).0,1,1),128,0;out.w,packed,branch,out.k,out.n,out.k/32,out.n);
+                    }
                 }else{
                     self.dense(*out,packed,branch)?;
                 }
@@ -619,13 +923,21 @@ impl Ops<'_>{
                     mark!("indexer");
                 }
                 if bw&BW_DENSE!=0 && q.fmt==8 {
-                    go!(self,"q4_bw_q8_wave1",(grid(q.n,4).0,1,1),128,0;q.w,packed,qz,q.k,q.n,q.k/32,q.n);
+                    if self.funcs.contains_key("q4_b32_q8_wave1") {
+                        go!(self,"q4_b32_q8_wave1",(grid(q.n,4).0,1,1),128,0;q.w,packed,qz,q.k,q.n,q.k/32,q.n);
+                    }else{
+                        go!(self,"q4_bw_q8_wave1",(grid(q.n,4).0,1,1),128,0;q.w,packed,qz,q.k,q.n,q.k/32,q.n);
+                    }
                 }else{
                     self.dense(*q,packed,qz)?;
                 }
                 if bw&BW_SMALL!=0 && wk.fmt==8 && wv.fmt==8 && wk.k==wv.k && wk.n==wv.n {
-                    go!(self,"q4_bw_q8_pair_cta256",(wk.n as u32,2,1),256,0;wk.w,wv.w,packed,k,v,wk.k,wk.n,wk.n,0);
-                }else if scalar&2!=0 && wk.fmt==8 && wv.fmt==8 {
+                    if self.funcs.contains_key("q4_b32_q8_pair_cta256") {
+                        go!(self,"q4_b32_q8_pair_cta256",(wk.n as u32,2,1),256,0;wk.w,wv.w,packed,k,v,wk.k,wk.n,wk.n,0);
+                    }else{
+                        go!(self,"q4_bw_q8_pair_cta256",(wk.n as u32,2,1),256,0;wk.w,wv.w,packed,k,v,wk.k,wk.n,wk.n,0);
+                    }
+                }else if scalar&2!=0 && wk.fmt==8 && wv.fmt==8 && !self.funcs.contains_key("q4_b32_q8_wave1") {
                     self.pair(*wk,*wv,k,v)?;
                 }else{
                     self.dense(*wk,packed,k)?;
@@ -641,10 +953,10 @@ impl Ops<'_>{
                 mark!("gqa_qkv");
                 dump!(format!("Qcur-{idx}"),qn,x.hd*x.heads);
                 let scale=(x.hd as f32).sqrt().recip().to_bits();
-                if let Some(buf)=s.attention.filter(|_|pos>=SPLIT_AFTER){
+                if let Some(buf)=s.attention.filter(|_|self.compact_sparse || pos>=SPLIT_AFTER){
                     let heads=x.heads as u32;
-                    if self.compact_sparse && step.is_none() {
-                        let parts=(pos+1).min(2051).div_ceil(4).min(128) as u32;
+                    if self.compact_sparse {
+                        let parts=if step.is_some(){128u32}else{(pos+1).min(2051).div_ceil(4).min(128) as u32};
                         go!(self,"qsa_gqa_scores_compact",(parts,heads/4,1),128,0;
                             qn,kc.ptr(),pos_ptr,buf.ptr(),ids,x.kv,x.hd,scale);
                         go!(self,"qsa_gqa_probs_compact",(heads,1,1),256,0;
@@ -668,7 +980,11 @@ impl Ops<'_>{
                 }
                 mark!("attention");
                 if bw&BW_DENSE!=0 && out.fmt==8 {
-                    go!(self,"q4_bw_q8_wave1",(grid(out.n,4).0,1,1),128,0;out.w,packed,branch,out.k,out.n,out.k/32,out.n);
+                    if self.funcs.contains_key("q4_b32_q8_wave1") {
+                        go!(self,"q4_b32_q8_wave1",(grid(out.n,4).0,1,1),128,0;out.w,packed,branch,out.k,out.n,out.k/32,out.n);
+                    }else{
+                        go!(self,"q4_bw_q8_wave1",(grid(out.n,4).0,1,1),128,0;out.w,packed,branch,out.k,out.n,out.k/32,out.n);
+                    }
                 }else{
                     self.dense(*out,packed,branch)?;
                 }
@@ -678,14 +994,16 @@ impl Ops<'_>{
         }
         if !fuse {self.add(state,branch)?;}
         self.hc_after(state,&l.ffn,fuse.then_some(branch),(bw&BW_HC!=0).then_some(scores))?;
-        let route=fuse && moe_wave && scalar&2!=0 && bw&BW_SMALL==0 && (l.sg.fmt,l.su.fmt)==(8,8);
+        let route_b32 = self.funcs.contains_key("q4_b32_route_shared");
+        let route=fuse && moe_wave && scalar&2!=0 && bw&BW_SMALL==0 && (l.sg.fmt,l.su.fmt)==(8,8) && (route_b32 || !self.funcs.contains_key("q4_b32_q8_wave1"));
         mark!("hc_ffn");
         dump!(format!("moe_input-{idx}"),mixed,d);
         dump!(format!("hc_combine-{idx}"),state,h);
         if moe_wave {
             go!(self,"q4_router_rows",grid(x.ne+1,1),256,0;l.router,l.shared_router,mixed,scores,d,x.ne);
             if route {
-                go!(self,"q4_route_shared",grid(1+2*x.ff/16,1),128,0;scores,ids,weights,x.ne,x.top,l.sg.w,l.su.w,packed,gate,up,d,x.ff);
+                let rk = if route_b32 { "q4_b32_route_shared" } else { "q4_route_shared" };
+                go!(self,rk,grid(1+2*x.ff/16,1),128,0;scores,ids,weights,x.ne,x.top,l.sg.w,l.su.w,packed,gate,up,d,x.ff);
             }else{
                 go!(self,"q4_router_select",grid(1,1),32,0;scores,ids,weights,x.ne,x.top);
             }
@@ -698,7 +1016,10 @@ impl Ops<'_>{
         dump!(format!("weights-{idx}"),weights,x.top+1);
         dump!(format!("ids-{idx}"),ids,x.top);
         dump!(format!("ffn_moe_logits-{idx}"),scores,x.ne);
-        if bw&BW_MOE!=0 && l.gate.fmt==l.up.fmt && matches!(l.gate.fmt,18|21|23) && l.gate.stride==l.up.stride {
+        if l.gate.fmt==23 && l.up.fmt==23 && l.gate.stride==l.up.stride && self.funcs.contains_key("q4_b32_moe_gu_iq4xs") {
+            go!(self,"q4_b32_moe_gu_iq4xs",(grid(x.ff,4).0,1,x.top as u32),128,0;
+                l.gate.w,l.up.w,packed,gate,up,d,x.ff,ids,l.gate.stride,x.top);
+        }else if bw&BW_MOE!=0 && l.gate.fmt==l.up.fmt && matches!(l.gate.fmt,18|21|23) && l.gate.stride==l.up.stride {
             go!(self,"q4_bw_moe_gu_fused",(grid(x.ff,4).0,1,x.top as u32),128,0;
                 l.gate.w,l.up.w,l.gate.fmt,packed,gate,up,d,x.ff,ids,l.gate.stride,x.top);
         }else if bw&BW_MOE!=0 && l.gate.fmt==l.up.fmt && matches!(l.gate.fmt,12|13) && l.gate.stride==l.up.stride {
@@ -711,8 +1032,12 @@ impl Ops<'_>{
         if !route {
             let off=x.top*x.ff*4;
             if bw&BW_SMALL!=0 && l.sg.fmt==8 && l.su.fmt==8 {
-                go!(self,"q4_bw_q8_pair_cta256",(x.ff as u32,2,1),256,0;l.sg.w,l.su.w,packed,gate,up,d,x.ff,(x.top+1)*x.ff,x.top*x.ff);
-            }else if scalar&2!=0 && l.sg.fmt==8 && l.su.fmt==8 {
+                if self.funcs.contains_key("q4_b32_q8_pair_cta256") {
+                    go!(self,"q4_b32_q8_pair_cta256",(x.ff as u32,2,1),256,0;l.sg.w,l.su.w,packed,gate,up,d,x.ff,(x.top+1)*x.ff,x.top*x.ff);
+                }else{
+                    go!(self,"q4_bw_q8_pair_cta256",(x.ff as u32,2,1),256,0;l.sg.w,l.su.w,packed,gate,up,d,x.ff,(x.top+1)*x.ff,x.top*x.ff);
+                }
+            }else if scalar&2!=0 && l.sg.fmt==8 && l.su.fmt==8 && !self.funcs.contains_key("q4_b32_q8_wave1") {
                 self.pair(l.sg,l.su,gate.wrapping_byte_add(off),up.wrapping_byte_add(off))?;
             }else{
                 self.dense(l.sg,packed,gate.wrapping_byte_add(off))?;
@@ -734,7 +1059,8 @@ impl Ops<'_>{
             go!(self,"q4_bw_moe_down_sub16",(grid(l.down.n,8).0,1,x.top as u32),128,0;
                 l.down.w,l.down.fmt,packed,down,l.down.k,l.down.n,ids,l.down.stride,x.top);
         }else if bw&BW_MOE!=0 && l.down.fmt==12 {
-            go!(self,"q4_bw_moe_down_q4k",(grid(l.down.n,16).0,1,x.top as u32),128,0;
+            let kname = if self.funcs.contains_key("q4_b32_moe_down_q4k") { "q4_b32_moe_down_q4k" } else { "q4_bw_moe_down_q4k" };
+            go!(self,kname,(grid(l.down.n,16).0,1,x.top as u32),128,0;
                 l.down.w,packed,down,l.down.k,l.down.n,ids,l.down.stride,x.top);
         }else if bw&BW_MOE!=0 && l.down.fmt==13 {
             go!(self,"q4_bw_moe_down_q5k",(grid(l.down.n,16).0,1,x.top as u32),128,0;
@@ -748,7 +1074,11 @@ impl Ops<'_>{
         let sd_in=packed.wrapping_byte_add(x.top*l.sd.k/32*40);
         let sd_out=down.wrapping_byte_add(x.top*l.sd.n*4);
         if bw&BW_SMALL!=0 && l.sd.fmt==8 {
-            go!(self,"q4_bw_q8_wave1",(grid(l.sd.n,4).0,1,1),128,0;l.sd.w,sd_in,sd_out,l.sd.k,l.sd.n,l.sd.k/32,l.sd.n);
+            if self.funcs.contains_key("q4_b32_q8_wave1") {
+                go!(self,"q4_b32_q8_wave1",(grid(l.sd.n,4).0,1,1),128,0;l.sd.w,sd_in,sd_out,l.sd.k,l.sd.n,l.sd.k/32,l.sd.n);
+            }else{
+                go!(self,"q4_bw_q8_wave1",(grid(l.sd.n,4).0,1,1),128,0;l.sd.w,sd_in,sd_out,l.sd.k,l.sd.n,l.sd.k/32,l.sd.n);
+            }
         }else{
             self.dense(l.sd,sd_in,sd_out)?;
         }
@@ -777,8 +1107,13 @@ impl Ops<'_>{
             go!(self,"q4_bw_q6_wave1",(grid(s.output.n,4).0,1,1),128,0;
                 s.output.w,packed,s.logits.ptr(),s.output.k,s.output.n);
         }else if bw&BW_DENSE!=0 && s.output.fmt==8 {
-            go!(self,"q4_bw_q8_wave1",(grid(s.output.n,4).0,1,1),128,0;
-                s.output.w,packed,s.logits.ptr(),s.output.k,s.output.n,s.output.k/32,s.output.n);
+            if self.funcs.contains_key("q4_b32_q8_wave1") {
+                go!(self,"q4_b32_q8_wave1",(grid(s.output.n,4).0,1,1),128,0;
+                    s.output.w,packed,s.logits.ptr(),s.output.k,s.output.n,s.output.k/32,s.output.n);
+            }else{
+                go!(self,"q4_bw_q8_wave1",(grid(s.output.n,4).0,1,1),128,0;
+                    s.output.w,packed,s.logits.ptr(),s.output.k,s.output.n,s.output.k/32,s.output.n);
+            }
         }else{
             self.dense(s.output,packed,s.logits.ptr())?;
         }
@@ -967,6 +1302,24 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
             }
         }
     }
+    let b32_exact = match std::env::var("QWEN4_B32_EXACT").ok().as_deref() {
+        Some("0") => false,
+        Some("1") => true,
+        _ => cfg.xtx,
+    };
+    if b32_exact {
+        for name in [
+            "q4_b32_q5k_wave1","q4_b32_q4k_wave1","q4_b32_moe_down_q4k","q4_b32_moe_down_q5k",
+            "q4_b32_q8_wave1","q4_b32_q8_pair_cta256",
+            "q4_b32_hc_down_split4","q4_b32_hc_down_reduce","q4_b32_hc_down_m1","q4_b32_hc_down_any",
+            "q4_b32_q6_wave1","q4_b32_hc_up_mix_q6_wide","q4_b32_hc_up_mix_q8_wide",
+            "q4_b32_moe_gu_iq4xs","q4_b32_decode_ba","q4_b32_route_shared",
+        ] {
+            if let Ok(f) = module.func(&CString::new(name)?) {
+                funcs.insert(name, f);
+            }
+        }
+    }
     let compact_sparse=match std::env::var("QWEN4_SPARSE_COMPACT").ok().as_deref() {
         Some("0") => false,
         Some("1") => true,
@@ -1072,7 +1425,7 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
     // buffer across all attention layers and positions on this stream.
 
     let parallel=cfg.parallel;
-    let attention=if parallel && max_pos>SPLIT_AFTER {
+    let attention=if parallel && (compact_sparse || max_pos>SPLIT_AFTER) {
         Some(hip.alloc(x.heads*(if compact_sparse{2056}else{x.limit})*4)?)
     }else{None};
     let (coarse,detail,profile)=(cfg.coarse,cfg.detail,cfg.profile);
@@ -1149,8 +1502,9 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
     let fast_wmma_tag = std::env::var("QWEN4_PREFILL_FAST_WMMA").as_deref() == Ok("1");
     let disk_cache = if cfg.prefix_cache && !kv_regions.is_empty() {
         let mode_tag = format!(
-            "fast={}|mtp={}|df={}|kv={}|snap={}",
+            "fast={}|b32={}|mtp={}|df={}|kv={}|snap={}",
             fast_wmma_tag,
+            b32_exact,
             use_mtp,
             dflash_path.is_some(),
             kv_regions.len(),
@@ -1161,22 +1515,36 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
     } else {
         None
     };
-    let mut prefix = PrefixPool::from_env_with_disk(cfg.prefix_cache, disk_cache);
+    let batch_width = batch.as_ref().map_or(0, |b| b.width);
+    let mut prefix = PrefixPool::from_env_with_disk(cfg.prefix_cache, disk_cache, batch_width);
+    let mut session_suffix = crate::suffix_cache::CrossTurnSuffixCache::new();
+    let mut session_tts = crate::suffix_cache::OnlineTtsTable::new();
     if cfg.prefix_cache && !kv_regions.is_empty() {
         eprintln!(
-            "Qwen4 prefix pool slots={} ram_budget={} MiB kv_regions={}",
+            "Qwen4 prefix pool slots={} ram_budget={} MiB pinned_budget={} MiB radix_stride={} kv_regions={}",
             prefix.max_slots(),
             prefix.ram_budget_mib(),
+            prefix.pinned_budget_mib(),
+            prefix.radix_stride(),
             kv_regions.len()
         );
     }
     let mut valid=0usize;
     let (verify_fast,calibrated)=(cfg.verify_fast,cfg.calibrated);
     let adaptive=cfg.adaptive_requested && width>=192 && batch.is_some();
+    let e7_eligible = b32_exact && hip.api.verified_xtx && decode_bw & BW_DENSE != 0
+        && dflash_draft.as_ref().is_some_and(|df| df.is_e7_draft()) && layers.len()==40
+        && layers.iter().all(|l| (l.gate.fmt,l.up.fmt,l.down.fmt)==(23,23,12))
+        && std::env::var("QWEN4_PREFILL_FAST_WMMA").as_deref()!=Ok("1")
+        && std::env::var("QWEN4_PHASE20").as_deref()!=Ok("0");
+    let e7 = e7_enabled(e7_eligible, crate::autoconfig::autoconfig_enabled(),
+        std::env::var("QWEN4_E7").ok().as_deref());
     let verify=if let Some(df)=&mut dflash_draft{
         eprintln!("Qwen4 DFlash2 verifier width={} verify_fast={verify_fast}",df.block);
         let mut b=batch::Batch::verifier(&hip,&x,df.block,stride,&layers,&pl,
             verify_fast,decode_bw,batch.as_ref())?;
+        if e7_eligible { eprintln!("Qwen4 DFlash2 E7={e7}"); }
+        if e7 { b.configure_e7()?; }
         if vision_encoder.is_some() {
             b.enable_vision_funcs(o.funcs["hc_embed_f32"], o.funcs["qwen_gqa_qknorm_mrope_kv"]);
         }
@@ -1205,6 +1573,14 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
     crate::startup::set("mtp_load_ms",load_ms);
     crate::startup::set("mtp",use_mtp);
     let mut graphs=decode_graph::Graphs::new(&hip);
+    let mut p26d_rt = if dflash_draft.as_ref().is_some_and(|df| df.supports_p26d())
+        && verify.as_ref().is_some_and(|v| v.gdn_lazy())
+        && phase26d_flag(&hip, "QWEN4_P26D_OVERLAP")
+    {
+        P26dRuntime::try_new(&hip)
+    } else {
+        None
+    };
     let mut calls=0usize;
     let mut encode_fn = |rgb: &crate::vision::image::RgbImage| -> Result<crate::vision::qwen3vl::EncodedImage> {
         let vis = vision_encoder.as_ref().ok_or("Qwen4 vision mmproj not loaded")?;
@@ -1251,20 +1627,78 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
     let use_prompt_lookup=std::env::var("QWEN4_PROMPT_LOOKUP").as_deref()!=Ok("0");
     let mut pl_cooldown=0usize;
     let (mut df_rounds,mut df_accepts,mut df_proposals,mut df_restores,mut df_pl_hits)=(0usize,0usize,0usize,0usize,0usize);
+    let (mut df_sam_hits,mut df_tree_rounds,mut df_branch_b_wins,mut df_conf_shifts,mut df_p26d_rounds)=(0usize,0usize,0usize,0usize,0usize);
     let (mut df_draft_ms,mut df_verify_ms,mut df_inject_ms)=(0.,0.,0.);
+    let mut df_inject_pending: Option<usize> = None;
     let df_adaptive = std::env::var("QWEN4_DFLASH_ADAPTIVE").as_deref() != Ok("0");
     let df_cost_width = std::env::var("QWEN4_DFLASH_COST_WIDTH").as_deref() == Ok("1");
     let df_use_pl = std::env::var("QWEN4_DFLASH_PL").as_deref() == Ok("1");
     let df_trace = std::env::var("QWEN4_DFLASH_TRACE").as_deref() == Ok("1");
     let df_policy = DflashPolicy::from_env();
-    let df_spec_sample = spec_sample && std::env::var("QWEN4_DFLASH_SAMPLE").as_deref() != Ok("0");
+    let df_coupled_sample = !is_mm
+        && !sampler.greedy()
+        && sampler.qwen_gpu()
+        && decode_bw & BW_DENSE != 0
+        && output.fmt == 14
+        && o.funcs.contains_key("d2_gpu_sample_pass1")
+        && o.funcs.contains_key("qwen_full_pass1")
+        && std::env::var("QWEN4_DFLASH_SAMPLE").as_deref() != Ok("0")
+        && phase24_flag(&hip, "QWEN4_COUPLED_SAMPLE");
+    let df_spec_sample = (spec_sample && std::env::var("QWEN4_DFLASH_SAMPLE").as_deref() != Ok("0")) || df_coupled_sample;
     let df_max_override: Option<usize> = std::env::var("QWEN4_DFLASH_VERIFY_MAX").ok().and_then(|s| s.parse().ok());
+    let p26b_sam = !is_mm && !df_spec_sample && dflash_draft.is_some()
+        && std::env::var("QWEN4_P26B_SAM").as_deref() == Ok("1")
+        && phase26b_flag(&hip, "QWEN4_P26B_SAM");
+    let p29b_suffix = !is_mm && !df_spec_sample && dflash_draft.is_some()
+        && std::env::var("QWEN4_PHASE29").as_deref() != Ok("0")
+        && std::env::var("QWEN4_P29B_SUFFIX").as_deref() != Ok("0");
+    let p29b_suffix_min: usize = std::env::var("QWEN4_P29B_SUFFIX_MIN")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(10)
+        .max(4);
+    let p31_env = std::env::var("QWEN4_PHASE31").ok();
+    let p31_avail = !is_mm && !df_spec_sample && dflash_draft.is_some()
+        && p31_env.as_deref() != Some("0");
+    let p31_default = p31_env.as_deref() == Some("1");
+    let p31_tts = p31_avail && match std::env::var("QWEN4_P31_TTS").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => p31_default,
+    };
+    let p31_saguaro = p31_avail && match std::env::var("QWEN4_P31_SAGUARO").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => p31_default,
+    };
+    if p29b_suffix || p31_saguaro {
+        session_suffix.push_boundary();
+        session_suffix.push_slice(&history[..n]);
+    }
+    let mut suffix_guard = crate::suffix_cache::SuffixGuard::new();
+    let p26b_conf_width = !is_mm && !df_spec_sample && df_adaptive && df_max_override.is_none()
+        && dflash_draft.is_some() && phase26b_flag(&hip, "QWEN4_P26B_CONF_WIDTH");
+    let e7_propose = p26b_conf_width && e7
+        && std::env::var("QWEN4_E7_PROPOSE").as_deref()!=Ok("0");
+    let p26b_tree = !is_mm && !df_spec_sample && dflash_draft.is_some()
+        && verify.as_ref().is_some_and(|v| v.gdn_lazy())
+        && phase26b_flag(&hip, "QWEN4_P26B_TREE");
+    let p26b_sam_bypass_min: usize = std::env::var("QWEN4_P26B_SAM_BYPASS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(12);
+    let p26b_tree_margin: f64 = std::env::var("QWEN4_P26B_TREE_MARGIN")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.015);
+    let mut df_sam = p26b_sam.then(|| mtp::SuffixAutomaton::with_capacity(n + count));
     let (mut df_ewma_hits, mut df_ewma_trials) = (0.0f64, 0.0f64);
     let mut df_last_keep = 0usize;
     let mut df_last_m = 0usize;
     let mut df_full_streak = 0usize;
     let mut df_cost_ms = DFLASH_COST_PRIOR_MS;
     let mut df_cost_seen = [false; 4];
+    let (mut df_conf_acc, mut df_conf_pred) = (1.8f64, 2.0f64);
     let mut df_w_counts = [0usize; 4];
     let (mut df_w4_rounds, mut df_w8_rounds) = (0usize, 0usize);
     let mut df_mm_fallback = false;
@@ -1320,6 +1754,17 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
         (None, None, None, std::collections::HashMap::new())
     };
     if let Some(b)=batch.as_ref().filter(|_|trace.is_none()) {
+        let radix_stride = prefix.radix_stride();
+        let mut radix_parent = if !is_mm
+            && radix_stride > 0
+            && snapshot.is_some()
+            && !kv_regions.is_empty()
+            && cursor % radix_stride == 0
+        {
+            prefix.radix_resolve_prefix(&history[..cursor])
+        } else {
+            None
+        };
         while cursor+2<=batch_stop {
             let mut end=(cursor+b.width).min(batch_stop);
             if let Some(v) = mm_snap_pos {
@@ -1405,6 +1850,28 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
                         valid=end;
                     }
                 }
+                // Capture fixed-grid Radix checkpoint strictly at full-chunk boundaries so
+                // resumed prefill executes the exact same chunk schedule (0-bit exact).
+                if let Some(parent_id) = radix_parent {
+                    if end - cursor == b.width {
+                        if end % radix_stride == 0 {
+                            let block_start = end - radix_stride;
+                            if let Some(snap) = snapshot.as_ref() {
+                                radix_parent = prefix.capture_radix_block(
+                                    parent_id,
+                                    &history[block_start..end],
+                                    block_start,
+                                    end,
+                                    &hip,
+                                    snap,
+                                    &kv_regions,
+                                )?;
+                            }
+                        }
+                    } else {
+                        radix_parent = None;
+                    }
+                }
             }
             if let Some(ev)=&events{
                 for (label,ms) in ev.totals()?{*sums[0].entry(label).or_default()+=f64::from(ms);}
@@ -1423,6 +1890,14 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
     let mut next=cursor;
     let mut baseline_steps=0;
     let df_mm_ok = std::env::var("QWEN4_DFLASH_MM").as_deref() != Ok("0");
+    let p26d_mode = std::env::var("QWEN4_P26D_MODE").ok();
+    let p26d_mode_str = p26d_mode.as_deref().unwrap_or("auto");
+    let df_verify_graph_env = std::env::var("QWEN4_DFLASH_VERIFY_GRAPH").as_deref() != Ok("0");
+    let df_head_argmax_fused_env = std::env::var("QWEN4_HEAD_ARGMAX_FUSED").as_deref() != Ok("0");
+    let df_hc_add_fuse = phase20_flag(&hip, "QWEN4_P20_HC_ADD_FUSE")
+        && decode_bw & BW_DENSE != 0;
+    let mut df_lazy_pending: Option<(usize, usize, i32, usize)> = None;
+    let mut df_lazy_parity: i32 = 0;
     'decode: for pos in cursor..n+count-1{
         if pos<next{continue}
         if let Some(df)=dflash_draft.as_mut().filter(|_|(!is_mm || (df_mm_ok && !df_mm_fallback)) && (sampler.greedy() || df_spec_sample) && pos>=n && n+count-1-pos>=2) {
@@ -1455,17 +1930,589 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
             let max_rem = if rem >= target_w { target_w } else if rem >= 4 { 4 } else { rem };
             let t_draft = Instant::now();
             let mut inputs = vec![history[pos]];
-            let lookup_slice = if df_use_pl && !df_spec_sample && pl_cooldown==0 && max_rem>=2 {
+            let mut cur_split = 0usize;
+            let mut draft_prop: Option<dflash::DraftProposal> = None;
+            let (sam_len, mut sam_cont) = if let Some(sam) = df_sam.as_mut() {
+                sam.sync_and_query(&history, pos, (rem.min(df.block) - 1).min(7))
+            } else {
+                (0, Vec::new())
+            };
+            let mut sam_bypass = p26b_sam && pl_cooldown == 0 && sam_len >= p26b_sam_bypass_min && !sam_cont.is_empty();
+            let mut p29b_suffix_used = false;
+            if !sam_bypass && p29b_suffix && suffix_guard.ready() && rem >= 4 && pos >= 3 {
+                let max_c = (rem.min(df.block) - 1).min(7);
+                if let Some(m) = session_suffix.query(&history[..pos], history[pos], p29b_suffix_min, 3, max_c) {
+                    sam_cont = m.cont;
+                    sam_bypass = true;
+                    p29b_suffix_used = true;
+                }
+            }
+            let lookup_slice = if !sam_bypass && df_use_pl && !df_spec_sample && pl_cooldown==0 && max_rem>=2 {
                 let want = dflash_pl_want(max_rem);
                 mtp::prompt_lookup(&history, want).filter(|s| s.len() >= 5 || s.len() + 1 >= max_rem)
             } else { None };
-            let lookup_used = lookup_slice.is_some();
-            if let Some(s) = lookup_slice {
+            let lookup_used = sam_bypass || lookup_slice.is_some();
+            let p26d_fused_m = if !lookup_used && p26d_rt.is_some() {
+                match p26d_mode_str {
+                    "split" => 0,
+                    "fused" => select_p26d_width(
+                        df_rounds, df_ewma_hits, df_ewma_trials, df_last_m, df_last_keep,
+                        df_full_streak, pos, rem, df.block, df_max_override, df_adaptive,
+                    ),
+                    _ => {
+                        // Auto (default): use single-stream 1-fused graph when width is explicitly
+                        // locked (override/non-adaptive, +1.5%); otherwise use zero-SDMA split mode
+                        // (without mid-graph ple_wait_ready PCIe stall) to preserve 100% of
+                        // Phase 26-B CONF_WIDTH + 2-branch tree (+1.1–1.5% across all 7 tasks).
+                        if df_max_override.is_some() || !df_adaptive {
+                            select_p26d_width(
+                                df_rounds, df_ewma_hits, df_ewma_trials, df_last_m, df_last_keep,
+                                df_full_streak, pos, rem, df.block, df_max_override, df_adaptive,
+                            )
+                        } else {
+                            0
+                        }
+                    }
+                }
+            } else {
+                0
+            };
+            let p26d_base_ok = !lookup_used
+                && p26d_rt.is_some()
+                && multi_verify_graph
+                && df_verify_graph_env
+                && !is_mm
+                && !df_spec_sample
+                && b.gdn_lazy()
+                && decode_bw & BW_DENSE != 0
+                && output.fmt == 14
+                && output.k == 2048
+                && df_head_argmax_fused_env
+                && count >= 16
+                && !profile
+                && trace.is_none()
+                && audit.is_none();
+            let p26d_fused_ok = p26d_base_ok
+                && matches!(p26d_fused_m, 2 | 3 | 4 | 8)
+                && !(o.compact_sparse && pos + p26d_fused_m >= FIRST_SPARSE);
+            let p26d_split_ok = p26d_base_ok
+                && !p26d_fused_ok
+                && p26d_mode_str != "fused"
+                && !(o.compact_sparse && pos + rem.min(df.block) >= FIRST_SPARSE);
+
+            if p26d_fused_ok {
+                let m = p26d_fused_m;
+                let rt = p26d_rt.as_mut().unwrap();
+                let live_ple = rt.live_ple(&gpu, true);
+                let ctrl_dev = rt.mailbox.dev_offset(P26D_CTRL_OFF);
+                let prop_dev = rt.mailbox.dev_offset(P26D_PROP_OFF);
+                let ver_dev = rt.mailbox.dev_offset(P26D_VER_OFF);
+                let prev_inj_keep = df_inject_pending.take().unwrap_or(0);
+                let len_before = df.len;
+                let len_after = df.len + prev_inj_keep;
+                let (prev_keep, prev_pos, prev_split) =
+                    df_lazy_pending.map_or((0usize, 0usize, 0usize), |(k, p, _, sp)| (k, p, sp));
+                let cur_parity = df_lazy_parity;
+                let tree4_ok = p26b_tree && pos + 4 < FIRST_SPARSE;
+                let tree8_ok = p26b_tree && pos + 8 < FIRST_SPARSE;
+                let tree_flags = u32::from(tree4_ok) | (u32::from(tree8_ok) << 1);
+                let cal = (df_conf_acc / df_conf_pred.max(0.2)).clamp(0.60, 1.15);
+                let p31_sag = if p31_saguaro && pos >= 3 {
+                    session_suffix.query_saguaro_short(&history[..pos], history[pos], 3, 3)
+                } else {
+                    crate::suffix_cache::SaguaroHint::default()
+                };
+                let p31_tts_hint = if p31_tts {
+                    let prev_tok = if pos > 0 { Some(history[pos - 1]) } else { None };
+                    session_tts.query(prev_tok, history[pos])
+                } else {
+                    crate::suffix_cache::TtsHint::default()
+                };
+                let p31_flags = u32::from(p31_tts) | (u32::from(p31_saguaro) << 1);
+                rt.write_p31_hints(p31_sag, p31_tts_hint, p31_flags);
+                let seq = rt.next_seq();
+                rt.write_ctrl(&[
+                    seq,
+                    history[pos],
+                    len_before as u32,
+                    len_after as u32,
+                    pos as u32,
+                    prev_keep as u32,
+                    prev_pos as u32,
+                    cur_parity as u32,
+                    prev_split as u32,
+                    tree_flags,
+                    (cal as f32).to_bits(),
+                    (p26b_tree_margin as f32).to_bits(),
+                    df.mask,
+                ]);
+
+                let active_prop = df.p26d_active_for(m);
+                let sink = df.tap_sink(0, m);
+                graphs.ensure_p26d_fused_graph(6, prev_inj_keep, pos, m, &gpu, |stream, step_dev, features| {
+                    df.record_p26d_inject_propose_on(
+                        &hip, stream, b, embed, embed_fmt, output, prev_inj_keep, active_prop, m,
+                        ctrl_dev, step_dev, prop_dev,
+                    )?;
+                    let lazy_ptr = step_dev.wrapping_byte_add(decode_graph::LAZY_OFFSET);
+                    b.run_lazy_live(
+                        &layers, &pl, embed, embed_fmt, m, features, pos, step_dev, lazy_ptr,
+                        df_hc_add_fuse, Some(&sink), live_ple,
+                    )?;
+                    if !b.dflash_head_hc(&head, av.up, m)? {
+                        let q8_bytes = (d / 32) * 40;
+                        for j in 0..m {
+                            o.hc(b.residual().wrapping_byte_add(j * h * 4), &head)?;
+                            mtp::copy(&hip, av.up.wrapping_byte_add(j * q8_bytes), av.packed, q8_bytes)?;
+                        }
+                    }
+                    if !b.dflash_q6_argmax(output, av.up, m, vocab)? {
+                        return Err("Phase 26-D fused verify requires fused Q6 argmax".into());
+                    }
+                    b.p26d_publish_ids(m, ctrl_dev, ver_dev)?;
+                    Ok(())
+                })?;
+
+                // Single-stream 1-graph launch + immediate kick (0 extra streams, 0.0 MiB extra VRAM).
+                graphs.launch_p26d_fused(6, prev_inj_keep, pos, m)?;
+                hip.stream_query_kick(hip.stream)?;
+                df.len += prev_inj_keep;
+
+                // Wake mid-graph on propose completion, gather PLE directly into mapped host buffer
+                // while GPU executes Layer 0 (~220 us), then publish PLE ready before Layer 1.
+                let (cur_split, raw_inputs, raw_out) = rt.wait_prop(seq)?;
+                let round_draft_ms = t_draft.elapsed().as_secs_f64() * 1000.;
+                df_draft_ms += round_draft_ms;
+                let t_verify = Instant::now();
+                gather_ple_into_slice(
+                    &ple,
+                    t.row_bytes,
+                    data,
+                    &mut history,
+                    pos,
+                    &raw_inputs[..m],
+                    cur_split,
+                    &mut rows,
+                    rt.mailbox.host_bytes_mut(P26D_PLE_DATA_OFF, m * 1152),
+                );
+                rt.publish_ple_ready(seq);
+
+                let active_prop = df.p26d_active_for(m);
+                let prop = df.unpack_proposal_from_raw(active_prop, &raw_out)?;
+                if cur_split > 0 { df_tree_rounds += 1; }
+                if m <= 4 { df_w4_rounds += 1; } else { df_w8_rounds += 1; }
+                if let Some(slot) = dflash_width_slot(m) { df_w_counts[slot] += 1; }
+
+                let ids = rt.wait_ver(seq, m, vocab)?;
+                let (mut out_tokens, mut keep, mut winning_split) =
+                    commit_greedy_tree(&raw_inputs[..m], &ids[..m], cur_split);
+                if p31_tts && keep >= 1 {
+                    let mut prev_t = if pos > 0 { Some(history[pos - 1]) } else { None };
+                    let mut anch = history[pos];
+                    let branch_end = if cur_split > 0 {
+                        if winning_split > 0 { m - winning_split } else { cur_split - 1 }
+                    } else {
+                        m - 1
+                    };
+                    for j in 0..keep {
+                        let target_t = out_tokens[j];
+                        let rej_draft = if j + 1 == keep && j < branch_end {
+                            let slot = if winning_split > 0 {
+                                winning_split + j
+                            } else {
+                                1 + j
+                            };
+                            (slot < m).then_some(raw_inputs[slot])
+                        } else {
+                            None
+                        };
+                        session_tts.observe(prev_t, anch, target_t, rej_draft);
+                        prev_t = Some(anch);
+                        anch = target_t;
+                    }
+                }
+                if let Some(end) = out_tokens[..keep].iter().position(|&v| v as u64 == ple.eos || ends.contains(&(v as usize))) {
+                    keep = end + 1;
+                    out_tokens.truncate(keep);
+                    if keep <= 1 { winning_split = 0; }
+                }
+                if winning_split > 0 && keep >= 2 { df_branch_b_wins += 1; }
+                #[cfg(feature="qwen4-logits-test")]
+                if let Some(file) = output_rows.as_mut() {
+                    use std::io::Write;
+                    hip.sync()?;
+                    for j in 0..keep {
+                        let src_slot = if winning_split > 0 && j > 0 { winning_split + j - 1 } else { j };
+                        hip.copy_d2h_sync(&mut host, b.audit_logits().wrapping_byte_add(src_slot * vocab * 4))?;
+                        file.write_all(&host)?;
+                    }
+                    eprintln!("AUD pos={pos} width={m} keep={keep} graph=true");
+                }
+                df_lazy_pending = Some((keep, pos, cur_parity, winning_split));
+                df_lazy_parity ^= 1;
+                if winning_split > 0 && keep >= 2 {
+                    b.compact_branch_b_kv(&layers, pos, winning_split, keep)?;
+                    df.compact_branch_b_features(&hip, winning_split, keep)?;
+                }
+                df_inject_pending = Some(keep);
+                let round_verify_ms = t_verify.elapsed().as_secs_f64() * 1000.;
+                df_verify_ms += round_verify_ms;
+
+                if pl_cooldown > 0 { pl_cooldown -= 1; }
+                let max_branch_acc = if cur_split > 0 {
+                    if winning_split > 0 { m - winning_split } else { cur_split - 1 }
+                } else {
+                    m - 1
+                };
+                let hits = (keep - 1) as f64;
+                let trials = if keep - 1 < max_branch_acc { keep as f64 } else { max_branch_acc as f64 };
+                df_ewma_hits = df_ewma_hits * df_policy.decay + hits;
+                df_ewma_trials = df_ewma_trials * df_policy.decay + trials;
+                if cur_split == 0 && keep == m { df_full_streak += 1; } else { df_full_streak = 0; }
+                df_last_m = m;
+                df_last_keep = keep;
+                dflash_update_cost(&mut df_cost_ms, &mut df_cost_seen, m, round_draft_ms + round_verify_ms);
+                let (obs_acc, obs_pred) = observe_draft_calibration(&prop, &out_tokens[..keep], cur_split, winning_split);
+                df_conf_acc = df_conf_acc * 0.90 + obs_acc;
+                df_conf_pred = df_conf_pred * 0.90 + obs_pred;
+                if p29b_suffix_used {
+                suffix_guard.observe_suffix(keep, 3, 6);
+            } else {
+                suffix_guard.step_non_suffix();
+            }
+            if df_trace {
+                    eprintln!("DF_RD pos={pos} m={m} split={cur_split} win_split={winning_split} keep={keep} p26d=fused rd_ms={:.2}", round_draft_ms + round_verify_ms);
+                }
+                df_rounds += 1;
+                df_p26d_rounds += 1;
+                df_proposals += m - 1;
+                df_accepts += keep - 1;
+                for &token in &out_tokens[..keep] {
+                    history.push(token);
+                    if !emit(Some(token as usize))? { finish = "cancelled"; break 'decode }
+                    if token as u64 == ple.eos || ends.contains(&(token as usize)) { finish = "eog"; break 'decode }
+                }
+                next = pos + keep;
+                continue;
+            }
+
+            if p26d_split_ok {
+                let rt = p26d_rt.as_mut().unwrap();
+                let live_ple = rt.live_ple(&gpu, false);
+                let ctrl_dev = rt.mailbox.dev_offset(P26D_CTRL_OFF);
+                let prop_dev = rt.mailbox.dev_offset(P26D_PROP_OFF);
+                let ver_dev = rt.mailbox.dev_offset(P26D_VER_OFF);
+                let host_stage_dev = rt.mailbox.dev_offset(P26D_STAGE_OFF);
+                let verify_stage_dev = graphs.ensure_stage_dev()?;
+                let prev_inj_keep = df_inject_pending.take().unwrap_or(0);
+                let len_before = df.len;
+                let len_after = df.len + prev_inj_keep;
+                let (prev_keep, prev_pos, prev_split) =
+                    df_lazy_pending.map_or((0usize, 0usize, 0usize), |(k, p, _, sp)| (k, p, sp));
+                let cur_parity = df_lazy_parity;
+                let p31_tts_hint = if p31_tts {
+                    let prev_tok = if pos > 0 { Some(history[pos - 1]) } else { None };
+                    session_tts.query(prev_tok, history[pos])
+                } else {
+                    crate::suffix_cache::TtsHint::default()
+                };
+                rt.write_p31_hints(
+                    crate::suffix_cache::SaguaroHint::default(),
+                    p31_tts_hint,
+                    u32::from(p31_tts),
+                );
+                let seq = rt.next_seq();
+                rt.write_ctrl(&[
+                    seq,
+                    history[pos],
+                    len_before as u32,
+                    len_after as u32,
+                    pos as u32,
+                    prev_keep as u32,
+                    prev_pos as u32,
+                    cur_parity as u32,
+                    prev_split as u32,
+                    0,
+                    1.0f32.to_bits(),
+                    (p26b_tree_margin as f32).to_bits(),
+                    df.mask,
+                ]);
+                let active_prop = df.launch_p26d_inject_propose(
+                    &hip, b, embed, embed_fmt, output, prev_inj_keep,
+                    e7_proposal_count(e7_propose, df_accepts, df_rounds, max_rem, rem.min(df.block)),
+                    ctrl_dev, verify_stage_dev, prop_dev,
+                )?;
+                hip.stream_query_kick(hip.stream)?;
+                let (_, _, raw_out) = rt.wait_prop(seq)?;
+                let mut prop = df.unpack_proposal_from_raw(active_prop, &raw_out)?;
+                // Phase 31 Saguaro-Hybrid Short N-gram Branch-A Confirmation + Branch-B Injection (4..9-gram).
+                if p31_saguaro && pos >= 4 && !prop.branch_a.is_empty() {
+                    let sag = session_suffix.query_saguaro_short(&history[..pos], history[pos], 4, 6);
+                    if sag.len >= 1 && sag.match_len >= 4 {
+                        if sag.tokens[0] == prop.branch_a[0] {
+                            // Saguaro confirms DFlash 2's Branch A -> boost calibrated confidence to unlock m=8!
+                            let conf_p: f32 = match sag.match_len {
+                                4 => 0.72,
+                                5 => 0.80,
+                                6..=7 => 0.88,
+                                _ => 0.94,
+                            };
+                            let max_k = sag.len.min(prop.branch_a.len()).min(6);
+                            for k in 0..max_k {
+                                if prop.branch_a[k] == sag.tokens[k] {
+                                    if conf_p > prop.prob_a[k] {
+                                        prop.prob_a[k] = conf_p;
+                                    }
+                                } else {
+                                    break;
+                                }
+                            }
+                        } else if sag.match_len >= 5 {
+                            // Saguaro disagrees with Branch A -> inject into Branch B (0 risk to Branch A!)
+                            let sag_p0: f32 = match sag.match_len {
+                                5 => 0.48,
+                                6..=7 => 0.65,
+                                _ => 0.78,
+                            };
+                            let b_weak = prop.branch_b_len == 0
+                                || prop.branch_b[0] == prop.branch_a[0]
+                                || sag_p0 > prop.prob_b[0];
+                            if b_weak {
+                                let blen = sag.len.min(3);
+                                for k in 0..blen {
+                                    prop.branch_b[k] = sag.tokens[k];
+                                }
+                                prop.branch_b_len = blen;
+                                prop.prob_b[0] = sag_p0;
+                                if blen >= 2 { prop.prob_b[1] = 0.80; }
+                                if blen >= 3 { prop.prob_b[2] = 0.80; }
+                            }
+                        }
+                    }
+                }
+                let default_m = (prop.branch_a.len() + 1).min(max_rem);
+                let tree4_ok = p26b_tree && pos + 4 < FIRST_SPARSE;
+                let tree8_ok = p26b_tree && pos + 8 < FIRST_SPARSE;
+                let cal = (df_conf_acc / df_conf_pred.max(0.2)).clamp(0.60, 1.15);
+                let topo = select_verify_topology(
+                    &prop,
+                    rem.min(df.block),
+                    default_m,
+                    pos,
+                    p26b_conf_width,
+                    tree4_ok,
+                    tree8_ok,
+                    cal,
+                    p26b_tree_margin,
+                );
+                if topo.m != default_m { df_conf_shifts += 1; }
+                let m = topo.m;
+                let cur_split = topo.split;
+                let mut raw_inputs = [0u32; 8];
+                raw_inputs[0] = history[pos];
+                if cur_split > 0 {
+                    let a_len = cur_split - 1;
+                    let b_len = m - cur_split;
+                    raw_inputs[1..1 + a_len].copy_from_slice(&prop.branch_a[..a_len]);
+                    raw_inputs[cur_split..cur_split + b_len].copy_from_slice(&prop.branch_b[..b_len]);
+                    df_tree_rounds += 1;
+                } else {
+                    raw_inputs[1..m].copy_from_slice(&prop.branch_a[..m - 1]);
+                }
+                let round_draft_ms = t_draft.elapsed().as_secs_f64() * 1000.;
+                df_draft_ms += round_draft_ms;
+                if m <= 4 { df_w4_rounds += 1; } else { df_w8_rounds += 1; }
+                if let Some(slot) = dflash_width_slot(m) { df_w_counts[slot] += 1; }
+
+                let t_verify = Instant::now();
+                let lazy_vals = [
+                    prev_keep as i32,
+                    prev_pos as i32,
+                    cur_parity,
+                    (prev_split as i32 & 0xFF) | ((cur_split as i32 & 0xFF) << 8),
+                ];
+                gather_ple_into_slice(
+                    &ple,
+                    t.row_bytes,
+                    data,
+                    &mut history,
+                    pos,
+                    &raw_inputs[..m],
+                    cur_split,
+                    &mut rows,
+                    rt.mailbox.host_bytes_mut(P26D_PLE_DATA_OFF, m * 1152),
+                );
+                // Zero-SDMA: write 80 B verify metadata directly into mapped host mailbox (fenced).
+                rt.write_stage(pos, &raw_inputs[..m], lazy_vals);
+                let sink = df.tap_sink(0, m);
+                graphs.ensure_p26d_graph(7, pos, m, &gpu, |step_dev, features| {
+                    b.p26d_load_stage(host_stage_dev, step_dev)?;
+                    let lazy_ptr = step_dev.wrapping_byte_add(decode_graph::LAZY_OFFSET);
+                    b.run_lazy_live(
+                        &layers, &pl, embed, embed_fmt, m, features, pos, step_dev, lazy_ptr,
+                        df_hc_add_fuse, Some(&sink), live_ple,
+                    )?;
+                    if !b.dflash_head_hc(&head, av.up, m)? {
+                        let q8_bytes = (d / 32) * 40;
+                        for j in 0..m {
+                            o.hc(b.residual().wrapping_byte_add(j * h * 4), &head)?;
+                            mtp::copy(&hip, av.up.wrapping_byte_add(j * q8_bytes), av.packed, q8_bytes)?;
+                        }
+                    }
+                    if !b.dflash_q6_argmax(output, av.up, m, vocab)? {
+                        return Err("Phase 26-D split verify requires fused Q6 argmax".into());
+                    }
+                    b.p26d_publish_ids(m, ctrl_dev, ver_dev)?;
+                    Ok(())
+                })?;
+                graphs.launch_p26d_on(hip.stream, 7, pos, m)?;
+                hip.stream_query_kick(hip.stream)?;
+
+                let ids = rt.wait_ver(seq, m, vocab)?;
+                let (mut out_tokens, mut keep, mut winning_split) =
+                    commit_greedy_tree(&raw_inputs[..m], &ids[..m], cur_split);
+                if p31_tts && keep >= 1 {
+                    let mut prev_t = if pos > 0 { Some(history[pos - 1]) } else { None };
+                    let mut anch = history[pos];
+                    let branch_end = if cur_split > 0 {
+                        if winning_split > 0 { m - winning_split } else { cur_split - 1 }
+                    } else {
+                        m - 1
+                    };
+                    for j in 0..keep {
+                        let target_t = out_tokens[j];
+                        let rej_draft = if j + 1 == keep && j < branch_end {
+                            let slot = if winning_split > 0 {
+                                winning_split + j
+                            } else {
+                                1 + j
+                            };
+                            (slot < m).then_some(raw_inputs[slot])
+                        } else {
+                            None
+                        };
+                        session_tts.observe(prev_t, anch, target_t, rej_draft);
+                        prev_t = Some(anch);
+                        anch = target_t;
+                    }
+                }
+                if let Some(end) = out_tokens[..keep].iter().position(|&v| v as u64 == ple.eos || ends.contains(&(v as usize))) {
+                    keep = end + 1;
+                    out_tokens.truncate(keep);
+                    if keep <= 1 { winning_split = 0; }
+                }
+                if winning_split > 0 && keep >= 2 { df_branch_b_wins += 1; }
+                #[cfg(feature="qwen4-logits-test")]
+                if let Some(file) = output_rows.as_mut() {
+                    use std::io::Write;
+                    hip.sync()?;
+                    for j in 0..keep {
+                        let src_slot = if winning_split > 0 && j > 0 { winning_split + j - 1 } else { j };
+                        hip.copy_d2h_sync(&mut host, b.audit_logits().wrapping_byte_add(src_slot * vocab * 4))?;
+                        file.write_all(&host)?;
+                    }
+                    eprintln!("AUD pos={pos} width={m} keep={keep} graph=true");
+                }
+                df_lazy_pending = Some((keep, pos, cur_parity, winning_split));
+                df_lazy_parity ^= 1;
+                if winning_split > 0 && keep >= 2 {
+                    b.compact_branch_b_kv(&layers, pos, winning_split, keep)?;
+                    df.compact_branch_b_features(&hip, winning_split, keep)?;
+                }
+                df_inject_pending = Some(keep);
+                let round_verify_ms = t_verify.elapsed().as_secs_f64() * 1000.;
+                df_verify_ms += round_verify_ms;
+
+                if pl_cooldown > 0 { pl_cooldown -= 1; }
+                let max_branch_acc = if cur_split > 0 {
+                    if winning_split > 0 { m - winning_split } else { cur_split - 1 }
+                } else {
+                    m - 1
+                };
+                let hits = (keep - 1) as f64;
+                let trials = if keep - 1 < max_branch_acc { keep as f64 } else { max_branch_acc as f64 };
+                df_ewma_hits = df_ewma_hits * df_policy.decay + hits;
+                df_ewma_trials = df_ewma_trials * df_policy.decay + trials;
+                if cur_split == 0 && keep == m { df_full_streak += 1; } else { df_full_streak = 0; }
+                df_last_m = m;
+                df_last_keep = keep;
+                dflash_update_cost(&mut df_cost_ms, &mut df_cost_seen, m, round_draft_ms + round_verify_ms);
+                let (obs_acc, obs_pred) = observe_draft_calibration(&prop, &out_tokens[..keep], cur_split, winning_split);
+                df_conf_acc = df_conf_acc * 0.90 + obs_acc;
+                df_conf_pred = df_conf_pred * 0.90 + obs_pred;
+                if p29b_suffix_used {
+                suffix_guard.observe_suffix(keep, 3, 6);
+            } else {
+                suffix_guard.step_non_suffix();
+            }
+            if df_trace {
+                    eprintln!("DF_RD pos={pos} m={m} split={cur_split} win_split={winning_split} keep={keep} p26d=split rd_ms={:.2}", round_draft_ms + round_verify_ms);
+                }
+                df_rounds += 1;
+                df_p26d_rounds += 1;
+                df_proposals += m - 1;
+                df_accepts += keep - 1;
+                for &token in &out_tokens[..keep] {
+                    history.push(token);
+                    if !emit(Some(token as usize))? { finish = "cancelled"; break 'decode }
+                    if token as u64 == ple.eos || ends.contains(&(token as usize)) { finish = "eog"; break 'decode }
+                }
+                next = pos + keep;
+                continue;
+            }
+
+            if let Some(pk) = df_inject_pending.take() {
+                df.inject(&hip, pk)?;
+            }
+            if sam_bypass {
+                let sam_rem = rem.min(df.block);
+                let take_m = if sam_rem >= 8 && sam_cont.len() >= 7 {
+                    8
+                } else if sam_rem >= 4 && sam_cont.len() >= 3 {
+                    4
+                } else if sam_rem >= 3 && sam_cont.len() >= 2 {
+                    3
+                } else {
+                    2
+                };
+                inputs.extend_from_slice(&sam_cont[..take_m - 1]);
+                df_sam_hits += 1;
+                df_pl_hits += 1;
+            } else if let Some(s) = lookup_slice {
                 inputs.extend_from_slice(&s[..s.len().min(max_rem - 1)]);
                 df_pl_hits += 1;
             } else {
-                let prop = df.propose(&hip, b, embed, embed_fmt, output, history[pos], max_rem - 1, events.as_mut())?;
-                inputs.extend_from_slice(&prop[..(max_rem - 1).min(prop.len())]);
+                let prop = df.propose_tree(&hip, b, embed, embed_fmt, output, history[pos], max_rem - 1, events.as_mut())?;
+                let default_m = (prop.branch_a.len() + 1).min(max_rem);
+                let use_df_lazy_pre = b.gdn_lazy() && !is_mm;
+                let tree4_ok = p26b_tree && use_df_lazy_pre && pos + 4 < FIRST_SPARSE;
+                let tree8_ok = p26b_tree && use_df_lazy_pre && pos + 8 < FIRST_SPARSE;
+                let cal = (df_conf_acc / df_conf_pred.max(0.2)).clamp(0.60, 1.15);
+                let topo = select_verify_topology(
+                    &prop,
+                    rem.min(df.block),
+                    default_m,
+                    pos,
+                    p26b_conf_width,
+                    tree4_ok,
+                    tree8_ok,
+                    cal,
+                    p26b_tree_margin,
+                );
+                if topo.m != default_m {
+                    df_conf_shifts += 1;
+                }
+                if topo.split > 0 {
+                    cur_split = topo.split;
+                    let a_len = topo.split - 1;
+                    let b_len = topo.m - topo.split;
+                    inputs.extend_from_slice(&prop.branch_a[..a_len]);
+                    inputs.extend_from_slice(&prop.branch_b[..b_len]);
+                    df_tree_rounds += 1;
+                } else {
+                    inputs.extend_from_slice(&prop.branch_a[..topo.m - 1]);
+                }
+                draft_prop = Some(prop);
             }
             let round_draft_ms = t_draft.elapsed().as_secs_f64() * 1000.;
             df_draft_ms += round_draft_ms;
@@ -1473,28 +2520,87 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
             if m <= 4 { df_w4_rounds += 1; } else { df_w8_rounds += 1; }
             if let Some(slot) = dflash_width_slot(m) { df_w_counts[slot] += 1; }
             let t_verify = Instant::now();
-            let mut staged = history.clone();
-            staged.extend_from_slice(&inputs[1..]);
+            let hist_len = history.len();
             bytes.clear();
-            for j in pos..pos+m {
-                gather_ple_rows(&ple, t.row_bytes, data, &staged, j, staged[j], &mut rows, &mut bytes);
+            if cur_split > 0 {
+                history.extend_from_slice(&inputs[1..cur_split]);
+                for r in 0..cur_split {
+                    gather_ple_rows(&ple, t.row_bytes, data, &history, pos + r, history[pos + r], &mut rows, &mut bytes);
+                }
+                history.truncate(hist_len);
+                history.extend_from_slice(&inputs[cur_split..m]);
+                for k in 0..(m - cur_split) {
+                    gather_ple_rows(&ple, t.row_bytes, data, &history, pos + 1 + k, history[pos + 1 + k], &mut rows, &mut bytes);
+                }
+                history.truncate(hist_len);
+            } else {
+                history.extend_from_slice(&inputs[1..]);
+                for j in pos..pos+m {
+                    gather_ple_rows(&ple, t.row_bytes, data, &history, j, history[j], &mut rows, &mut bytes);
+                }
+                history.truncate(hist_len);
             }
+            let use_df_lazy = b.gdn_lazy() && !is_mm;
+            let (prev_keep, prev_pos, prev_split) = df_lazy_pending.map_or((0usize, 0usize, 0usize), |(k, p, _, sp)| (k, p, sp));
+            let cur_parity = df_lazy_parity;
+            let lazy_vals = [
+                prev_keep as i32,
+                prev_pos as i32,
+                cur_parity,
+                (prev_split as i32 & 0xFF) | ((cur_split as i32 & 0xFF) << 8),
+            ];
             let out_all = b.scratch_logits();
-            // Multi-width verify HIP Graph (m=2,3,4,8); requires PinnedBox async I/O in dflash.rs
+            // Multi-width verify HIP Graph (m=2,3,4,8 + 2-branch trees split=3,5); requires PinnedBox async I/O in dflash.rs
             // to avoid WDDM command-ring stalls. Controlled by QWEN4_VERIFY_GRAPH=0 or
             // QWEN4_DFLASH_VERIFY_GRAPH=0.
             let df_capture = std::env::var("QWEN4_DFLASH_VERIFY_GRAPH").as_deref() != Ok("0")
                 && multi_verify_graph
                 && !is_mm
-                && !df_spec_sample
+                && (!df_spec_sample || df_coupled_sample)
                 && matches!(m, 2 | 3 | 4 | 8)
                 && !(o.compact_sparse && pos + m >= FIRST_SPARSE)
                 && count >= 16
                 && !profile
                 && trace.is_none()
                 && audit.is_none();
-            let df_hc_add_fuse = phase20_flag(&hip, "QWEN4_P20_HC_ADD_FUSE")
-                && decode_bw & BW_DENSE != 0;
+            let mut df_u_buf = [0.0f64; 8];
+            let df_sample_k = m.min(4);
+            let df_is_full_dist = sampler.top_p() >= 1.0;
+            let df_sample_base = b.sample_workspace();
+            if df_coupled_sample {
+                sampler.peek_uniforms(&mut df_u_buf[..m]);
+                let mut praw = [0u8; 4 * 24];
+                let temp = sampler.temperature();
+                let top_p = sampler.top_p();
+                for r in 0..df_sample_k {
+                    praw[r * 24..r * 24 + 8].copy_from_slice(&df_u_buf[r].to_le_bytes());
+                    praw[r * 24 + 8..r * 24 + 16].copy_from_slice(&temp.to_le_bytes());
+                    praw[r * 24 + 16..r * 24 + 24].copy_from_slice(&top_p.to_le_bytes());
+                }
+                hip.copy_h2d_sync(df_sample_base, &praw[..df_sample_k * 24])?;
+            }
+            let record_df_coupled_sample = || -> Result<()> {
+                for r in 0..df_sample_k {
+                    let lp = out_all.wrapping_byte_add(r * vocab * 4);
+                    let ctrl_r = df_sample_base.wrapping_byte_add(r * 24);
+                    let out_r = df_sample_base.wrapping_byte_add(128 + r * 4);
+                    let row_ws = df_sample_base.wrapping_byte_add(256 + r * 10_752);
+                    let groups = row_ws;
+                    let mass = row_ws.wrapping_byte_add(1024);
+                    let top = row_ws.wrapping_byte_add(2048);
+                    let maximum = row_ws.wrapping_byte_add(10240);
+                    if df_is_full_dist {
+                        go!(&o, "qwen_full_pass1", (128, 1, 1), 256, 0; lp, vocab, ctrl_r, mass, top);
+                        go!(&o, "qwen_full_pass2", (1, 1, 1), 256, 0; lp, vocab, ctrl_r, mass, top, out_r);
+                    } else {
+                        go!(&o, "qwen_sample_groups", (128, 1, 1), 256, 0; lp, vocab, groups);
+                        go!(&o, "d2_gpu_sample_pass1", (128, 1, 1), 256, 0;
+                            groups, 128, lp, vocab, ctrl_r, mass, top, maximum);
+                        go!(&o, "d2_gpu_sample_pass2", (1, 1, 1), 256, 0; mass, top, maximum, ctrl_r, out_r);
+                    }
+                }
+                Ok(())
+            };
             #[cfg(feature="qwen4-logits-test")]
             if output_rows.is_some() && (!matches!(m,2|3|4|8) || df_spec_sample
                 || decode_bw & BW_DENSE == 0 || output.fmt != 14 || output.k != 2048
@@ -1544,15 +2650,45 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
             };
             if df_capture {
                 let sink = df.tap_sink(0, m);
-                graphs.run_tagged(1, true, true, pos, &inputs, &bytes, &gpu, |step, features| {
-                    b.run(&layers, &pl, embed, embed_fmt, &inputs, features, pos, step.unwrap_or_else(|| pos_buf.offset(pos * 4)), &mut None, None, step.is_some(), df_hc_add_fuse, Some(&sink))?;
-                    if !run_df_heads(true)? {
-                        for j in 0..m {
-                            b.reduce(out_all.wrapping_byte_add(j * vocab * 4), vocab, j)?;
+                let df_tag = if cur_split == 3 {
+                    4u8
+                } else if cur_split == 5 {
+                    5u8
+                } else if !df_spec_sample {
+                    1u8
+                } else if df_is_full_dist {
+                    3u8
+                } else {
+                    2u8
+                };
+                if use_df_lazy {
+                    graphs.run_tagged_lazy(df_tag, true, true, pos, &inputs, lazy_vals, &bytes, &gpu, |step, features| {
+                        let lazy_ptr = step.map(|p| p.wrapping_byte_add(decode_graph::LAZY_OFFSET));
+                        b.run_lazy(&layers, &pl, embed, embed_fmt, &inputs, features, pos, step.unwrap_or_else(|| pos_buf.offset(pos * 4)), lazy_vals, lazy_ptr, &mut None, None, step.is_some(), df_hc_add_fuse, Some(&sink))?;
+                        if df_coupled_sample {
+                            run_df_heads(false)?;
+                            record_df_coupled_sample()?;
+                        } else if !run_df_heads(true)? {
+                            for j in 0..m {
+                                b.reduce(out_all.wrapping_byte_add(j * vocab * 4), vocab, j)?;
+                            }
                         }
-                    }
-                    Ok(())
-                })?;
+                        Ok(())
+                    })?;
+                } else {
+                    graphs.run_tagged(df_tag, true, true, pos, &inputs, &bytes, &gpu, |step, features| {
+                        b.run(&layers, &pl, embed, embed_fmt, &inputs, features, pos, step.unwrap_or_else(|| pos_buf.offset(pos * 4)), &mut None, None, step.is_some(), df_hc_add_fuse, Some(&sink))?;
+                        if df_coupled_sample {
+                            run_df_heads(false)?;
+                            record_df_coupled_sample()?;
+                        } else if !run_df_heads(true)? {
+                            for j in 0..m {
+                                b.reduce(out_all.wrapping_byte_add(j * vocab * 4), vocab, j)?;
+                            }
+                        }
+                        Ok(())
+                    })?;
+                }
             } else {
                 if let Some(ev) = &mut events { ev.restart()?; }
                 let features = gpu.upload(&bytes)?;
@@ -1570,20 +2706,58 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
                         hip.copy_h2d_sync(vp.ptr(), p3_bytes)?;
                         let bmm = batch::BatchMultimodal { embeds: &[], pos_3d: vp.ptr(), freq_base };
                         b.run_mm(&layers, &pl, embed, embed_fmt, &inputs, features, pos, pos_buf.offset(pos*4), &mut events, Some(&sink), &bmm)?;
+                    } else if use_df_lazy {
+                        b.run_lazy(&layers, &pl, embed, embed_fmt, &inputs, features, pos, pos_buf.offset(pos*4), lazy_vals, None, &mut events, None, false, df_hc_add_fuse, Some(&sink))?;
                     } else {
                         b.run(&layers, &pl, embed, embed_fmt, &inputs, features, pos, pos_buf.offset(pos*4), &mut events, None, false, df_hc_add_fuse, Some(&sink))?;
                     }
                 }
                 let fused_argmax = run_df_heads(!df_spec_sample)?;
                 if let Some(ev) = &mut events { ev.mark("df_heads")?; }
-                if !df_spec_sample && !fused_argmax {
+                if df_coupled_sample {
+                    record_df_coupled_sample()?;
+                } else if !df_spec_sample && !fused_argmax {
                     for j in 0..m {
                         b.reduce(out_all.wrapping_byte_add(j * vocab * 4), vocab, j)?;
                     }
                     if let Some(ev) = &mut events { ev.mark("df_reduce")?; }
                 }
             }
-            let (out_tokens, keep) = if df_spec_sample {
+            let (out_tokens, keep, winning_split) = if df_coupled_sample {
+                let mut raw_ids = [0u8; 16];
+                hip.sync()?;
+                hip.copy_d2h_sync(&mut raw_ids[..df_sample_k * 4], df_sample_base.wrapping_byte_add(128))?;
+                let mut accepted_toks = Vec::with_capacity(m);
+                let mut logits_f32 = Vec::new();
+                for j in 0..m {
+                    let pre_id = if j < df_sample_k {
+                        i32::from_le_bytes(raw_ids[j * 4..j * 4 + 4].try_into().unwrap())
+                    } else {
+                        -1
+                    };
+                    let tok = if pre_id >= 0 && (pre_id as usize) < vocab {
+                        pre_id as u32
+                    } else {
+                        let lp = out_all.wrapping_byte_add(j * vocab * 4);
+                        hip.copy_d2h_sync(&mut host, lp)?;
+                        if logits_f32.len() != vocab { logits_f32.resize(vocab, 0.0f32); }
+                        for (dst, c) in logits_f32.iter_mut().zip(host.chunks_exact(4)) {
+                            *dst = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                        }
+                        sampler.select_with_draw(&logits_f32, df_u_buf[j]) as u32
+                    };
+                    accepted_toks.push(tok);
+                    if j + 1 < m && (tok != inputs[j + 1] || tok as u64 == ple.eos || ends.contains(&(tok as usize))) {
+                        break;
+                    }
+                    if tok as u64 == ple.eos || ends.contains(&(tok as usize)) {
+                        break;
+                    }
+                }
+                let k = accepted_toks.len();
+                sampler.advance_uniforms(k);
+                (accepted_toks, k, 0usize)
+            } else if df_spec_sample {
                 let mut accepted_toks = Vec::with_capacity(m);
                 let ctrl = av.down;
                 let groups = ctrl.wrapping_byte_add(32);
@@ -1617,26 +2791,41 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
                     }
                 }
                 let k = accepted_toks.len();
-                (accepted_toks, k)
+                (accepted_toks, k, 0usize)
             } else {
                 let ids = b.read_ids(m, vocab)?;
-                let mut k = mtp::accepted(&inputs, &ids[..m]) + 1;
-                if let Some(end) = ids[..k].iter().position(|&v| v as u64 == ple.eos || ends.contains(&(v as usize))) {
+                let (mut toks, mut k, mut win_split) = commit_greedy_tree(&inputs, &ids[..m], cur_split);
+                if let Some(end) = toks[..k].iter().position(|&v| v as u64 == ple.eos || ends.contains(&(v as usize))) {
                     k = end + 1;
+                    toks.truncate(k);
+                    if k <= 1 {
+                        win_split = 0;
+                    }
                 }
-                (ids[..k].to_vec(), k)
+                if win_split > 0 && k >= 2 {
+                    df_branch_b_wins += 1;
+                }
+                (toks, k, win_split)
             };
             // Read only committed rows, outside graph capture, before rollback.
             #[cfg(feature="qwen4-logits-test")]
             if let Some(file) = output_rows.as_mut() {
                 use std::io::Write;
                 for j in 0..keep {
-                    hip.copy_d2h_sync(&mut host, b.audit_logits().wrapping_byte_add(j*vocab*4))?;
+                    let src_slot = if winning_split > 0 && j > 0 { winning_split + j - 1 } else { j };
+                    hip.copy_d2h_sync(&mut host, b.audit_logits().wrapping_byte_add(src_slot * vocab * 4))?;
                     file.write_all(&host)?;
                 }
                 eprintln!("AUD pos={pos} width={m} keep={keep} graph={df_capture}");
             }
-            if keep < m {
+            if use_df_lazy {
+                df_lazy_pending = Some((keep, pos, cur_parity, winning_split));
+                df_lazy_parity ^= 1;
+                if winning_split > 0 && keep >= 2 {
+                    b.compact_branch_b_kv(&layers, pos, winning_split, keep)?;
+                    df.compact_branch_b_features(&hip, winning_split, keep)?;
+                }
+            } else if keep < m {
                 b.restore(&layers, &pl, pos, m, keep)?;
                 df_restores += 1;
                 if let Some(ev) = &mut events { ev.mark("df_restore")?; }
@@ -1654,17 +2843,33 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
                 if keep == 1 { pl_cooldown = 2; }
             } else {
                 if pl_cooldown > 0 { pl_cooldown -= 1; }
+                let max_branch_acc = if cur_split > 0 {
+                    if winning_split > 0 { m - winning_split } else { cur_split - 1 }
+                } else {
+                    m - 1
+                };
                 let hits = (keep - 1) as f64;
-                let trials = if keep < m { keep as f64 } else { (m - 1) as f64 };
+                let trials = if keep - 1 < max_branch_acc { keep as f64 } else { max_branch_acc as f64 };
                 df_ewma_hits = df_ewma_hits * df_policy.decay + hits;
                 df_ewma_trials = df_ewma_trials * df_policy.decay + trials;
-                if keep == m { df_full_streak += 1; } else { df_full_streak = 0; }
+                if keep - 1 == max_branch_acc { df_full_streak += 1; } else { df_full_streak = 0; }
                 df_last_m = m;
                 df_last_keep = keep;
-                dflash_update_cost(&mut df_cost_ms, &mut df_cost_seen, m, round_draft_ms + round_verify_ms + round_inject_ms);
+                let round_tot_ms = round_draft_ms + round_verify_ms + round_inject_ms;
+                dflash_update_cost(&mut df_cost_ms, &mut df_cost_seen, m, round_tot_ms);
+                if let Some(prop) = draft_prop.as_ref().filter(|p| p.has_probs) {
+                    let (obs_acc, obs_pred) = observe_draft_calibration(prop, &out_tokens[..keep], cur_split, winning_split);
+                    df_conf_acc = df_conf_acc * 0.90 + obs_acc;
+                    df_conf_pred = df_conf_pred * 0.90 + obs_pred;
+                }
+            }
+            if p29b_suffix_used {
+                suffix_guard.observe_suffix(keep, 3, 6);
+            } else {
+                suffix_guard.step_non_suffix();
             }
             if df_trace {
-                eprintln!("DF_RD pos={pos} m={m} keep={keep} rd_ms={:.2}", round_draft_ms + round_verify_ms + round_inject_ms);
+                eprintln!("DF_RD pos={pos} m={m} split={cur_split} win_split={winning_split} keep={keep} rd_ms={:.2}", round_draft_ms + round_verify_ms + round_inject_ms);
             }
             df_rounds += 1;
             df_proposals += m - 1;
@@ -1676,6 +2881,16 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
             }
             next = pos + keep;
             continue;
+        }
+        if let Some(pk) = df_inject_pending.take() {
+            if let Some(df) = dflash_draft.as_mut() {
+                df.inject(&hip, pk)?;
+            }
+        }
+        if let Some((pk, pp, ppar, psp)) = df_lazy_pending.take() {
+            if let Some(v) = verify.as_ref() {
+                v.flush_lazy(&pl, pk, pp, ppar, psp)?;
+            }
         }
         let mut single=None;
         if let Some(a)=draft.as_ref().filter(|_|enabled && !skipped && !recovered && (!recover || baseline_steps>=3) && pos>=n && n+count-1-pos>=2){
@@ -1933,7 +3148,7 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
         if let Some(ev)=&mut events{ev.restart()?;}
         let gpu_greedy=enabled && sampler.greedy() && output_rows.is_none();
         let local_top=scalar&4!=0 && sampler.greedy() && !enabled && output_rows.is_none();
-        let capture=!is_mm && scalar_graph && pos>=n && count>=16 && sampler.greedy() && !profile && trace.is_none() && audit.is_none();
+        let capture=!is_mm && scalar_graph && pos>=n && !(o.compact_sparse && pos>=FIRST_SPARSE) && count>=16 && sampler.greedy() && !profile && trace.is_none() && audit.is_none();
         let before=graphs.builds.len();
         let (embed_override, mrope_pos) = if let Some(mm_in) = &mm {
             let p3 = if pos < n {
@@ -2016,14 +3231,31 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
                 finish:"cancelled",report:serde_json::Value::Null});
         }
     }
+    if let Some(pk) = df_inject_pending.take() {
+        if let Some(df) = dflash_draft.as_mut() {
+            df.inject(&hip, pk)?;
+        }
+    }
+    if let Some((pk, pp, ppar, psp)) = df_lazy_pending.take() {
+        if let Some(v) = verify.as_ref() {
+            v.flush_lazy(&pl, pk, pp, ppar, psp)?;
+        }
+    }
+    if (p29b_suffix || p31_saguaro) && history.len() > n {
+        session_suffix.push_slice(&history[n..]);
+        session_suffix.push_boundary();
+    }
     let decode_ms=start.elapsed().as_secs_f64()*1000.-prompt_ms;
     let mut report=json!({"graph_builds":&graphs.builds[builds..],"graph_launches":[graphs.launches[0]-launches[0],graphs.launches[1]-launches[1]],"tiles":width>1 && std::env::var("QWEN4_PREFILL_TILES").as_deref()!=Ok("0"),"batch":width,"cache_n":cache_n,"prompt":n,"finish_reason":finish,"generated":&history[n..],"prompt_ms":prompt_ms,"decode_ms":decode_ms,
         "decode_steps":history.len()-n-1,"profile":profile,"moe_wave":moe_wave,"hc_fused":hc_fused,"parallel":parallel,"split_steps":if parallel{(history.len()-1).saturating_sub(SPLIT_AFTER)}else{0},"hip_ms":sums,"gather_ms":gather_ms,"trunk_bytes":total});
     if let Some(df)=&mut dflash_draft{
         let al = if df_rounds > 0 { (df_accepts + df_rounds) as f64 / df_rounds as f64 } else { 0.0 };
+        let df_gdn_lazy = verify.as_ref().is_some_and(|v| v.gdn_lazy()) && !is_mm;
         report["dflash"]=json!({"block":df.block,"taps":df.taps,"rounds":df_rounds,"w4_rounds":df_w4_rounds,"w8_rounds":df_w8_rounds,
             "widths":df_w_counts,"cost_ms":df_cost_ms,"proposals":df_proposals,"accepted":df_accepts,"al":al,"draft_ms":df_draft_ms,"verify_ms":df_verify_ms,
-            "inject_ms":df_inject_ms,"restores":df_restores,"pl_hits":df_pl_hits});
+            "inject_ms":df_inject_ms,"restores":df_restores,"gdn_lazy":df_gdn_lazy,"pl_hits":df_pl_hits,
+            "sam_hits":df_sam_hits,"tree_rounds":df_tree_rounds,"branch_b_wins":df_branch_b_wins,"conf_shifts":df_conf_shifts,
+            "p26d_rounds":df_p26d_rounds});
         if server {
             eprintln!("{}", json!({"event":"qwen4_dflash","stats":report["dflash"]}));
             if profile {
@@ -2065,6 +3297,9 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
         });
         prefix.maybe_persist_active(&hip, snapshot.as_ref(), &kv_regions, df_snap);
     }
+    if hip.wait_mode() != crate::qwen35::hip_ctx::WaitMode::Driver || df_p26d_rounds > 0 {
+        hip.sync()?;
+    }
     Ok(Completion{
         cache_n,
         prompt:std::time::Duration::from_secs_f64(prompt_ms/1000.),
@@ -2097,9 +3332,251 @@ fn dflash_pl_want(max_rem: usize) -> usize {
     max_rem.saturating_sub(1)
 }
 
+fn e7_enabled(eligible: bool, auto: bool, master: Option<&str>) -> bool {
+    phase20_flag_from(eligible, auto, master, None)
+}
+
+// P26D split: a short draft graph cannot nominate a width-eight tree.
+// Probe for four rounds, then pay for all seven candidates only if we
+// have been committing at least 2.5 tokens/round (including the bonus).
+// Never change the verifier's confidence test or its remaining-token cap.
+fn e7_proposal_count(enabled: bool, accepted: usize, rounds: usize, target: usize, cap: usize) -> usize {
+    if enabled && cap == 8 && (rounds < 4 || accepted * 2 >= rounds * 3) {
+        7
+    } else {
+        target.min(cap).saturating_sub(1)
+    }
+}
+
 const DFLASH_WIDTHS: [usize; 4] = [2, 3, 4, 8];
 // Empirical RX 7900 XTX round times (ms) with Phase 19-B/C/D active; ratios [0.86, 0.96, 1.00, 1.34].
 const DFLASH_COST_PRIOR_MS: [f64; 4] = [10.5, 11.7, 12.2, 16.4];
+// Deterministic RX 7900 XTX Track E6 round time model (ms) + per-4K context attention slope.
+// Recalibrated for Block-32 Verify + Phase 26-D zero-SDMA ratios [0.875, 0.942, 1.000, 1.292].
+const DFLASH_ROUND_MODEL_MS: [f64; 4] = [10.50, 11.30, 12.00, 15.50];
+const DFLASH_CTX_SLOPE_MS: [f64; 4] = [0.80, 1.10, 1.40, 2.60];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VerifyTopology {
+    m: usize,
+    split: usize,
+}
+
+/// Phase 26-D: Deterministic pre-round width selector for dual-stream overlapped execution.
+/// Chooses `m in {2, 3, 4, 8}` before launching `s1` (`inject+propose`) and `s2` (`verify`),
+/// leaving 2-branch tree split (`split in {0, 3}` for `m=4`, `split in {0, 5}` for `m=8`)
+/// to be selected autonomously on GPU inside `draft_walk_tree_p26d`.
+#[allow(clippy::too_many_arguments)]
+fn select_p26d_width(
+    rounds: usize,
+    hits: f64,
+    trials: f64,
+    last_m: usize,
+    last_keep: usize,
+    full_streak: usize,
+    pos: usize,
+    rem: usize,
+    max_block: usize,
+    override_max: Option<usize>,
+    adaptive: bool,
+) -> usize {
+    let cap = rem.min(max_block);
+    if cap < 2 {
+        return cap;
+    }
+    let legal_le = |w: usize| -> usize {
+        if w >= 8 && cap >= 8 { 8 } else if w >= 4 && cap >= 4 { 4 } else if w >= 3 && cap >= 3 { 3 } else { 2 }
+    };
+    if let Some(ov) = override_max {
+        return legal_le(ov.clamp(2, max_block));
+    }
+    if !adaptive {
+        return legal_le(max_block);
+    }
+    if cap < 4 {
+        return cap; // 2 or 3
+    }
+    let can_8 = cap >= 8;
+    if rounds == 0 {
+        return 4;
+    }
+    let p_hat = if trials >= 1.0 {
+        (hits / trials).clamp(0.05, 0.995)
+    } else {
+        0.65
+    };
+    // Context-aware crossover: at longer contexts (pos >= 4K) m=8 attention slope is steeper.
+    let ctx_bump = ((pos as f64 / 4096.0) * 0.015).min(0.06);
+    if can_8 && full_streak >= 1 && last_m >= 4 {
+        return 8;
+    }
+    if can_8 && p_hat >= (0.77 + ctx_bump) && !(last_m == 8 && last_keep <= 2) {
+        return 8;
+    }
+    if p_hat < 0.32 && rounds >= 3 && last_keep <= 1 {
+        return 3;
+    }
+    4
+}
+
+/// Phase 26-B: Deterministic expected-throughput topology selector maximizing
+/// `(E[AL(topo)] - tree_penalty) / T_model(topo.m, pos)` across linear widths `{2, 3, 4, 8}`
+/// and 0-bit exact 2-branch trees `{m=4 split=3, m=8 split=5}` using calibrated per-step
+/// draft softmax probabilities.
+fn select_verify_topology(
+    prop: &dflash::DraftProposal,
+    max_rem: usize,
+    default_m: usize,
+    pos: usize,
+    conf_width: bool,
+    tree4_ok: bool,
+    tree8_ok: bool,
+    cal: f64,
+    tree_margin: f64,
+) -> VerifyTopology {
+    if !prop.has_probs || prop.branch_a.is_empty() {
+        return VerifyTopology { m: default_m, split: 0 };
+    }
+    let active = prop.branch_a.len();
+    let mut qa = [0.0f64; 7];
+    for i in 0..active.min(7) {
+        qa[i] = (prop.prob_a[i] as f64 * cal).clamp(0.02, 0.995);
+    }
+    let mut qb = [0.0f64; 3];
+    for i in 0..prop.branch_b_len.min(3) {
+        qb[i] = (prop.prob_b[i] as f64 * cal).clamp(0.0, 0.95);
+    }
+    let branch_b_valid = prop.branch_b_len >= 1 && prop.branch_b[0] != prop.branch_a[0];
+    let ctx_scale = pos as f64 / 4096.0;
+
+    let e_linear = |m: usize| -> f64 {
+        let mut e = 1.0;
+        let mut prod = 1.0;
+        for i in 0..(m - 1).min(active) {
+            prod *= qa[i];
+            e += prod;
+        }
+        e
+    };
+
+    let mut best = VerifyTopology { m: default_m, split: 0 };
+    let mut best_score = f64::NEG_INFINITY;
+    let mut consider = |m: usize, split: usize, exp_al: f64| {
+        let Some(slot) = dflash_width_slot(m) else { return };
+        let pen = if split > 0 { tree_margin } else { 0.0 };
+        let t_ms = DFLASH_ROUND_MODEL_MS[slot] + ctx_scale * DFLASH_CTX_SLOPE_MS[slot];
+        let score = (exp_al - pen) / t_ms;
+        if score > best_score {
+            best_score = score;
+            best = VerifyTopology { m, split };
+        }
+    };
+
+    if conf_width {
+        for &w in &DFLASH_WIDTHS {
+            if w <= max_rem && w - 1 <= active {
+                consider(w, 0, e_linear(w));
+            }
+        }
+    } else if default_m <= max_rem && default_m - 1 <= active {
+        consider(default_m, 0, e_linear(default_m));
+    }
+
+    if tree4_ok && branch_b_valid && max_rem >= 4 && active >= 2 && (conf_width || default_m == 4) {
+        let e_t4 = 1.0 + qa[0] + qa[0] * qa[1] + qb[0];
+        consider(4, 3, e_t4);
+    }
+    if tree8_ok
+        && branch_b_valid
+        && max_rem >= 8
+        && active >= 4
+        && prop.branch_b_len >= 3
+        && (conf_width || default_m == 8)
+    {
+        let mut e_a = 1.0;
+        let mut prod = 1.0;
+        for i in 0..4 {
+            prod *= qa[i];
+            e_a += prod;
+        }
+        let e_b = qb[0] * (1.0 + qb[1] * (1.0 + qb[2]));
+        consider(8, 5, e_a + e_b);
+    }
+    best
+}
+
+/// Phase 26-B: Exact greedy commit over either a linear sequence (`cur_split == 0`) or a
+/// 2-branch tree (`cur_split > 0`: Branch A in `1..cur_split`, Branch B in `cur_split..m`).
+/// Returns `(committed_tokens, keep, winning_split)` where `winning_split == cur_split` only
+/// when Branch B matched `ids[0]` and accepted `>= 2` tokens.
+fn commit_greedy_tree(inputs: &[u32], ids: &[u32], cur_split: usize) -> (Vec<u32>, usize, usize) {
+    let m = inputs.len();
+    debug_assert_eq!(ids.len(), m);
+    if cur_split == 0 {
+        let k = mtp::accepted(inputs, ids) + 1;
+        return (ids[..k].to_vec(), k, 0);
+    }
+    if ids[0] == inputs[cur_split] {
+        let b_len = m - cur_split;
+        let mut toks = Vec::with_capacity(b_len + 1);
+        toks.push(ids[0]);
+        for k in 0..b_len {
+            let pred = ids[cur_split + k];
+            toks.push(pred);
+            if k + 1 >= b_len || pred != inputs[cur_split + k + 1] {
+                break;
+            }
+        }
+        let keep = toks.len();
+        return (toks, keep, if keep >= 2 { cur_split } else { 0 });
+    }
+    let k = mtp::accepted(&inputs[..cur_split], &ids[..cur_split]) + 1;
+    (ids[..k].to_vec(), k, 0)
+}
+
+/// Collects Bernoulli acceptance observations `(actual_hits, predicted_prob_sum)` from a verified
+/// round for online calibration of `draft_walk_tree` probabilities.
+fn observe_draft_calibration(
+    prop: &dflash::DraftProposal,
+    out_tokens: &[u32],
+    cur_split: usize,
+    winning_split: usize,
+) -> (f64, f64) {
+    if out_tokens.is_empty() || prop.branch_a.is_empty() {
+        return (0.0, 0.0);
+    }
+    let keep = out_tokens.len();
+    let mut acc = 0.0f64;
+    let mut pred = prop.prob_a[0] as f64;
+    if winning_split > 0 {
+        // a1 missed, b1 hit; observe both step-1 branches and Branch B follow-ups.
+        pred += prop.prob_b[0] as f64;
+        acc += 1.0;
+        let b_checked = (keep - 1).min(prop.branch_b_len);
+        for j in 1..b_checked {
+            pred += prop.prob_b[j] as f64;
+            if j + 1 < keep {
+                acc += 1.0;
+            }
+        }
+    } else {
+        let a_hit = out_tokens[0] == prop.branch_a[0];
+        if a_hit {
+            acc += 1.0;
+            let a_max = if cur_split > 0 { cur_split - 1 } else { prop.branch_a.len() };
+            let a_checked = keep.min(a_max);
+            for j in 1..a_checked {
+                pred += prop.prob_a[j] as f64;
+                if j + 1 < keep {
+                    acc += 1.0;
+                }
+            }
+        } else if cur_split > 0 && prop.branch_b_len > 0 && prop.branch_b[0] != prop.branch_a[0] {
+            pred += prop.prob_b[0] as f64;
+        }
+    }
+    (acc, pred)
+}
 
 #[derive(Clone, Copy)]
 struct DflashPolicy {
@@ -2240,6 +3717,30 @@ mod audit_tests {
     }
 
     #[test]
+    fn e7_auto_and_rollback_require_measured_configuration() {
+        assert!(e7_enabled(true, true, None));
+        assert!(!e7_enabled(true, false, None));
+        assert!(e7_enabled(true, false, Some("1")));
+        assert!(!e7_enabled(true, true, Some("0")));
+        assert!(!e7_enabled(true, true, Some("invalid")));
+        assert!(!e7_enabled(false, true, Some("1")));
+        assert!(!e7_enabled(false, true, None));
+    }
+
+    #[test]
+    fn e7_proposal_respects_remaining_tokens_and_acceptance() {
+        for cap in 2..=8 {
+            for target in 2..=cap {
+                assert_eq!(e7_proposal_count(false, 30, 10, target, cap), target-1);
+                assert_eq!(e7_proposal_count(true, 14, 10, target, cap), target-1);
+                assert_eq!(e7_proposal_count(true, 15, 10, target, cap), if cap==8 {7} else {target-1});
+            }
+        }
+        assert_eq!(e7_proposal_count(true, 0, 3, 4, 8), 7);
+        assert_eq!(e7_proposal_count(true, 0, 4, 4, 8), 3);
+    }
+
+    #[test]
     fn dflash_prompt_lookup_respects_max_rem() {
         assert_eq!(dflash_pl_want(3), 2);
         assert_eq!(dflash_pl_want(4), 3);
@@ -2277,6 +3778,142 @@ mod audit_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn phase26b_topology_and_tree_commit_behavior() {
+        // 1) Branch B runner-up stronger than tail of Branch A -> picks m=4 split=3 at same cost!
+        let prop_fork = dflash::DraftProposal {
+            branch_a: vec![10, 20, 30],
+            branch_b: [99, 100, 101],
+            branch_b_len: 3,
+            prob_a: [0.55, 0.70, 0.65, 0.0, 0.0, 0.0, 0.0],
+            prob_b: [0.35, 0.60, 0.50],
+            has_probs: true,
+        };
+        let t = select_verify_topology(&prop_fork, 4, 4, 64, true, true, false, 0.95, 0.015);
+        assert_eq!(t, VerifyTopology { m: 4, split: 3 });
+
+        // 2) Very low confidence -> confidence-margin downshifts from m=8 to m=2!
+        let prop_low = dflash::DraftProposal {
+            branch_a: vec![10, 20, 30, 40, 50, 60, 70],
+            branch_b: [99, 100, 101],
+            branch_b_len: 3,
+            prob_a: [0.15, 0.20, 0.20, 0.20, 0.20, 0.20, 0.20],
+            prob_b: [0.08, 0.20, 0.20],
+            has_probs: true,
+        };
+        let t_low = select_verify_topology(&prop_low, 8, 8, 64, true, true, true, 0.95, 0.015);
+        assert_eq!(t_low, VerifyTopology { m: 2, split: 0 });
+
+        // 3) Medium-low with sharp step-3 drop -> picks m=3!
+        let prop_m3 = dflash::DraftProposal {
+            branch_a: vec![10, 20, 30],
+            branch_b: [99, 100, 101],
+            branch_b_len: 3,
+            prob_a: [0.65, 0.55, 0.15, 0.0, 0.0, 0.0, 0.0],
+            prob_b: [0.05, 0.20, 0.20],
+            has_probs: true,
+        };
+        let t_m3 = select_verify_topology(&prop_m3, 4, 4, 64, true, true, false, 0.95, 0.015);
+        assert_eq!(t_m3, VerifyTopology { m: 3, split: 0 });
+
+        // 4) High confidence across all 7 tokens -> stays m=8 linear!
+        let prop_hi = dflash::DraftProposal {
+            branch_a: vec![10, 20, 30, 40, 50, 60, 70],
+            branch_b: [99, 100, 101],
+            branch_b_len: 3,
+            prob_a: [0.95, 0.95, 0.95, 0.95, 0.95, 0.95, 0.95],
+            prob_b: [0.02, 0.50, 0.50],
+            has_probs: true,
+        };
+        let t_hi = select_verify_topology(&prop_hi, 8, 8, 64, true, true, true, 0.95, 0.015);
+        assert_eq!(t_hi, VerifyTopology { m: 8, split: 0 });
+
+        // 5) Uncertain step-1 with strong continuations on both branches -> picks m=8 split=5!
+        let prop_t8 = dflash::DraftProposal {
+            branch_a: vec![10, 20, 30, 40, 50, 60, 70],
+            branch_b: [99, 100, 101],
+            branch_b_len: 3,
+            prob_a: [0.52, 0.92, 0.92, 0.92, 0.70, 0.70, 0.70],
+            prob_b: [0.42, 0.92, 0.92],
+            has_probs: true,
+        };
+        let t8 = select_verify_topology(&prop_t8, 8, 8, 64, true, true, true, 0.95, 0.015);
+        assert_eq!(t8, VerifyTopology { m: 8, split: 5 });
+
+        // 6) Greedy commit for m=4 split=3: Branch A win, Branch B win, and both miss.
+        let inp4 = [1, 10, 20, 99];
+        assert_eq!(commit_greedy_tree(&inp4, &[10, 20, 30, 888], 3), (vec![10, 20, 30], 3, 0));
+        assert_eq!(commit_greedy_tree(&inp4, &[10, 77, 30, 888], 3), (vec![10, 77], 2, 0));
+        assert_eq!(commit_greedy_tree(&inp4, &[99, 77, 30, 100], 3), (vec![99, 100], 2, 3));
+        assert_eq!(commit_greedy_tree(&inp4, &[55, 77, 30, 100], 3), (vec![55], 1, 0));
+
+        // 7) Greedy commit for m=8 split=5: Branch B multi-token win (keep=4).
+        let inp8 = [1, 10, 20, 30, 40, 99, 100, 101];
+        assert_eq!(
+            commit_greedy_tree(&inp8, &[99, 20, 30, 40, 50, 100, 101, 102], 5),
+            (vec![99, 100, 101, 102], 4, 5)
+        );
+        assert_eq!(
+            commit_greedy_tree(&inp8, &[99, 20, 30, 40, 50, 100, 777, 102], 5),
+            (vec![99, 100, 777], 3, 5)
+        );
+        assert_eq!(
+            commit_greedy_tree(&inp8, &[10, 20, 30, 40, 50, 100, 101, 102], 5),
+            (vec![10, 20, 30, 40, 50], 5, 0)
+        );
+    }
+
+    #[test]
+    fn phase26b_master_toggle_and_overrides() {
+        assert!(phase26b_flag_from(true, true, None, None, None, None));
+        assert!(!phase26b_flag_from(true, false, None, None, None, None));
+        assert!(!phase26b_flag_from(false, true, None, None, None, None));
+        assert!(!phase26b_flag_from(true, true, Some("0"), None, None, None));
+        assert!(!phase26b_flag_from(true, true, None, Some("0"), None, None));
+        assert!(!phase26b_flag_from(true, true, None, None, Some("0"), Some("1")));
+        assert!(!phase26b_flag_from(true, true, None, None, None, Some("0")));
+        assert!(phase26b_flag_from(true, false, None, None, Some("1"), None));
+        assert!(phase26b_flag_from(true, false, None, None, None, Some("1")));
+    }
+
+    #[test]
+    fn phase26d_width_selector_and_flags() {
+        // Master & sub-flag gating
+        assert!(phase26d_flag_from(true, true, None, None, None, None, None));
+        assert!(!phase26d_flag_from(true, false, None, None, None, None, None));
+        assert!(!phase26d_flag_from(false, true, None, None, None, None, None));
+        assert!(!phase26d_flag_from(true, true, Some("0"), None, None, None, None));
+        assert!(!phase26d_flag_from(true, true, None, Some("0"), None, None, None));
+        assert!(!phase26d_flag_from(true, true, None, None, Some("0"), None, None));
+        assert!(!phase26d_flag_from(true, true, None, None, None, Some("0"), Some("1")));
+        assert!(!phase26d_flag_from(true, true, None, None, None, None, Some("0")));
+        assert!(phase26d_flag_from(true, false, None, None, None, Some("1"), None));
+        assert!(phase26d_flag_from(true, false, None, None, None, None, Some("1")));
+
+        // Width selection: Round 0 starts at 4, full streak jumps to 8, miss at 8 brakes to 4.
+        assert_eq!(select_p26d_width(0, 0.0, 0.0, 0, 0, 0, 64, 64, 8, None, true), 4);
+        assert_eq!(select_p26d_width(1, 3.0, 3.0, 4, 4, 1, 68, 60, 8, None, true), 8);
+        assert_eq!(select_p26d_width(3, 8.2, 10.0, 4, 3, 0, 80, 60, 8, None, true), 8);
+        assert_eq!(select_p26d_width(3, 8.2, 10.0, 8, 2, 0, 80, 60, 8, None, true), 4);
+        assert_eq!(select_p26d_width(4, 2.0, 10.0, 4, 1, 0, 80, 60, 8, None, true), 3);
+        assert_eq!(select_p26d_width(2, 6.0, 10.0, 4, 2, 0, 80, 7, 8, None, true), 4);
+        assert_eq!(select_p26d_width(2, 6.0, 10.0, 4, 2, 0, 80, 3, 8, None, true), 3);
+        assert_eq!(select_p26d_width(2, 6.0, 10.0, 4, 2, 0, 80, 2, 8, None, true), 2);
+        assert_eq!(select_p26d_width(2, 6.0, 10.0, 4, 2, 0, 80, 60, 8, Some(4), true), 4);
+    }
+
+    #[test]
+    fn phase24_master_toggle_and_overrides() {
+        assert!(phase24_flag_from(true, true, None, None, None));
+        assert!(!phase24_flag_from(true, false, None, None, None));
+        assert!(!phase24_flag_from(false, true, None, None, None));
+        assert!(!phase24_flag_from(true, true, Some("0"), None, None));
+        assert!(!phase24_flag_from(true, true, None, Some("0"), Some("1")));
+        assert!(!phase24_flag_from(true, true, None, None, Some("0")));
+        assert!(phase24_flag_from(true, false, None, Some("1"), None));
+        assert!(phase24_flag_from(true, false, None, None, Some("1")));
     }
 
     #[test]

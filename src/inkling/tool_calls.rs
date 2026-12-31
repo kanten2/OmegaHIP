@@ -9,10 +9,15 @@ const CLOSE: &str = "</tool_call>";
 const EXAMPLE: &str = "<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n</function>\n</tool_call>";
 
 fn name(s: &str) -> bool {
-    (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b,b'_'|b'-'))
+    (1..=128).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
 fn text(v: &Value) -> Option<String> {
+    if v.is_null() {
+        return Some(String::new());
+    }
     if let Some(s) = v.as_str() { return Some(s.into()); }
     v.as_array()?.iter().map(|p| match p["type"].as_str() {
         Some("text"|"input_text"|"output_text") => p["text"].as_str(),
@@ -21,9 +26,35 @@ fn text(v: &Value) -> Option<String> {
 }
 
 fn arguments(v: &Value) -> Option<Value> {
-    let a = if let Some(s)=v.as_str() { serde_json::from_str(s).ok()? } else { v.clone() };
+    if v.is_null() {
+        return Some(json!({}));
+    }
+    let a = if let Some(s) = v.as_str() {
+        if s.trim().is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str(s).ok()?
+        }
+    } else {
+        v.clone()
+    };
     a.as_object()?;
     Some(a)
+}
+
+fn schema_has_type(prop: &Value, target: &str) -> bool {
+    let ty = &prop["type"];
+    if ty == target || ty.as_array().is_some_and(|a| a.iter().any(|s| s == target)) {
+        return true;
+    }
+    for key in ["anyOf", "oneOf"] {
+        if let Some(arr) = prop[key].as_array() {
+            if arr.iter().any(|sub| schema_has_type(sub, target)) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 // Match Jinja's default tojson separators, ASCII and HTML escaping. Never
@@ -204,14 +235,19 @@ impl Plan {
                 let (raw,next)=rest.split_once("</parameter>")?;
                 let raw=raw.strip_prefix('\n').unwrap_or(raw);
                 let raw=raw.strip_suffix('\n').unwrap_or(raw);
-                let ty=&f["parameters"]["properties"][k]["type"];
-                let value=if ty=="string" || ty.as_array().is_some_and(|a|a.iter().any(|s|s=="string")) {
+                let prop = &f["parameters"]["properties"][k];
+                let ty = &prop["type"];
+                let value = if raw == "null" && schema_has_type(prop, "null") {
+                    Value::Null
+                } else if schema_has_type(prop, "string") {
                     Value::String(raw.into())
                 } else {
                     match serde_json::from_str(raw) {
-                        Ok(v)=>v,
-                        Err(_) if ty.is_null()=>Value::String(raw.into()),
-                        _=>return None,
+                        Ok(v) => v,
+                        Err(_) if ty.is_null() && prop["anyOf"].is_null() && prop["oneOf"].is_null() => {
+                            Value::String(raw.into())
+                        }
+                        _ => return None,
                     }
                 };
                 args[k]=value;
@@ -601,5 +637,40 @@ mod tests {
             assert!(matches!(events.as_slice(),[Part::Finished{reason:"length",..}]));
         }
         assert!(matches!(decode(CALL,true,"length").as_slice(),[Part::Finished{reason:"length",..}]));
+    }
+
+    #[test]
+    fn opencode_vscode_byok_edge_cases_in_tool_protocol() {
+        let tool = json!({
+            "type": "function",
+            "function": {
+                "name": "mcp.fs.read_file_with_extended_identifier_name",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "encoding": { "anyOf": [{"type": "string"}, {"type": "null"}] }
+                    },
+                    "required": ["path"]
+                }
+            }
+        });
+        let wire = json!([
+            {"role": "developer", "content": "Be concise."},
+            {"role": "user", "content": "Read Cargo.toml"},
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"type": "function", "id": "call_1", "function": {"name": "mcp.fs.read_file_with_extended_identifier_name", "arguments": ""}}
+            ]},
+            {"role": "tool", "tool_call_id": "call_1", "content": null}
+        ]);
+        let p = Plan::new(vec![tool], true, wire.as_array().unwrap()).unwrap();
+        let (msgs, _, _, _) = p.prepare(wire.as_array().unwrap(), true).unwrap();
+        assert_eq!(msgs[0].role, Role::System);
+        assert_eq!(msgs[3].content, "\n");
+        // Nullable anyOf parameter parses "null" as JSON null and "001" as string.
+        let c1 = p.parse("<function=mcp.fs.read_file_with_extended_identifier_name>\n<parameter=path>\nCargo.toml\n</parameter>\n<parameter=encoding>\nnull\n</parameter>\n</function>").unwrap();
+        assert_eq!(arguments(&c1["function"]["arguments"]).unwrap(), json!({"path": "Cargo.toml", "encoding": null}));
+        let c2 = p.parse("<function=mcp.fs.read_file_with_extended_identifier_name>\n<parameter=path>\nCargo.toml\n</parameter>\n<parameter=encoding>\n001\n</parameter>\n</function>").unwrap();
+        assert_eq!(arguments(&c2["function"]["arguments"]).unwrap(), json!({"path": "Cargo.toml", "encoding": "001"}));
     }
 }

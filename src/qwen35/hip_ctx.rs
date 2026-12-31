@@ -18,10 +18,34 @@ const HIP_MEMCPY_H2D: i32 = 1;
 const HIP_MEMCPY_D2H: i32 = 2;
 const HIP_CAPTURE_MODE_THREAD_LOCAL: i32 = 1;
 const HIP_EVENT_DISABLE_TIMING: u32 = 2;
+const HIP_HOST_MALLOC_MAPPED: u32 = 0x02;
+const HIP_ERROR_NOT_READY: i32 = 600;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WaitMode {
+    Driver,
+    Spin,
+    Adaptive,
+}
+
+impl WaitMode {
+    pub(crate) fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            Some(s) if s.eq_ignore_ascii_case("spin") => Self::Spin,
+            Some(s) if s.eq_ignore_ascii_case("adaptive") => Self::Adaptive,
+            _ => Self::Driver,
+        }
+    }
+
+    pub(crate) fn from_env() -> Self {
+        Self::parse(std::env::var("OMEGA_HIP_WAIT_MODE").ok().as_deref())
+    }
+}
 
 type HipMallocFn = unsafe extern "C" fn(*mut *mut c_void, usize) -> i32;
 type HipFreeFn = unsafe extern "C" fn(*mut c_void) -> i32;
 type HipHostMallocFn = unsafe extern "C" fn(*mut *mut c_void, usize, u32) -> i32;
+type HipHostGetDevicePointerFn = unsafe extern "C" fn(*mut *mut c_void, *mut c_void, u32) -> i32;
 type HipMemcpyFn = unsafe extern "C" fn(*mut c_void, *const c_void, usize, i32) -> i32;
 type HipMemcpyAsyncFn =
     unsafe extern "C" fn(*mut c_void, *const c_void, usize, i32, *mut c_void) -> i32;
@@ -88,11 +112,13 @@ pub(crate) struct HipApi {
     pub free: HipFreeFn,
     pub host_malloc: HipHostMallocFn,
     pub host_free: HipFreeFn,
+    pub host_get_device_pointer: Option<HipHostGetDevicePointerFn>,
     pub memcpy: HipMemcpyFn,
     pub memcpy_async: HipMemcpyAsyncFn,
     pub memset_async: HipMemsetAsyncFn,
     pub stream_create: HipStreamCreateFn,
     pub stream_sync: HipFreeFn,
+    pub stream_query: Option<HipFreeFn>,
     pub stream_destroy: HipFreeFn,
     pub mod_load: HipModuleLoadDataFn,
     pub mod_func: HipModuleGetFunctionFn,
@@ -124,11 +150,13 @@ impl HipApi {
                 free: *lib.get(b"hipFree")?,
                 host_malloc: *lib.get(b"hipHostMalloc")?,
                 host_free: *lib.get(b"hipHostFree")?,
+                host_get_device_pointer: lib.get::<HipHostGetDevicePointerFn>(b"hipHostGetDevicePointer").ok().map(|s| *s),
                 memcpy: *lib.get(b"hipMemcpy")?,
                 memcpy_async: *lib.get(b"hipMemcpyAsync")?,
                 memset_async: *lib.get(b"hipMemsetAsync")?,
                 stream_create: *lib.get(b"hipStreamCreate")?,
                 stream_sync: *lib.get(b"hipStreamSynchronize")?,
+                stream_query: lib.get::<HipFreeFn>(b"hipStreamQuery").ok().map(|s| *s),
                 stream_destroy: *lib.get(b"hipStreamDestroy")?,
                 mod_load: *lib.get(b"hipModuleLoadData")?,
                 mod_func: *lib.get(b"hipModuleGetFunction")?,
@@ -359,6 +387,145 @@ impl<T: Copy> Drop for PinnedBox<T> {
     }
 }
 
+/// Zero-copy mapped pinned host memory accessible by both CPU (atomic/volatile) and GPU
+/// via its device pointer (`HIP_HOST_MALLOC_MAPPED` + `hipHostGetDevicePointer`).
+/// Allocates 0 bytes of resident GPU VRAM.
+pub(crate) struct MappedHostBuf {
+    api: Rc<HipApi>,
+    host_ptr: *mut u8,
+    dev_ptr: *mut c_void,
+    len: usize,
+}
+
+impl MappedHostBuf {
+    pub fn try_new(api: &Rc<HipApi>, len: usize) -> Option<Self> {
+        let get_dev_ptr = api.host_get_device_pointer?;
+        let alloc_len = len.max(64);
+        let mut raw = ptr::null_mut();
+        unsafe {
+            if (api.host_malloc)(&mut raw, alloc_len, HIP_HOST_MALLOC_MAPPED) != 0 || raw.is_null() {
+                return None;
+            }
+            let mut dev = ptr::null_mut();
+            if (get_dev_ptr)(&mut dev, raw, 0) != 0 || dev.is_null() {
+                let _ = (api.host_free)(raw);
+                return None;
+            }
+            ptr::write_bytes(raw.cast::<u8>(), 0, alloc_len);
+            Some(Self {
+                api: Rc::clone(api),
+                host_ptr: raw.cast::<u8>(),
+                dev_ptr: dev,
+                len: alloc_len,
+            })
+        }
+    }
+
+    #[inline]
+    pub fn host_u32_ptr(&self, word_idx: usize) -> *mut u32 {
+        debug_assert!((word_idx + 1) * 4 <= self.len);
+        unsafe { self.host_ptr.cast::<u32>().add(word_idx) }
+    }
+
+    #[inline]
+    pub fn host_atomic_u32(&self, word_idx: usize) -> &std::sync::atomic::AtomicU32 {
+        unsafe { &*self.host_u32_ptr(word_idx).cast::<std::sync::atomic::AtomicU32>() }
+    }
+
+    #[inline]
+    pub fn host_bytes_mut(&self, byte_offset: usize, len: usize) -> &mut [u8] {
+        debug_assert!(byte_offset + len <= self.len);
+        unsafe { std::slice::from_raw_parts_mut(self.host_ptr.add(byte_offset), len) }
+    }
+
+    #[inline]
+    pub fn dev_offset(&self, byte_offset: usize) -> *mut c_void {
+        debug_assert!(byte_offset <= self.len);
+        unsafe { self.dev_ptr.cast::<u8>().add(byte_offset).cast() }
+    }
+}
+
+impl Drop for MappedHostBuf {
+    fn drop(&mut self) {
+        if !self.host_ptr.is_null() {
+            unsafe {
+                let _ = (self.api.host_free)(self.host_ptr.cast());
+            }
+        }
+    }
+}
+
+/// 128-byte zero-copy mapped pinned host memory for low-latency completion signaling
+/// and small u32 payload readbacks without WDDM hipStreamSynchronize stalls.
+/// Layout: [0] = completion seq (AtomicU32), [1..17] = u32 payload (up to 16 words).
+struct FastWaitSlot {
+    api: Rc<HipApi>,
+    host_ptr: *mut u32,
+    dev_flag: *mut c_void,
+    dev_payload: *mut c_void,
+    seq: std::cell::Cell<u32>,
+}
+
+impl FastWaitSlot {
+    fn try_new(api: &Rc<HipApi>) -> Option<Self> {
+        let get_dev_ptr = api.host_get_device_pointer?;
+        let mut raw = ptr::null_mut();
+        unsafe {
+            if (api.host_malloc)(&mut raw, 128, HIP_HOST_MALLOC_MAPPED) != 0 || raw.is_null() {
+                return None;
+            }
+            let mut dev = ptr::null_mut();
+            if (get_dev_ptr)(&mut dev, raw, 0) != 0 || dev.is_null() {
+                let _ = (api.host_free)(raw);
+                return None;
+            }
+            ptr::write_bytes(raw.cast::<u8>(), 0, 128);
+            Some(Self {
+                api: Rc::clone(api),
+                host_ptr: raw.cast::<u32>(),
+                dev_flag: dev,
+                dev_payload: dev.cast::<u8>().add(4).cast(),
+                seq: std::cell::Cell::new(0),
+            })
+        }
+    }
+
+    #[inline]
+    fn next_seq(&self) -> u32 {
+        let mut s = self.seq.get().wrapping_add(1);
+        if s == 0 {
+            s = 1;
+        }
+        self.seq.set(s);
+        s
+    }
+
+    #[inline]
+    fn flag_atomic(&self) -> &std::sync::atomic::AtomicU32 {
+        unsafe { &*self.host_ptr.cast::<std::sync::atomic::AtomicU32>() }
+    }
+
+    #[inline]
+    fn read_payload(&self, dst: &mut [u32]) {
+        unsafe {
+            let src = self.host_ptr.add(1);
+            for (i, out) in dst.iter_mut().enumerate() {
+                *out = ptr::read_volatile(src.add(i));
+            }
+        }
+    }
+}
+
+impl Drop for FastWaitSlot {
+    fn drop(&mut self) {
+        if !self.host_ptr.is_null() {
+            unsafe {
+                let _ = (self.api.host_free)(self.host_ptr.cast());
+            }
+        }
+    }
+}
+
 pub(crate) struct LoadedModule {
     api: Rc<HipApi>,
     module: *mut c_void,
@@ -554,8 +721,11 @@ pub(crate) struct QwenKernels {
     pub dense_u32: Option<DenseU32Kernels>,
     pub full1:*mut c_void,
     pub full2:*mut c_void,
+    pub sample_groups: *mut c_void,
     pub gpu_sample_pass1: *mut c_void,
     pub gpu_sample_pass2: *mut c_void,
+    pub omega_signal_seq: *mut c_void,
+    pub omega_copy_u32_and_signal: *mut c_void,
 }
 
 impl QwenKernels {
@@ -1008,8 +1178,11 @@ impl QwenKernels {
             _down_mod: down,
             full1:sm.func(c"qwen_full_pass1")?,
             full2:sm.func(c"qwen_full_pass2")?,
+            sample_groups: sm.func(c"qwen_sample_groups")?,
             gpu_sample_pass1: sm.func(c"d2_gpu_sample_pass1")?,
             gpu_sample_pass2: sm.func(c"d2_gpu_sample_pass2")?,
+            omega_signal_seq: sm.func(c"omega_signal_seq")?,
+            omega_copy_u32_and_signal: sm.func(c"omega_copy_u32_and_signal")?,
             _qwen_mod: qm,
             _ordered_mod: ordered,
             gdn_probe: gdn_trace.as_ref().or(probe.as_ref()).filter(|_| trace_gdn)
@@ -1032,6 +1205,8 @@ pub(crate) struct QwenHip {
     pub api: Rc<HipApi>,
     pub stream: *mut c_void,
     pub kernels: QwenKernels,
+    wait_mode: WaitMode,
+    fast_wait: Option<FastWaitSlot>,
     vision_module: std::cell::OnceCell<LoadedModule>,
     pinned_transfer: std::cell::RefCell<Option<PinnedTransfer>>,
 }
@@ -1067,10 +1242,18 @@ impl QwenHip {
                 return Err(e);
             }
         };
+        let wait_mode = WaitMode::from_env();
+        let fast_wait = if wait_mode != WaitMode::Driver {
+            FastWaitSlot::try_new(&api)
+        } else {
+            None
+        };
         Ok(Self {
             api,
             stream,
             kernels,
+            wait_mode,
+            fast_wait,
             vision_module: std::cell::OnceCell::new(),
             pinned_transfer: std::cell::RefCell::new(None),
         })
@@ -1115,8 +1298,115 @@ impl QwenHip {
     }
 
     #[inline]
+    pub fn wait_mode(&self) -> WaitMode {
+        self.wait_mode
+    }
+
+    #[inline]
     pub fn sync(&self) -> Result<()> {
         unsafe { check("hipStreamSynchronize", (self.api.stream_sync)(self.stream)) }
+    }
+
+    #[inline]
+    pub fn stream_query_kick(&self, stream: *mut c_void) -> Result<()> {
+        if let Some(q) = self.api.stream_query {
+            let rc = unsafe { q(stream) };
+            if rc != 0 && rc != HIP_ERROR_NOT_READY {
+                return Err(format!("hipStreamQuery returned HIP error {rc}").into());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn alloc_mapped_host(&self, len: usize) -> Option<MappedHostBuf> {
+        MappedHostBuf::try_new(&self.api, len)
+    }
+
+    fn wait_for_seq(&self, slot: &FastWaitSlot, target: u32) -> Result<()> {
+        if let Some(query) = self.api.stream_query {
+            let rc = unsafe { (query)(self.stream) };
+            if rc != 0 && rc != HIP_ERROR_NOT_READY {
+                return Err(format!("hipStreamQuery returned HIP error {rc}").into());
+            }
+        }
+        let start = std::time::Instant::now();
+        let flag = slot.flag_atomic();
+        loop {
+            if flag.load(std::sync::atomic::Ordering::Acquire) == target {
+                return Ok(());
+            }
+            let elapsed = start.elapsed();
+            if elapsed >= std::time::Duration::from_secs(2) {
+                return self.sync();
+            }
+            match self.wait_mode {
+                WaitMode::Spin => std::hint::spin_loop(),
+                WaitMode::Adaptive => {
+                    if elapsed < std::time::Duration::from_millis(2) {
+                        std::hint::spin_loop();
+                    } else {
+                        std::thread::yield_now();
+                    }
+                }
+                WaitMode::Driver => return self.sync(),
+            }
+        }
+    }
+
+    /// Low-latency stream wait when `OMEGA_HIP_WAIT_MODE=spin|adaptive` and mapped pinned memory
+    /// is available; otherwise falls back to `hipStreamSynchronize`.
+    #[allow(dead_code)]
+    pub fn sync_fast(&self) -> Result<()> {
+        let Some(slot) = &self.fast_wait else {
+            return self.sync();
+        };
+        let mut dev_flag = slot.dev_flag;
+        let mut seq = slot.next_seq();
+        let mut args = [
+            std::ptr::addr_of_mut!(dev_flag).cast(),
+            std::ptr::addr_of_mut!(seq).cast(),
+        ];
+        unsafe {
+            self.launch(self.kernels.omega_signal_seq, (1, 1, 1), (32, 1, 1), 0, self.stream, &mut args)?;
+        }
+        self.wait_for_seq(slot, seq)
+    }
+
+    /// Copy up to 16 `u32` words directly from device memory into mapped pinned host memory
+    /// on the compute stream and wait via low-latency polling. Returns `Ok(false)` when
+    /// `OMEGA_HIP_WAIT_MODE=driver` or mapped host pointers are unavailable.
+    pub fn read_u32_fast(&self, dev_src: *mut c_void, dst: &mut [u32]) -> Result<bool> {
+        let Some(slot) = &self.fast_wait else {
+            return Ok(false);
+        };
+        if dst.is_empty() || dst.len() > 16 {
+            return Ok(false);
+        }
+        let mut src = dev_src;
+        let mut dev_dst = slot.dev_payload;
+        let mut count = dst.len() as i32;
+        let mut dev_flag = slot.dev_flag;
+        let mut seq = slot.next_seq();
+        let mut args = [
+            std::ptr::addr_of_mut!(src).cast(),
+            std::ptr::addr_of_mut!(dev_dst).cast(),
+            std::ptr::addr_of_mut!(count).cast(),
+            std::ptr::addr_of_mut!(dev_flag).cast(),
+            std::ptr::addr_of_mut!(seq).cast(),
+        ];
+        unsafe {
+            self.launch(
+                self.kernels.omega_copy_u32_and_signal,
+                (1, 1, 1),
+                (32, 1, 1),
+                0,
+                self.stream,
+                &mut args,
+            )?;
+        }
+        self.wait_for_seq(slot, seq)?;
+        slot.read_payload(dst);
+        Ok(true)
     }
 
     #[inline]
@@ -1687,4 +1977,21 @@ pub(crate) struct MixerBatch {
     pub tail_values: *mut c_void,
     pub scores: *mut c_void,
     pub values: *mut c_void,
+}
+
+#[cfg(test)]
+mod wait_mode_tests {
+    use super::WaitMode;
+
+    #[test]
+    fn parse_wait_mode_defaults_and_variants() {
+        assert_eq!(WaitMode::parse(None), WaitMode::Driver);
+        assert_eq!(WaitMode::parse(Some("")), WaitMode::Driver);
+        assert_eq!(WaitMode::parse(Some("driver")), WaitMode::Driver);
+        assert_eq!(WaitMode::parse(Some("invalid")), WaitMode::Driver);
+        assert_eq!(WaitMode::parse(Some("spin")), WaitMode::Spin);
+        assert_eq!(WaitMode::parse(Some("SPIN")), WaitMode::Spin);
+        assert_eq!(WaitMode::parse(Some("adaptive")), WaitMode::Adaptive);
+        assert_eq!(WaitMode::parse(Some(" Adaptive ")), WaitMode::Adaptive);
+    }
 }

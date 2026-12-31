@@ -1,9 +1,14 @@
-//! Single worker, live GPU prefix + pre-generation checkpoint + multi-slot Host RAM pool.
+//! Single worker, live GPU prefix + pre-generation checkpoint + multi-slot Host RAM pool
+//! + block-shared fixed-grid Radix Prefix Tree (0-bit exact across branches).
 //! KV and raw/pooled Indexer keys are append-only. Mutable recurrence/conv tails
-//! and draft hc_carry are snapshotted per slot; PLE n-grams use the new prompt IDs.
+//! and draft hc_carry are snapshotted per slot and at aligned fixed-grid block boundaries;
+//! PLE n-grams use the new prompt IDs.
 use super::{DeviceBuffer, QwenHip, Result};
 use crate::kv_disk_cache::{DiskKvEntry, KvDiskCache};
+use crate::prefix_budget::{HitKind, PrefixBudget, PrefixTelemetry, publish_stats};
 use crate::qwen35::hip_ctx::PinnedBytes;
+use crate::radix_prefix::{ROOT_NODE, RadixPrefixTree, align_stride};
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::time::Instant;
 
@@ -158,6 +163,16 @@ impl<'a> KvRegion<'a> {
         };
         (units * self.bytes_per_unit).min(self.buf.len())
     }
+
+    /// Byte `(offset, len)` for an aligned token range `[start_tokens .. end_tokens]`.
+    /// Callers must ensure both endpoints are multiples of `unit_div`.
+    pub fn byte_range(&self, start_tokens: usize, end_tokens: usize) -> (usize, usize) {
+        let div = self.unit_div.max(1);
+        debug_assert!(start_tokens % div == 0 && end_tokens % div == 0 && start_tokens <= end_tokens);
+        let start = ((start_tokens / div) * self.bytes_per_unit).min(self.buf.len());
+        let end = ((end_tokens / div) * self.bytes_per_unit).min(self.buf.len());
+        (start, end.saturating_sub(start))
+    }
 }
 
 pub(super) struct ParkedSlot {
@@ -224,52 +239,55 @@ pub(super) struct PrefixPool {
     clock: u64,
     pub active: Prefix,
     parked: Vec<ParkedSlot>,
+    radix: RadixPrefixTree,
     disk: Option<KvDiskCache>,
     last_disk_tokens: Vec<u32>,
+    telemetry: PrefixTelemetry,
 }
 
 impl PrefixPool {
     #[cfg(test)]
     #[allow(dead_code)]
     pub fn from_env(enabled: bool) -> Self {
-        Self::from_env_with_disk(enabled, None)
+        Self::from_env_with_disk(enabled, None, 512)
     }
 
-    pub fn from_env_with_disk(enabled: bool, disk: Option<KvDiskCache>) -> Self {
-        let max_slots = if !enabled {
-            1
-        } else {
-            std::env::var("QWEN4_PREFIX_SLOTS")
-                .ok()
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .unwrap_or(4)
-                .clamp(1, 8)
-        };
-        let ram_mib = std::env::var("QWEN4_PREFIX_RAM_MIB")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(2048)
-            .clamp(128, 16384);
-        let pinned_mib = if !enabled || !QwenHip::pinned_kv_enabled() {
+    pub fn from_env_with_disk(
+        enabled: bool,
+        disk: Option<KvDiskCache>,
+        chunk_width: usize,
+    ) -> Self {
+        let budget = PrefixBudget::resolve("QWEN4", enabled, QwenHip::pinned_kv_enabled());
+        let radix_disabled = std::env::var("OMEGA_RADIX_CACHE").as_deref() == Ok("0")
+            || std::env::var("QWEN4_RADIX_STRIDE").as_deref() == Ok("0");
+        let radix_stride = if !enabled
+            || budget.max_slots <= 1
+            || budget.ram_budget_bytes == 0
+            || radix_disabled
+            || chunk_width == 0
+        {
             0
         } else {
-            std::env::var("OMEGA_PINNED_KV_MIB")
+            let req = std::env::var("QWEN4_RADIX_STRIDE")
                 .ok()
                 .and_then(|v| v.trim().parse::<usize>().ok())
-                .unwrap_or(512)
-                .min(ram_mib)
-                .min(4096)
+                .unwrap_or(2048);
+            align_stride(req, chunk_width)
         };
-        Self {
-            max_slots,
-            ram_budget_bytes: ram_mib * 1024 * 1024,
-            pinned_budget_bytes: pinned_mib * 1024 * 1024,
+        let pool = Self {
+            max_slots: budget.max_slots,
+            ram_budget_bytes: budget.ram_budget_bytes,
+            pinned_budget_bytes: budget.pinned_budget_bytes,
             clock: 0,
             active: Prefix::default(),
             parked: Vec::new(),
+            radix: RadixPrefixTree::new(radix_stride),
             disk: if enabled { disk } else { None },
             last_disk_tokens: Vec::new(),
-        }
+            telemetry: PrefixTelemetry::new("qwen4"),
+        };
+        pool.publish_telemetry();
+        pool
     }
 
     pub fn max_slots(&self) -> usize {
@@ -280,8 +298,24 @@ impl PrefixPool {
         self.ram_budget_bytes / (1024 * 1024)
     }
 
-    fn used_ram_bytes(&self) -> usize {
+    pub fn pinned_budget_mib(&self) -> usize {
+        self.pinned_budget_bytes / (1024 * 1024)
+    }
+
+    pub fn radix_stride(&self) -> usize {
+        self.radix.stride()
+    }
+
+    pub fn radix_resolve_prefix(&self, prefix_tokens: &[u32]) -> Option<u64> {
+        self.radix.resolve_exact_prefix(prefix_tokens)
+    }
+
+    fn parked_ram_bytes(&self) -> usize {
         self.parked.iter().map(ParkedSlot::bytes).sum()
+    }
+
+    fn used_ram_bytes(&self) -> usize {
+        self.parked_ram_bytes().saturating_add(self.radix.total_bytes())
     }
 
     fn used_pinned_bytes(&self) -> usize {
@@ -290,6 +324,32 @@ impl PrefixPool {
             .filter(|s| s.is_pinned())
             .map(ParkedSlot::bytes)
             .sum()
+    }
+
+    fn publish_telemetry(&self) {
+        publish_stats(self.telemetry.to_json(
+            self.used_ram_bytes(),
+            self.ram_budget_bytes,
+            self.used_pinned_bytes(),
+            self.pinned_budget_bytes,
+            self.parked.len(),
+            self.max_slots,
+            self.radix.len(),
+            self.radix.total_bytes(),
+            self.radix.stride(),
+        ));
+    }
+
+    fn collect_ancestors(&self, mut id: u64) -> HashSet<u64> {
+        let mut set = HashSet::new();
+        while id != ROOT_NODE {
+            set.insert(id);
+            match self.radix.get(id) {
+                Some(node) => id = node.parent,
+                None => break,
+            }
+        }
+        set
     }
 
     /// Demote oldest pinned parked slots to pageable Host RAM until `incoming_bytes` (+ any
@@ -324,7 +384,7 @@ impl PrefixPool {
             <= self.pinned_budget_bytes
     }
 
-    fn take_best_parked(&mut self, prompt: &[u32], mm_key: u64) -> Option<(ParkedSlot, usize, bool)> {
+    fn find_best_parked_idx(&self, prompt: &[u32], mm_key: u64) -> Option<(usize, usize, bool)> {
         let mut best: Option<(usize, usize, bool)> = None;
         for (i, slot) in self.parked.iter().enumerate() {
             if slot.mm_key != mm_key {
@@ -347,17 +407,30 @@ impl PrefixPool {
                 }
             }
         }
-        best.map(|(idx, len, use_cp)| (self.parked.swap_remove(idx), len, use_cp))
+        best
     }
 
+    #[cfg(test)]
+    fn take_best_parked(&mut self, prompt: &[u32], mm_key: u64) -> Option<(ParkedSlot, usize, bool)> {
+        self.find_best_parked_idx(prompt, mm_key)
+            .map(|(idx, len, use_cp)| (self.parked.swap_remove(idx), len, use_cp))
+    }
+
+    #[cfg(test)]
     fn evict_for(&mut self, incoming_bytes: usize) -> bool {
+        self.evict_for_slot_with_protected(incoming_bytes, &HashSet::new())
+    }
+
+    fn evict_for_slot_with_protected(
+        &mut self,
+        incoming_bytes: usize,
+        protected: &HashSet<u64>,
+    ) -> bool {
         let max_parked = self.max_slots.saturating_sub(1);
         if max_parked == 0 || incoming_bytes > self.ram_budget_bytes {
             return false;
         }
-        while self.parked.len() >= max_parked
-            || self.used_ram_bytes() + incoming_bytes > self.ram_budget_bytes
-        {
+        while self.parked.len() >= max_parked {
             let Some((lru_idx, _)) = self
                 .parked
                 .iter()
@@ -368,8 +441,46 @@ impl PrefixPool {
             };
             self.parked.swap_remove(lru_idx);
         }
+        while self.used_ram_bytes().saturating_add(incoming_bytes) > self.ram_budget_bytes {
+            if let Some((lru_idx, _)) = self
+                .parked
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, s)| s.last_used)
+            {
+                self.parked.swap_remove(lru_idx);
+            } else if self.radix.evict_oldest_leaf(protected) == 0 {
+                break;
+            }
+        }
         self.parked.len() < max_parked
-            && self.used_ram_bytes() + incoming_bytes <= self.ram_budget_bytes
+            && self.used_ram_bytes().saturating_add(incoming_bytes) <= self.ram_budget_bytes
+    }
+
+    fn evict_for_radix_block(
+        &mut self,
+        incoming_bytes: usize,
+        protected: &HashSet<u64>,
+    ) -> bool {
+        if self.max_slots <= 1 || incoming_bytes > self.ram_budget_bytes {
+            return false;
+        }
+        while self.used_ram_bytes().saturating_add(incoming_bytes) > self.ram_budget_bytes {
+            if self.radix.evict_oldest_leaf(protected) > 0 {
+                continue;
+            }
+            if let Some((lru_idx, _)) = self
+                .parked
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, s)| s.last_used)
+            {
+                self.parked.swap_remove(lru_idx);
+            } else {
+                break;
+            }
+        }
+        self.used_ram_bytes().saturating_add(incoming_bytes) <= self.ram_budget_bytes
     }
 
     /// Clear the active slot metadata when live GPU KV/DeltaNet/PLE state is overwritten
@@ -379,6 +490,89 @@ impl PrefixPool {
         self.active.consumed.clear();
         self.active.checkpoint = 0;
         self.active.mm_key = 0;
+    }
+
+    /// Capture one aligned fixed-grid block `[block_start .. block_end]` into the shared Radix tree.
+    /// Zero-cost no-op if this `(parent, block_tokens)` node already exists in the tree.
+    pub fn capture_radix_block(
+        &mut self,
+        parent: u64,
+        block_tokens: &[u32],
+        block_start: usize,
+        block_end: usize,
+        hip: &QwenHip,
+        snapshot: &Snapshot<'_>,
+        kv_regions: &[KvRegion<'_>],
+    ) -> Result<Option<u64>> {
+        if !self.radix.enabled() || kv_regions.is_empty() || block_tokens.len() != self.radix.stride() {
+            return Ok(None);
+        }
+        if let Some(existing) = self.radix.find_child(parent, block_tokens) {
+            self.radix.touch(existing);
+            self.publish_telemetry();
+            return Ok(Some(existing));
+        }
+
+        let mut_bytes = snapshot.total_bytes();
+        let kv_ranges: Vec<(usize, usize)> = kv_regions
+            .iter()
+            .map(|r| r.byte_range(block_start, block_end))
+            .collect();
+        let kv_lens: Vec<usize> = kv_ranges.iter().map(|&(_, len)| len).collect();
+        let kv_total: usize = kv_lens.iter().sum();
+        let needed = mut_bytes.saturating_add(kv_total);
+        let protected = self.collect_ancestors(parent);
+        if !self.evict_for_radix_block(needed, &protected) {
+            return Ok(None);
+        }
+
+        // Pre-allocate and fault host pages on CPU while GPU finishes the prefill chunk.
+        let mut end_mutable = vec![0u8; mut_bytes];
+        let mut kv_delta = vec![0u8; kv_total];
+        hip.sync()?;
+        let t0 = Instant::now();
+        {
+            let mut ops: Vec<(*mut c_void, &mut [u8])> =
+                Vec::with_capacity(snapshot.buffers.len() + kv_regions.len());
+            let mut rem = end_mutable.as_mut_slice();
+            for buf in &snapshot.buffers {
+                let (head, tail) = rem.split_at_mut(buf.len());
+                if !head.is_empty() {
+                    ops.push((buf.ptr(), head));
+                }
+                rem = tail;
+            }
+            let mut krem = kv_delta.as_mut_slice();
+            for (region, &(off, len)) in kv_regions.iter().zip(&kv_ranges) {
+                let (head, tail) = krem.split_at_mut(len);
+                if !head.is_empty() {
+                    ops.push((region.buf.offset(off), head));
+                }
+                krem = tail;
+            }
+            hip.copy_d2h_batched(&mut ops)?;
+        }
+        let park_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let inserted = self.radix.insert_block(
+            parent,
+            block_tokens.to_vec(),
+            kv_delta,
+            kv_lens,
+            end_mutable,
+        );
+        self.telemetry.record_park(park_ms);
+        self.publish_telemetry();
+        if std::env::var("OMEGA_KV_TIMING").as_deref() == Ok("1") {
+            eprintln!(
+                "KV_TIMING qwen4 radix_capture range={}..{} bytes={} blocks={} ms={:.3}",
+                block_start,
+                block_end,
+                needed,
+                self.radix.len(),
+                park_ms
+            );
+        }
+        Ok(inserted)
     }
 
     fn capture_slot(
@@ -509,7 +703,7 @@ impl PrefixPool {
         }
     }
 
-    fn park_active(
+    fn park_active_with_protected(
         &mut self,
         old: Prefix,
         hip: &QwenHip,
@@ -517,6 +711,7 @@ impl PrefixPool {
         kv_regions: &[KvRegion<'_>],
         dflash: Option<(&DeviceBuffer, usize)>,
         extra_pinned: usize,
+        protected: &HashSet<u64>,
     ) -> Result<()> {
         let n = old.consumed.len();
         if n == 0 {
@@ -527,7 +722,7 @@ impl PrefixPool {
         let kv_bytes: usize = kv_regions.iter().map(|r| r.byte_len(n)).sum();
         let df_bytes = dflash.map_or(0, |(buf, _)| buf.len());
         let needed = mut_bytes + kv_bytes + df_bytes;
-        let fits_ram = self.max_slots > 1 && self.evict_for(needed);
+        let fits_ram = self.max_slots > 1 && self.evict_for_slot_with_protected(needed, protected);
         let want_disk = self.disk.as_ref().is_some_and(|d| n >= d.min_tokens());
         if !fits_ram && !want_disk {
             return Ok(());
@@ -535,13 +730,15 @@ impl PrefixPool {
         let try_pinned = fits_ram && self.reserve_pinned_budget_with_reserved(needed, extra_pinned);
         let t0 = Instant::now();
         let mut slot = Self::capture_slot(old, hip, snapshot, kv_regions, dflash, try_pinned)?;
+        let park_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        self.telemetry.record_park(park_ms);
         if std::env::var("OMEGA_KV_TIMING").as_deref() == Ok("1") {
             eprintln!(
                 "KV_TIMING qwen4 park tokens={} bytes={} pinned={} ms={:.3}",
                 slot.tokens.len(),
                 slot.bytes(),
                 usize::from(slot.is_pinned()),
-                t0.elapsed().as_secs_f64() * 1000.0
+                park_ms
             );
         }
         if want_disk {
@@ -611,6 +808,68 @@ impl PrefixPool {
             Ok(slot) => self.persist_slot_to_disk(&slot),
             Err(e) => eprintln!("Qwen4 disk KV flush skipped: {e}"),
         }
+    }
+
+    fn restore_radix_path_to_gpu(
+        &self,
+        hip: &QwenHip,
+        snap: &Snapshot<'_>,
+        kv_regions: &[KvRegion<'_>],
+        dflash: &mut Option<(&DeviceBuffer, &mut usize)>,
+        path: &[u64],
+        gpu_kv_intact: bool,
+    ) -> Result<()> {
+        let stride = self.radix.stride();
+        let leaf_id = *path.last().ok_or("empty radix restore path")?;
+        let leaf = self.radix.get(leaf_id).ok_or("missing radix leaf node")?;
+        if leaf.end_mutable.len() != snap.total_bytes() {
+            return Err(format!(
+                "Qwen4 radix mutable size mismatch: {} vs {}",
+                leaf.end_mutable.len(),
+                snap.total_bytes()
+            )
+            .into());
+        }
+        let mut ops: Vec<(*mut c_void, &[u8])> = Vec::with_capacity(
+            snap.buffers.len() + if gpu_kv_intact { 0 } else { path.len() * kv_regions.len() },
+        );
+        let mut moff = 0usize;
+        for buf in &snap.buffers {
+            let len = buf.len();
+            if len > 0 {
+                ops.push((buf.ptr(), &leaf.end_mutable[moff..moff + len]));
+                moff += len;
+            }
+        }
+        if !gpu_kv_intact {
+            for &nid in path {
+                let node = self.radix.get(nid).ok_or("missing radix ancestor node")?;
+                if node.kv_lens.len() != kv_regions.len() {
+                    return Err("Qwen4 radix KV region count mismatch".into());
+                }
+                let block_start = (node.depth - 1) * stride;
+                let block_end = node.depth * stride;
+                let mut koff = 0usize;
+                for (region, &saved_len) in kv_regions.iter().zip(&node.kv_lens) {
+                    let (dev_off, expected_len) = region.byte_range(block_start, block_end);
+                    if saved_len != expected_len {
+                        return Err(format!(
+                            "Qwen4 radix KV block length mismatch: {} vs {}",
+                            saved_len, expected_len
+                        )
+                        .into());
+                    }
+                    if saved_len > 0 {
+                        ops.push((region.buf.offset(dev_off), &node.kv_delta[koff..koff + saved_len]));
+                    }
+                    koff += saved_len;
+                }
+            }
+        }
+        if let Some((_, df_len)) = dflash.as_mut() {
+            **df_len = 0;
+        }
+        hip.copy_h2d_batched(&ops)
     }
 
     fn restore_parked_slot_to_gpu(
@@ -794,7 +1053,8 @@ impl PrefixPool {
     }
 
     /// Begin a new request: returns `cache_n` (number of prompt tokens already valid on GPU).
-    /// Handles Tier-1 live GPU reuse, Tier-2 Host RAM park/restore, and Tier-3 NVMe disk restore.
+    /// Chooses the longest exact match across Tier-1 GPU live/checkpoint, Tier-1.5/2 parked RAM,
+    /// block-shared Radix Tree (with zero-KV-copy GPU fast path), and Tier-3 NVMe disk.
     /// Synchronizes optional DFlash 2 KV ring & position (`dflash`) on rewind, park/restore, and reset.
     #[allow(dead_code)]
     pub fn begin(
@@ -818,49 +1078,201 @@ impl PrefixPool {
         mut dflash: Option<(&DeviceBuffer, &mut usize)>,
     ) -> Result<usize> {
         let old = std::mem::take(&mut self.active);
-        if old.mm_key == mm_key {
-            match Prefix::match_tokens(&old.consumed, old.checkpoint, prompt) {
-                Resume::Live(n) => return Ok(n),
-                Resume::Restore(c) => {
-                    snapshot
-                        .ok_or("missing Qwen4 checkpoint")?
-                        .transfer(hip, true)?;
+        let active_resume = if old.mm_key == mm_key {
+            Prefix::match_tokens(&old.consumed, old.checkpoint, prompt)
+        } else {
+            Resume::Reset
+        };
+        let active_len = match active_resume {
+            Resume::Live(n) | Resume::Restore(n) => n,
+            Resume::Reset => 0,
+        };
+
+        let Some(snap) = snapshot else {
+            match active_resume {
+                Resume::Live(n) => {
+                    self.telemetry.record_checkout(HitKind::GpuLive, n, 0.0);
+                    self.publish_telemetry();
+                    return Ok(n);
+                }
+                Resume::Restore(_) => return Err("missing Qwen4 checkpoint".into()),
+                Resume::Reset => {
                     if let Some((_, df_len)) = dflash.as_mut() {
                         **df_len = 0;
                     }
+                    self.telemetry.record_checkout(HitKind::Miss, 0, 0.0);
+                    self.publish_telemetry();
+                    return Ok(0);
+                }
+            }
+        };
+
+        // Evaluate in-memory candidates (Parked RAM slots & block-shared Radix tree).
+        let parked_cand = if self.max_slots > 1 {
+            self.find_best_parked_idx(prompt, mm_key)
+        } else {
+            None
+        };
+        let parked_len = parked_cand.map_or(0, |(_, len, _)| len);
+
+        let radix_cand = if mm_key == 0 && self.radix.enabled() {
+            self.radix.find_longest_prefix(prompt)
+        } else {
+            None
+        };
+        let radix_len = radix_cand.as_ref().map_or(0, |m| m.match_len);
+
+        let best_mem_len = active_len.max(parked_len).max(radix_len);
+
+        // Tier-3 NVMe check: only loads payload if a disk entry strictly beats all GPU/RAM/Radix matches.
+        if mm_key == 0 {
+            if let Some(disk) = &self.disk {
+                let t0 = Instant::now();
+                if let Some((entry, match_len, use_cp)) = disk.load_best(|toks, cp, has_cp| {
+                    match Prefix::match_tokens(toks, cp, prompt) {
+                        Resume::Live(len) if len > best_mem_len => Some((len, false)),
+                        Resume::Restore(len) if has_cp && len > best_mem_len => Some((len, true)),
+                        _ => None,
+                    }
+                }) {
+                    if !old.consumed.is_empty() {
+                        let df_snap = dflash.as_ref().map(|(ring, df_len)| (*ring, **df_len));
+                        self.park_active_with_protected(
+                            old,
+                            hip,
+                            snap,
+                            kv_regions,
+                            df_snap,
+                            0,
+                            &HashSet::new(),
+                        )?;
+                    }
+                    Self::restore_slot_to_gpu(
+                        hip,
+                        snap,
+                        kv_regions,
+                        &mut dflash,
+                        &entry.live_mutable,
+                        entry.checkpoint_mutable.as_deref(),
+                        &entry.kv_slices,
+                        entry.live_dflash.as_ref(),
+                        match_len,
+                        use_cp,
+                    )?;
+                    self.last_disk_tokens = entry.tokens;
+                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    self.telemetry.record_checkout(HitKind::Disk, match_len, ms);
+                    self.publish_telemetry();
+                    eprintln!(
+                        "Qwen4 disk KV hit: restored {match_len} tokens (use_cp={use_cp}) in {:.1} ms",
+                        ms
+                    );
+                    return Ok(match_len);
+                }
+            }
+        }
+
+        // Tier-1 GPU wins on tie or greater length (zero Host-to-Device transfer).
+        if active_len > 0 && active_len >= parked_len && active_len >= radix_len {
+            match active_resume {
+                Resume::Live(n) => {
+                    self.telemetry.record_checkout(HitKind::GpuLive, n, 0.0);
+                    self.publish_telemetry();
+                    return Ok(n);
+                }
+                Resume::Restore(c) => {
+                    let t0 = Instant::now();
+                    snap.transfer(hip, true)?;
+                    if let Some((_, df_len)) = dflash.as_mut() {
+                        **df_len = 0;
+                    }
+                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    self.telemetry.record_checkout(HitKind::GpuCheckpoint, c, ms);
+                    self.publish_telemetry();
                     return Ok(c);
                 }
                 Resume::Reset => {}
             }
         }
 
-        let Some(snap) = snapshot else {
+        if self.max_slots <= 1 {
             if let Some((_, df_len)) = dflash.as_mut() {
                 **df_len = 0;
             }
-            return Ok(0);
-        };
-        if self.max_slots <= 1 && (mm_key != 0 || self.disk.is_none()) {
-            if let Some((_, df_len)) = dflash.as_mut() {
-                **df_len = 0;
-            }
+            self.telemetry.record_checkout(HitKind::Miss, 0, 0.0);
+            self.publish_telemetry();
             return Ok(0);
         }
 
-        // 1. Pop best matching parked RAM slot BEFORE parking `old`, so `old` never evicts it.
-        let ram_hit = self.take_best_parked(prompt, mm_key);
+        // Choose between Parked RAM slot and Radix Tree (longest wins; Parked wins on tie to keep DFlash ring).
+        if radix_len > parked_len {
+            let rm = radix_cand.unwrap();
+            let gpu_kv_intact = old.mm_key == 0
+                && old.consumed.len() >= rm.match_len
+                && old.consumed[..rm.match_len] == prompt[..rm.match_len];
+            let protected: HashSet<u64> = rm.path.iter().copied().collect();
+            if !old.consumed.is_empty() && (!gpu_kv_intact || old.consumed.len() > rm.match_len) {
+                let df_snap = dflash.as_ref().map(|(ring, df_len)| (*ring, **df_len));
+                self.park_active_with_protected(
+                    old,
+                    hip,
+                    snap,
+                    kv_regions,
+                    df_snap,
+                    0,
+                    &protected,
+                )?;
+            }
+            let t0 = Instant::now();
+            self.restore_radix_path_to_gpu(
+                hip,
+                snap,
+                kv_regions,
+                &mut dflash,
+                &rm.path,
+                gpu_kv_intact,
+            )?;
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let kind = if gpu_kv_intact {
+                HitKind::GpuRadix
+            } else {
+                HitKind::RamRadix
+            };
+            self.telemetry.record_checkout(kind, rm.match_len, ms);
+            self.publish_telemetry();
+            if std::env::var("OMEGA_KV_TIMING").as_deref() == Ok("1") {
+                eprintln!(
+                    "KV_TIMING qwen4 {} tokens={} blocks={} gpu_kv_intact={} ms={:.3}",
+                    kind.as_str(),
+                    rm.match_len,
+                    rm.path.len(),
+                    usize::from(gpu_kv_intact),
+                    ms
+                );
+            }
+            return Ok(rm.match_len);
+        }
+
+        // Pop winning parked RAM slot BEFORE parking `old`, so `old` never evicts it.
+        let ram_hit = parked_cand.map(|(idx, len, use_cp)| (self.parked.swap_remove(idx), len, use_cp));
         let hit_pinned = ram_hit
             .as_ref()
             .filter(|(s, _, _)| s.is_pinned())
             .map_or(0, |(s, _, _)| s.bytes());
 
-        // 2. Park the current live GPU session into Host RAM (and disk if eligible) while GPU still holds it intact.
         if !old.consumed.is_empty() {
             let df_snap = dflash.as_ref().map(|(ring, df_len)| (*ring, **df_len));
-            self.park_active(old, hip, snap, kv_regions, df_snap, hit_pinned)?;
+            self.park_active_with_protected(
+                old,
+                hip,
+                snap,
+                kv_regions,
+                df_snap,
+                hit_pinned,
+                &HashSet::new(),
+            )?;
         }
 
-        // 3a. Restore matching parked slot from Host RAM to GPU.
         if let Some((slot, match_len, use_cp)) = ram_hit {
             let t0 = Instant::now();
             Self::restore_parked_slot_to_gpu(
@@ -872,54 +1284,31 @@ impl PrefixPool {
                 match_len,
                 use_cp,
             )?;
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let kind = if use_cp {
+                HitKind::RamCheckpoint
+            } else {
+                HitKind::RamLive
+            };
+            self.telemetry.record_checkout(kind, match_len, ms);
+            self.publish_telemetry();
             if std::env::var("OMEGA_KV_TIMING").as_deref() == Ok("1") {
                 eprintln!(
                     "KV_TIMING qwen4 restore tokens={} bytes={} pinned={} ms={:.3}",
                     match_len,
                     slot.bytes(),
                     usize::from(slot.is_pinned()),
-                    t0.elapsed().as_secs_f64() * 1000.0
+                    ms
                 );
             }
             return Ok(match_len);
         }
 
-        // 3b. Tier-3 fallback: restore matching session from NVMe disk cache (text-only).
-        if mm_key == 0 {
-        if let Some(disk) = &self.disk {
-            let t0 = Instant::now();
-            if let Some((entry, match_len, use_cp)) = disk.load_best(|toks, cp, has_cp| {
-                match Prefix::match_tokens(toks, cp, prompt) {
-                    Resume::Live(len) => Some((len, false)),
-                    Resume::Restore(len) if has_cp => Some((len, true)),
-                    _ => None,
-                }
-            }) {
-                Self::restore_slot_to_gpu(
-                    hip,
-                    snap,
-                    kv_regions,
-                    &mut dflash,
-                    &entry.live_mutable,
-                    entry.checkpoint_mutable.as_deref(),
-                    &entry.kv_slices,
-                    entry.live_dflash.as_ref(),
-                    match_len,
-                    use_cp,
-                )?;
-                self.last_disk_tokens = entry.tokens;
-                eprintln!(
-                    "Qwen4 disk KV hit: restored {match_len} tokens (use_cp={use_cp}) in {:.1} ms",
-                    t0.elapsed().as_secs_f64() * 1000.0
-                );
-                return Ok(match_len);
-            }
-        }
-        }
-
         if let Some((_, df_len)) = dflash.as_mut() {
             **df_len = 0;
         }
+        self.telemetry.record_checkout(HitKind::Miss, 0, 0.0);
+        self.publish_telemetry();
         Ok(0)
     }
 
@@ -964,8 +1353,10 @@ mod tests {
             clock: 0,
             active: Prefix::default(),
             parked: Vec::new(),
+            radix: RadixPrefixTree::new(0),
             disk: None,
             last_disk_tokens: Vec::new(),
+            telemetry: PrefixTelemetry::new("qwen4"),
         };
         let make_slot = |tokens: Vec<u32>, cp: usize, sz: usize, ts: u64, pinned: bool| {
             let cp_len = if cp > 0 { 4 } else { 0 };
@@ -1032,5 +1423,41 @@ mod tests {
             last_used: 4,
         };
         assert_eq!(with_df.bytes(), 34);
+    }
+
+    #[test]
+    fn unified_budget_coordinates_parked_slots_and_radix_blocks() {
+        let mut pool = PrefixPool {
+            max_slots: 8,
+            ram_budget_bytes: 200,
+            pinned_budget_bytes: 0,
+            clock: 0,
+            active: Prefix::default(),
+            parked: Vec::new(),
+            radix: RadixPrefixTree::new(4),
+            disk: None,
+            last_disk_tokens: Vec::new(),
+            telemetry: PrefixTelemetry::new("qwen4"),
+        };
+        let n0 = pool
+            .radix
+            .insert_block(ROOT_NODE, vec![1, 2, 3, 4], vec![0; 40], vec![40], vec![0; 40])
+            .unwrap();
+        let n1 = pool
+            .radix
+            .insert_block(n0, vec![5, 6, 7, 8], vec![0; 40], vec![40], vec![0; 40])
+            .unwrap();
+        assert_eq!(pool.used_ram_bytes(), 160);
+
+        // Protecting [n0, n1] while parking a 60B slot cannot fit (160+60 > 200) -> returns false without evicting protected radix nodes.
+        let protected: HashSet<u64> = [n0, n1].into_iter().collect();
+        assert!(!pool.evict_for_slot_with_protected(60, &protected));
+        assert_eq!(pool.radix.len(), 2);
+
+        // Unprotected eviction drops oldest leaf n1 (80B), leaving n0 (80B) so 80+60<=200 fits.
+        assert!(pool.evict_for_slot_with_protected(60, &HashSet::new()));
+        assert_eq!(pool.radix.len(), 1);
+        assert!(pool.radix.get(n0).is_some());
+        assert!(pool.radix.get(n1).is_none());
     }
 }

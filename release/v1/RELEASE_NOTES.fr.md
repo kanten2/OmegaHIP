@@ -1,44 +1,46 @@
-# OmegaHIP v0.1.7 for Windows x64
+# OmegaHIP v0.1.8 for Windows x64
 
-**Décodage bit-exact Qwen3.6-35B-A3B jusqu’à 183 tok/s (+39,6 %), accélération des 3 modèles denses, cache KV Pinned+NVMe à 3 niveaux sur les 7 modèles et Tool Calling natif + Vision pour Inkling 2 Mini.**
+**Entrées longues plus rapides pour Qwen4 et Muse, cache des préfixes communs et API Messages d’Anthropic**
 
-Les empreintes identiques portent sur les tests texte listés. Vision utilise FP16 WMMA sur RDNA3 et peut modifier l’OCR ou les réponses (`OMEGA_VISION_WMMA=0` pour revenir en arrière).
+Commencez en mode Standard. Pour les longs documents, essayez le mode Rapide dans la barre de saisie. Le changement d’arrondi peut modifier la réponse.
 
-L’interface web intégrée prend en charge 10 langues (English, 日本語, 简体中文, 繁體中文, 한국어, Español, Português (Brasil), Deutsch, Français, English (Australia)).
+![Traitement des entrées de 32K · RX 7900 XTX](../../docs/images/v018-prefill-en.png)
 
-![Gains de vitesse pour Qwen4, Qwen3.6 et Muse Glimmer 1.5 (RX 7900 XTX)](../../docs/images/v017-3models-en.png)
+## Traitement des entrées de 32K
 
-## Qwen4-35B-A3B · DFlash 2 · Vitesse de génération (tok/s)
+RX 7900 XTX 24 GiB · T = 0 · E7 `78194915` · llama-benchy · ctx 33792 · Qwen4 thinking off / Muse low
 
-RX 7900 XTX · Q8_0 draft · `ctx=4096` · `temperature=0` · ABBA (OFF → ON → ON → OFF) · `6222F619`
+| Modèle | Standard | Rapide |
+|---|---:|---:|
+| Qwen4-35B-A3B UD-IQ4_XS | 3334 | **5008** |
+| Muse Glimmer 1.5 30B INT4-Q4_K | 790 | **1397** |
 
-| Quantification | Phase 20 | Prose | Japonais | Python | Suites |
-|---|---|---:|---:|---:|---:|
-| `UD-IQ4_XS` | OFF | 210,37 | 192,36 | 264,77 | 266,48 |
-| `UD-IQ4_XS` | ON | **226,71** | **207,10** | **290,86** | **286,69** |
-| `UD-IQ3_XXS` | OFF | 198,92 | 205,46 | 245,60 | 364,11 |
-| `UD-IQ3_XXS` | ON | **214,97** | **222,69** | **286,66** | **411,55** |
+Débit d’entrée en token/s, moyenne de deux essais avec la version de test E7 et 32 768 jetons, sans génération spéculative ni réutilisation du cache KV.
 
-Phase 20 ne s’active que si une RX 7900 XTX est détectée. Phase 20 a accéléré les huit tests dans les deux ordres. Si la mémoire épinglée ne peut pas être allouée, les transferts deviennent synchrones. `QWEN4_PHASE20=0` prime sur les réglages individuels.
+## Nouveautés
 
-Pour les 32 essais, les 12 premiers chiffres hexadécimaux du SHA-256 de la sortie correspondaient à ceux de M1. Un test distinct sur 11 entrées par quantification a confirmé que les logits FP32 des 248 320 éléments du vocabulaire étaient identiques bit à bit à ceux de M1 sur 934 positions.
+- Sur la RX 7900 XTX, Qwen4 utilise Block-32 en mode Standard. Avec le modèle auxiliaire Q4_K_M à cinq couches, DFlash 2 partage les poids lors de la vérification de plusieurs jetons. Muse Glimmer traite plus vite les textes longs en mode Rapide et corrige un problème de stabilité à 32K en mode Standard avec DFlash 2.
+- Qwen4 et Muse réutilisent les préfixes communs si le budget de RAM le permet. Les clients compatibles peuvent demander du JSON ou un flux d’événements via `POST /v1/messages`.
 
-**ABBA + BAAB** (`F86CF897` → `6222F619`) — Avec Phase 20 activée dans les deux versions, le temps total de génération a augmenté de 0,025 % après correction. Le débit en japonais avec IQ4_XS a baissé de 0,62 %.
+## Qualité des réponses
 
-## Nouveautés principales
+Qwen4-35B-A3B UD-IQ4_XS · E7 `78194915` · T = 0 · ctx 33792 · thinking / MTP / DFlash 2 OFF
 
-- **Qwen3.6-35B-A3B jusqu’à 183 tok/s (+38,0 % à +39,6 %, 100 % SHA-256 identique)** : GEMV `Q8_0` Wave-per-row 32 voies coalescentes, LDS `uint4` 128 bits et chemins MoE fusionnés atteignent **183,03 tok/s** sur `ja_256` et **181,66 tok/s** sur `gen_512` (`-1,103 s`) sur RX 7900 XTX (16/16 passes ABBA identiques, `0 B` VRAM en plus, `QWEN35_MOE_FAST=0`).
-- **Accélération bit-exacte du décodage et du prefill WMMA long sur modèles denses** : Décodage `Qwen3.5-9B` **98,9 → 108,0 tok/s (+9,3 %)**, `Qwen3.8-27B` **42,7 → 43,7 tok/s (+2,3 %)**, `Qwen3.5-27B-Q3_K_M` **49,7 → 50,5 tok/s (+1,6 %)** (36/36 SHA-256 identiques) ; prefill WMMA long (`TILE=128`, 3 982 tok) jusqu’à **2 196 tok/s (+75,2 %)** sur 9B, **616 tok/s (+39,6 %)** sur 3.8-27B, **680 tok/s (+51,6 %)** sur Q3_K_M et **1 607 tok/s (+78,2 %)** sur Qwen3.6 (`QWEN35_MOE_GEMM=1`).
-- **Cache KV Pinned + NVMe `.okv` à 3 niveaux unifié sur les 7 modèles** : Intègre les 4 modèles `qwen35` (GPU → RAM épinglée → NVMe SSD) avec budget LRU strict, reprise sécurisée sur erreur DMA et pré-validation `.okv`.
-- **HIP Graphs et validation de contrat WMMA 5 ISA** : Graphes de vérification multi-largeurs Qwen4 (`active = 2 / 3 / 4`), Verify Graph DFlash 2 + Post-Norm fusionnée Muse (`MUSE_VERIFY_GRAPH=1`, +1,8 % à +2,9 %, jusqu’à **290,3 tok/s**, 16/16 identiques) et contrôle automatique **700/700** (`build_hip_targets.py --verify`).
-- **Inkling 2 Mini Tool Calling + Vision et interface améliorée** : Prend en charge `auto`, `none`, `required` et fonction nommée avec images, persistance des réglages Web UI et outil Open WebUI `v0.1.7`.
+| Bonnes réponses | Précédent | Standard | Rapide |
+|---|---:|---:|---:|
+| HumanEval | 156/164 | 151/164 | 154/164 |
+| GSM8K | 481/500 | 479/500 | 481/500 |
+| JCommonsenseQA | 456/500 | 452/500 | 451/500 |
+| 32K Multi-Needle | 50/50 | 50/50 | 50/50 |
+
+Lors d’un autre test de Qwen4, les trois modes ont retrouvé trois codes dans l’ordre demandé pour 50/50 textes longs. Le code généré par chat a été évalué avec les tests officiels de HumanEval. Les réponses peuvent varier. Pour rétablir l’arrondi précédent, définissez `QWEN4_B32_EXACT=0` avant le démarrage et choisissez Standard.
 
 ## Installation ou mise à jour
 
-1. Téléchargez `omega-hip-v0.1.7-windows-x64.zip` et son fichier `.sha256`, puis vérifiez dans PowerShell (ne continuez que si `True` s’affiche) :
+1. Téléchargez `omega-hip-v0.1.8-windows-x64.zip` et son fichier `.sha256`, puis vérifiez dans PowerShell (ne continuez que si `True` s’affiche) :
 
 ~~~powershell
-$z='omega-hip-v0.1.7-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
+$z='omega-hip-v0.1.8-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
 ~~~
 
 2. Extrayez dans un nouveau dossier et conservez l’ancienne version jusqu’à validation.

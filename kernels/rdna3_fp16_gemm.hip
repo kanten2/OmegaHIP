@@ -27,10 +27,10 @@ __device__ inline Frag fragment(const uint4 *lds, int row, int step) {
     return v;
 }
 
-// OP=0: C = acc, OP=1: C = res + acc, OP=2: C = silu(C) * acc
+// OP=0: C = acc, OP=1: C = res + acc, OP=2: C = silu(C) * acc, OP=3: out_f16 = H(silu(res) * acc)
 template<int BM, int BN, int OP>
 __device__ __forceinline__ void product(const uint4 *a, const uint4 *b, float *c,
-                                        const float *res,
+                                        const float *res, H *out_f16,
                                         int m, int n, int k, int ldc, int offset) {
     constexpr int size=(BM+BN)*4, count=size/128, R=BM/32, S=BN/32;
     __shared__ uint4 buf[2][size];
@@ -87,9 +87,12 @@ __device__ __forceinline__ void product(const uint4 *a, const uint4 *b, float *c
                         c[idx] = val;
                     } else if constexpr (OP == 1) {
                         c[idx] = res[idx] + val;
-                    } else {
+                    } else if constexpr (OP == 2) {
                         const float g = c[idx];
                         c[idx] = (g / (1.0f + expf(-g))) * val;
+                    } else {
+                        const float g = res[idx];
+                        out_f16[idx] = H((g / (1.0f + expf(-g))) * val);
                     }
                 }
             }
@@ -97,14 +100,18 @@ __device__ __forceinline__ void product(const uint4 *a, const uint4 *b, float *c
 #define TILE_ALL(M,N) \
  extern "C" __global__ __launch_bounds__(128) void gemm_##M##x##N( \
   const uint4 *a,const uint4 *b,float *c,int m,int n,int k,int ldc,int offset) { \
-  product<M,N,0>(a,b,c,nullptr,m,n,k,ldc,offset); } \
+  product<M,N,0>(a,b,c,nullptr,nullptr,m,n,k,ldc,offset); } \
  extern "C" __global__ __launch_bounds__(128) void gemm_##M##x##N##_res( \
   const uint4 *a,const uint4 *b,float *c,const float *res,int m,int n,int k,int ldc,int offset) { \
-  product<M,N,1>(a,b,c,res,m,n,k,ldc,offset); } \
+  product<M,N,1>(a,b,c,res,nullptr,m,n,k,ldc,offset); } \
  extern "C" __global__ __launch_bounds__(128) void gemm_##M##x##N##_swiglu( \
   const uint4 *a,const uint4 *b,float *c,int m,int n,int k,int ldc,int offset) { \
-  product<M,N,2>(a,b,c,nullptr,m,n,k,ldc,offset); }
+  product<M,N,2>(a,b,c,nullptr,nullptr,m,n,k,ldc,offset); } \
+ extern "C" __global__ __launch_bounds__(128) void gemm_##M##x##N##_swiglu_f16( \
+  const uint4 *a,const uint4 *b,const float *gate,H *out_f16,int m,int n,int k,int ldc,int offset) { \
+  product<M,N,3>(a,b,nullptr,gate,out_f16,m,n,k,ldc,offset); }
 
+TILE_ALL(64,64)
 TILE_ALL(64,128)
 TILE_ALL(128,128)
 

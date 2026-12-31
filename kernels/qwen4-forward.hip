@@ -527,3 +527,4 @@ extern "C" __global__ void q4_decode_ba(const uint8_t* w,const Q8ActBlock* x,
 }
 #endif
 #include "qwen4-bw.h"
+#include "qwen4-b32.h"

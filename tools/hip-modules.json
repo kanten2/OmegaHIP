@@ -51,6 +51,7 @@
   "loop-gain-tile8": "loop_gain_tile8",
   "loop-planar": "loop_planar",
   "loop-planar-fast-rms": "loop_planar INKLING_PARALLEL_CONTROL_RMS",
+  "marlin-rdna3-q4k": "marlin_rdna3_q4k",
   "moe-route": "moe_route",
   "muse-glimmer": "muse_glimmer",
   "muse-glimmer-wmma": "muse_glimmer_wmma",

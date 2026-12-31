@@ -30,10 +30,25 @@ def run(*args):
     return out
 
 
+def matches_isa(notes, arch):
+    # Both HIP target spellings occur in the prebuilds. Match the entire
+    # architecture (including the numeric prefix in the versioned spelling)
+    # and require the independent ELF machine flag in either case.
+    if arch not in TARGETS:
+        return False
+    isa = arch[3:]
+    targets = {
+        f"amdgcn-amd-amdhsa--{arch}",
+        f"amdgpu{isa[:2]}.{isa[2:]}-amd-amdhsa-unknown-{arch}",
+    }
+    found = re.findall(r"^\s*amdhsa\.target:\s+(\S+)", notes, re.MULTILINE)
+    return (bool(re.search(rf"\bEF_AMDGPU_MACH_AMDGCN_{arch.upper()}\b", notes))
+            and len(found) == 1 and found[0] in targets)
+
+
 def inspect(path, arch):
     notes = run(llvm/"llvm-readobj.exe","--notes","--file-headers",path)
-    if f"EF_AMDGPU_MACH_AMDGCN_{arch.upper()}" not in notes or not re.search(
-            rf"amdhsa.target:\s+amdgcn-amd-amdhsa--{arch}\b",notes):
+    if not matches_isa(notes, arch):
         raise ValueError(f"ISA mismatch: {path} {notes[:800]}")
     scratch = max(map(int,re.findall(r"\.private_segment_fixed_size:\s+(\d+)",notes)))
     spills = max(map(int,re.findall(r"\.vgpr_spill_count:\s+(\d+)",notes)))

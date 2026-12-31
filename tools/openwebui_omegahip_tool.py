@@ -2,7 +2,7 @@
 title: OmegaHIP Control Tool
 author: OmegaHIP
 description: Inspect GPU VRAM/speed status, list local GGUF models, switch Standard/Fast mode, rescan models, and unload VRAM directly from Open WebUI.
-version: 0.1.7
+version: 0.1.8
 """
 
 import json

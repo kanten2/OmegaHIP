@@ -7,10 +7,10 @@
 
 O mecanismo HIP nativo inclui um chat em 10 idiomas. Não é preciso instalar Python nem o SDK do ROCm.
 
-> **Geração de código 290,86 tok/s**　·　**Redação 226,71 tok/s**<br>
-> RX 7900 XTX · Qwen4-35B-A3B UD-IQ4_XS · DFlash 2 Q8_0 · T = 0
+> **Processamento de entradas de 32K · Padrão 3334 token/s · Rápido 5008 token/s**<br>
+> Qwen4-35B-A3B UD-IQ4_XS · RX 7900 XTX 24 GiB · T = 0 · E7 `78194915`
 
-**[Baixar para Windows x64](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.7)** · [Notas da versão · v0.1.7](release/v1/RELEASE_NOTES.pt-BR.md)
+**[Baixar para Windows x64](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.8)** · [Notas da versão · v0.1.8](release/v1/RELEASE_NOTES.pt-BR.md)
 
 ## Primeiros passos
 
@@ -29,19 +29,18 @@ Qwen3.5-9B · Qwen3.5-27B · Qwen3.6-35B-A3B · Qwen3.8-27B · Qwen4-35B-A3B · 
 
 ## Desempenho medido · RX 7900 XTX 24 GiB
 
-**Qwen4-35B-A3B · DFlash 2 Q8_0 · tok/s**<br>
-RX 7900 XTX · `ctx=4096` · `T=0` · ABBA (OFF → ON → ON → OFF) · `6222F619`
+**Processamento de entradas de 32K · RX 7900 XTX 24 GiB · T = 0 · E7 `78194915`**
 
-| Quantização | Phase 20 | Prosa (511) | Japonês (255) | Python (255) | Sequências (95) |
-|---|---|---:|---:|---:|---:|
-| `UD-IQ4_XS` | OFF | 210,37 | 192,36 | 264,77 | 266,48 |
-| `UD-IQ4_XS` | ON | **226,71** | **207,10** | **290,86** | **286,69** |
-| `UD-IQ3_XXS` | OFF | 198,92 | 205,46 | 245,60 | 364,11 |
-| `UD-IQ3_XXS` | ON | **214,97** | **222,69** | **286,66** | **411,55** |
+| Modelo | Padrão | Rápido |
+|---|---:|---:|
+| Qwen4-35B-A3B UD-IQ4_XS | 3334 | **5008** |
+| Muse Glimmer 1.5 30B INT4-Q4_K | 790 | **1397** |
 
-A Phase 20 só é ativada quando uma RX 7900 XTX é detectada. A Phase 20 acelerou os oito testes nas duas ordens. Se não for possível alocar memória fixada, as transferências passam a ser síncronas. `QWEN4_PHASE20=0` tem prioridade sobre os ajustes individuais.
+Velocidade de entrada em token/s, média de duas execuções da versão de teste E7 com 32.768 tokens, sem geração especulativa nem reutilização de KV.
 
-As contagens entre parênteses excluem o primeiro token gerado. Cada velocidade é a média de duas execuções, sem o processamento da entrada.
+Comece pelo modo Padrão. Para documentos longos, experimente o modo Rápido na barra do chat. O arredondamento muda e pode alterar as respostas.
+
+O Qwen4 e o Muse reaproveitam prefixos comuns quando há RAM disponível no orçamento do cache. Clientes compatíveis podem usar `POST /v1/messages` para receber JSON ou eventos em fluxo contínuo.
 
 **Vision Bench 1 (v0.1.6)** · 7 × 250 · **1644 / 1750**<br>
 **Troca de modelo** · v0.1.5 · mediana de 110 direções · **4,96 s**
@@ -54,7 +53,8 @@ Guia completo · [English](README.md) · [日本語](README.ja.md)
 
 | Versão | Novidades |
 |---|---|
-| **[v0.1.7](release/v1/RELEASE_NOTES.pt-BR.md)** | Geração mais rápida no Qwen4 com DFlash 2, cache KV de três níveis e chamadas de ferramentas com imagens no Inkling |
+| **[v0.1.8](release/v1/RELEASE_NOTES.pt-BR.md)** | Entradas longas mais rápidas no Qwen4 e Muse, cache de prefixos compartilhados e API Messages da Anthropic |
+| [v0.1.7](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.7) | Geração mais rápida no Qwen4 com DFlash 2, cache KV de três níveis e chamadas de ferramentas com imagens no Inkling |
 | [v0.1.6](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.6) | Imagens e documentos, cache persistente em NVMe e chat em 10 idiomas |
 | [v0.1.5](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.5)<br>2026-12-24 | DFlash 2 e mais formatos de 4 bits para Qwen4, melhorias no Open WebUI |
 | [v0.1.4](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.4)<br>2026-12-22 | Muse Glimmer 1.5 e modos de entrada padrão e rápido |

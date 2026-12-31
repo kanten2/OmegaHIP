@@ -394,10 +394,11 @@ async fn chat(State(state): State<ServerState>, Json(mut request): Json<Request>
                 }),
             );
         // An idle HTTP/1 SSE response may not notice RST until the next write.
-        // Keep comments out of the token stream and poll closure between batches.
-        let heartbeat = if state.dense {
-            axum::response::sse::KeepAlive::new().interval(Duration::from_millis(150))
-        } else { Default::default() };
+        // Keep comments out of the token stream and poll closure between batches
+        // across all models so client disconnects abort long prefills within <= 200 ms.
+        let heartbeat = axum::response::sse::KeepAlive::new().interval(Duration::from_millis(
+            if state.dense { 150 } else { 200 },
+        ));
         return Sse::new(events)
             .keep_alive(heartbeat)
             .into_response();
@@ -650,6 +651,79 @@ mod tests {
         assert_eq!(take_text(&mut pending, true), "\u{FFFD}");
         assert!(pending.is_empty());
     }
+
+    #[test]
+    fn parse_atem_resolves_tool_name_from_tool_call_id_and_empty_args() {
+        use super::*;
+        let raw = vec![
+            json!({"role": "developer", "content": "Follow instructions."}),
+            json!({"role": "user", "content": "Check status"}),
+            json!({
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_mg_9_0",
+                    "type": "function",
+                    "function": {"name": "get_omegahip_status", "arguments": ""}
+                }]
+            }),
+            json!({
+                "role": "tool",
+                "tool_call_id": "call_mg_9_0",
+                "content": "{\"gpu\":\"RX 7900 XTX\"}"
+            }),
+        ];
+        let (msgs, imgs) = parse_atem_messages(&raw).unwrap();
+        assert!(imgs.is_empty());
+        assert_eq!(msgs[2].tool_calls[0].arguments, json!({}));
+        // `name` omitted on wire, resolved automatically from `call_mg_9_0`!
+        assert_eq!(msgs[3].name.as_deref(), Some("get_omegahip_status"));
+        let prompt = crate::muse_glimmer::atem::render_prompt(
+            &msgs,
+            &crate::muse_glimmer::atem::RenderOptions::default(),
+        );
+        assert!(prompt.contains("<tool_output name=\"get_omegahip_status\">"));
+    }
+
+    #[tokio::test]
+    async fn sse_client_disconnect_closes_job_parts_promptly() {
+        use super::*;
+        let (tx, mut rx) = mpsc::channel::<Job>(1);
+        let state = ServerState {
+            dense: false,
+            queue: tx,
+            model_id: Arc::from("qwen4"),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, routes(state)).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let req_fut = tokio::spawn(async move {
+            let resp = client
+                .post(url)
+                .json(&json!({"model":"qwen4","messages":[{"role":"user","content":"hi"}],"stream":true}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            // Drop response stream immediately to simulate client disconnect during long prefill!
+            drop(resp);
+        });
+        let job = rx.recv().await.unwrap();
+        job.ready.send(Ok(16)).unwrap();
+        req_fut.await.unwrap();
+        // With 200 ms SSE keep-alive, `job.parts.is_closed()` must trigger well under 1.5 s (previously 15 s!).
+        let t0 = std::time::Instant::now();
+        while !job.parts.is_closed() && t0.elapsed() < Duration::from_secs(2) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            job.parts.is_closed(),
+            "SSE client disconnect was not detected promptly (elapsed={:?})",
+            t0.elapsed()
+        );
+        server.abort();
+    }
 }
 
 fn generation_limit(context: usize, prompt: usize, requested: Option<usize>, strict: bool) -> std::result::Result<usize, String> {
@@ -757,13 +831,27 @@ fn infer(
             (prompt, Some(map), mmk)
         }
     } else {
-        let messages = match ordinary(&job.request) {
+        let mut messages = match ordinary(&job.request) {
             Ok(m) => m,
             Err(e) => {
                 let _ = job.ready.send(Err(e.to_string()));
                 return Ok(());
             }
         };
+        if let ResponseFormat::JsonSchema { name, schema } = &job.response_format {
+            let note = format!(
+                "Respond ONLY with a valid JSON value strictly matching the '{name}' JSON Schema:\n{schema}"
+            );
+            messages.insert(
+                0,
+                Message {
+                    role: super::tokenizer::Role::System,
+                    content: note,
+                    reasoning_content: None,
+                    images: Vec::new(),
+                },
+            );
+        }
         let image_urls: Vec<String> = messages.iter().flat_map(|m| m.images.iter().cloned()).collect();
         if !image_urls.is_empty() {
             let (encoded_images, img_hashes, proj_dim) = match encode_inkling_images(&image_urls) {
@@ -865,21 +953,34 @@ fn infer(
         repeat_penalty: job.request.repeat_penalty.unwrap_or(1.),
         seed: job.request.seed,
     });
-    if let Some(names) = multi_tool_names {
+    let need_json = !forced_tool
+        && matches!(
+            job.response_format,
+            ResponseFormat::JsonObject | ResponseFormat::JsonSchema { .. }
+        );
+    if multi_tool_names.is_some() || need_json {
         let table = piece_table
             .get_or_insert_with(|| {
-                super::json_constraint::PieceTable::build(
+                super::json_constraint::PieceTable::build_with_controls(
                     vocab.vocab_size(),
                     end_tokens.to_vec(),
-                    |id, buf| {
-                        let _ = vocab.piece_bytes(id, buf, false);
-                    },
+                    |id, buf| vocab.decode_for_constraint(id, buf, &[]),
                 )
             })
             .clone();
-        sampler.set_constraint(super::json_constraint::TokenConstraint::tool_name_with_suffix(
-            table, &names, "\"",
-        ));
+        if let Some(names) = multi_tool_names {
+            sampler.set_constraint(super::json_constraint::TokenConstraint::tool_name_with_suffix(
+                table, &names, "\"",
+            ));
+        } else if let ResponseFormat::JsonSchema { schema, .. } = &job.response_format {
+            sampler.set_constraint(super::json_constraint::TokenConstraint::json_schema_with_marker(
+                table, schema, None,
+            ));
+        } else {
+            sampler.set_constraint(super::json_constraint::TokenConstraint::json_object_with_marker(
+                table, None,
+            ));
+        }
     }
     let emit = |part| job.parts.blocking_send(part).is_ok();
     let mut timings = GenerationTimings::default();
@@ -982,9 +1083,15 @@ fn infer(
                                 let call = json!({
                                     "id": format!("call_ink_{}_{idx}", job.req_seq),
                                     "type": "function",
-                                    "function": { "name": name, "arguments": args_str }
+                                    "function": {
+                                        "name": name,
+                                        "arguments": if job.request.stream { "" } else { &args_str }
+                                    }
                                 });
                                 if !emit(Part::Call(idx, call)) {
+                                    return Ok(false);
+                                }
+                                if job.request.stream && !emit(Part::Arguments(idx, json!(args_str))) {
                                     return Ok(false);
                                 }
                             }
@@ -1144,6 +1251,7 @@ pub async fn serve_auto() -> Result<()> {
             for (key,value) in &original{std::env::set_var(key,value);}
         }
         *crate::status::LAST.lock().unwrap()=Value::Null;
+        crate::prefix_budget::clear_stats();
         args=next.into_iter().map(Into::into).collect();
         println!("released");
         startup::begin();
@@ -1556,6 +1664,38 @@ async fn serve_with_options(
     result
 }
 
+async fn anthropic_messages(State(state): State<ServerState>, Json(body): Json<Value>) -> Response {
+    let public_model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| state.model_id.to_string());
+    let oai_body = match crate::anthropic::anthropic_to_openai(&body, &state.model_id) {
+        Ok(v) => v,
+        Err(msg) => {
+            return crate::anthropic::anthropic_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                msg,
+            );
+        }
+    };
+    let is_stream = oai_body["stream"] == true;
+    let request: Request = match serde_json::from_value(oai_body) {
+        Ok(r) => r,
+        Err(e) => {
+            return crate::anthropic::anthropic_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                e.to_string(),
+            );
+        }
+    };
+    let resp = chat(State(state), Json(request)).await;
+    crate::anthropic::convert_local_response(resp, public_model, is_stream).await
+}
+
 fn routes(state: ServerState) -> Router {
     Router::new()
         .route("/health", get(|| async {
@@ -1566,6 +1706,7 @@ fn routes(state: ServerState) -> Router {
         }))
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat))
+        .route("/v1/messages", post(anthropic_messages))
         .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
         .with_state(state)
         .merge(crate::web_ui::routes())
@@ -1601,7 +1742,16 @@ async fn listen(listener: tokio::net::TcpListener, state: ServerState, open: boo
             owner.exit();
         })?;
     }
-    crate::control::run(listener,routes(state).merge(bench),control,true).await?;
+    let mut app = routes(state).merge(bench);
+    if !managed_worker() {
+        let guard = Arc::new(crate::api_guard::ApiGuard::from_opts(None, None));
+        control.set_api_guard(guard.clone());
+        app = app.layer(axum::middleware::from_fn_with_state(
+            guard,
+            crate::api_guard::middleware,
+        ));
+    }
+    crate::control::run(listener, app, control, true).await?;
     Ok(())
 }
 
@@ -1621,10 +1771,6 @@ fn infer_qwen(
         QwenWorker::Q35(e) => (e.context, false),
         QwenWorker::Q4(_, _, limit) => (*limit, true),
     };
-    if !q4 && matches!(job.tool_choice, ToolChoice::Required | ToolChoice::Named(_)) {
-        let _ = job.ready.send(Err("Required or named tool calls are currently supported only on Qwen4".into()));
-        return Ok(());
-    }
     if q4 && job.request.chat_template_kwargs.as_ref().is_some_and(|v| {
         !v.is_object() || v.get("enable_thinking").is_some_and(|x| !x.is_boolean() && !x.is_null())
     }) {
@@ -1656,7 +1802,7 @@ fn infer_qwen(
             }
         },
     };
-    let forced_tool = q4 && matches!(job.tool_choice, ToolChoice::Required | ToolChoice::Named(_));
+    let forced_tool = matches!(job.tool_choice, ToolChoice::Required | ToolChoice::Named(_));
     let explicit_think = job
         .request
         .chat_template_kwargs
@@ -1879,19 +2025,18 @@ fn infer_qwen(
         repeat_penalty: job.request.repeat_penalty.unwrap_or(1.),
         seed: job.request.seed,
     });
-    let need_json = matches!(
-        job.response_format,
-        ResponseFormat::JsonObject | ResponseFormat::JsonSchema { .. }
-    );
+    let need_json = !forced_tool
+        && matches!(
+            job.response_format,
+            ResponseFormat::JsonObject | ResponseFormat::JsonSchema { .. }
+        );
     if need_json || multi_tool_names.is_some() {
         let table = piece_table
             .get_or_insert_with(|| {
-                super::json_constraint::PieceTable::build(
+                super::json_constraint::PieceTable::build_with_controls(
                     vocab.vocab_size(),
                     end_tokens.to_vec(),
-                    |id, buf| {
-                        let _ = vocab.piece_bytes(id, buf, false);
-                    },
+                    |id, buf| vocab.decode_for_constraint(id, buf, &[b"</think>"]),
                 )
             })
             .clone();
@@ -1899,11 +2044,21 @@ fn infer_qwen(
             sampler.set_constraint(super::json_constraint::TokenConstraint::tool_name(
                 table, &names,
             ));
+        } else if let ResponseFormat::JsonSchema { schema, .. } = &job.response_format {
+            sampler.set_constraint(
+                super::json_constraint::TokenConstraint::json_schema_with_marker(
+                    table,
+                    schema,
+                    thinking_on.then_some(b"</think>".as_slice()),
+                ),
+            );
         } else {
-            sampler.set_constraint(super::json_constraint::TokenConstraint::json_object(
-                table,
-                thinking_on,
-            ));
+            sampler.set_constraint(
+                super::json_constraint::TokenConstraint::json_object_with_marker(
+                    table,
+                    thinking_on.then_some(b"</think>".as_slice()),
+                ),
+            );
         }
     }
     let mut stats = crate::qwen35::GenStats {
@@ -2126,6 +2281,7 @@ fn parse_atem_messages(raw: &[Value]) -> Result<(Vec<crate::muse_glimmer::atem::
     use crate::muse_glimmer::atem::{AtemMessage, AtemToolCall};
     let mut out = Vec::with_capacity(raw.len());
     let mut all_images = Vec::new();
+    let mut id_to_name: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     for v in raw {
         let role = v.get("role").and_then(Value::as_str).ok_or("message missing role")?.to_owned();
         let (content, mut imgs) = match v.get("content") {
@@ -2134,17 +2290,28 @@ fn parse_atem_messages(raw: &[Value]) -> Result<(Vec<crate::muse_glimmer::atem::
         };
         all_images.append(&mut imgs);
         let reasoning = v.get("reasoning_content").and_then(Value::as_str).map(str::to_owned);
-        let name = v.get("name").and_then(Value::as_str).map(str::to_owned);
+        let mut name = v.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
         let tool_call_id = v.get("tool_call_id").and_then(Value::as_str).map(str::to_owned);
+        if role == "tool" && name.is_none() {
+            if let Some(tid) = tool_call_id.as_deref() {
+                if let Some(resolved) = id_to_name.get(tid) {
+                    name = Some(resolved.clone());
+                }
+            }
+        }
         let mut tool_calls = Vec::new();
         if let Some(arr) = v.get("tool_calls").and_then(Value::as_array) {
             for tc in arr {
                 let func = tc.get("function").ok_or("tool_call missing function")?;
                 let fname = func.get("name").and_then(Value::as_str).ok_or("tool_call missing name")?.to_owned();
+                if let Some(cid) = tc.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    id_to_name.insert(cid.to_owned(), fname.clone());
+                }
                 let args = match func.get("arguments") {
+                    Some(Value::String(s)) if s.trim().is_empty() => json!({}),
                     Some(Value::String(s)) => serde_json::from_str(s).unwrap_or_else(|_| Value::String(s.clone())),
+                    Some(Value::Null) | None => json!({}),
                     Some(other) => other.clone(),
-                    None => json!({}),
                 };
                 tool_calls.push(AtemToolCall { name: fname, arguments: args });
             }
@@ -2158,10 +2325,12 @@ fn infer_muse_glimmer(
     engine: &crate::muse_glimmer::MuseEngine,
     bpe: &super::tokenizer::qwen4_text::Text,
     prefix_pool: &mut crate::muse_glimmer::MusePrefixPool,
+    piece_table: &mut Option<Arc<super::json_constraint::PieceTable>>,
     job: Job,
-) -> Result<()> {
+) -> Result<bool> {
     use crate::muse_glimmer::atem::{
-        AtemEvent, AtemStreamParser, EOS_ID, EOT_ID, ReasoningEffort, RenderOptions, render_prompt,
+        AtemEvent, AtemMessage, AtemStreamParser, EOS_ID, EOT_ID, ReasoningEffort, RenderOptions,
+        forced_named_call_prefix, render_prompt,
     };
     let effort_raw = job
         .request
@@ -2176,32 +2345,68 @@ fn infer_muse_glimmer(
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
         });
+    let explicit_no_think = effort_raw.is_some_and(|r| {
+        matches!(r.trim().to_ascii_lowercase().as_str(), "none" | "off" | "disabled")
+    }) || job
+        .request
+        .chat_template_kwargs
+        .as_ref()
+        .and_then(|v| v.get("enable_thinking"))
+        .and_then(Value::as_bool)
+        == Some(false);
     let effort = match effort_raw {
         Some(raw) => match ReasoningEffort::parse(raw) {
             Ok(e) => e,
             Err(msg) => {
                 let _ = job.ready.send(Err(msg));
-                return Ok(());
+                return Ok(false);
             }
         },
         None => {
-            let think_off = job
-                .request
-                .chat_template_kwargs
-                .as_ref()
-                .and_then(|v| v.get("enable_thinking"))
-                .and_then(Value::as_bool)
-                == Some(false);
-            if think_off { ReasoningEffort::Low } else { ReasoningEffort::XHigh }
+            if explicit_no_think { ReasoningEffort::Low } else { ReasoningEffort::XHigh }
         }
     };
-    let (messages, image_urls) = match parse_atem_messages(&job.request.messages) {
+    let (mut messages, image_urls) = match parse_atem_messages(&job.request.messages) {
         Ok(m) => m,
         Err(e) => {
             let _ = job.ready.send(Err(e.to_string()));
-            return Ok(());
+            return Ok(false);
         }
     };
+    let forced_tool = matches!(job.tool_choice, ToolChoice::Required | ToolChoice::Named(_));
+    let need_json = !forced_tool
+        && matches!(
+            job.response_format,
+            ResponseFormat::JsonObject | ResponseFormat::JsonSchema { .. }
+        );
+    if !forced_tool {
+        if let ResponseFormat::JsonSchema { name, schema } = &job.response_format {
+            let note = format!(
+                "Respond ONLY with a valid JSON value strictly matching the '{name}' JSON Schema:\n{schema}"
+            );
+            if let Some(first) = messages
+                .first_mut()
+                .filter(|m| m.role == "system" || m.role == "developer")
+            {
+                if !first.content.is_empty() {
+                    first.content.push_str("\n\n");
+                }
+                first.content.push_str(&note);
+            } else {
+                messages.insert(
+                    0,
+                    AtemMessage {
+                        role: "system".into(),
+                        content: note,
+                        reasoning: None,
+                        name: None,
+                        tool_call_id: None,
+                        tool_calls: Vec::new(),
+                    },
+                );
+            }
+        }
+    }
     let has_images = !image_urls.is_empty();
     let tools = job.plan.tools.as_slice();
     let opts = RenderOptions {
@@ -2210,19 +2415,52 @@ fn infer_muse_glimmer(
         add_generation_prompt: true,
         ..RenderOptions::default()
     };
-    let prompt_text = render_prompt(&messages, &opts);
+    let mut prompt_text = render_prompt(&messages, &opts);
+    let mut parser_prefill: Option<String> = None;
+    let mut multi_tool_names: Option<Vec<String>> = None;
+    let mut json_wait_marker: Option<&'static [u8]> = Some(b"to=user<|message|>");
+    if forced_tool {
+        let single_name: Option<String> = match &job.tool_choice {
+            ToolChoice::Named(name) => Some(name.clone()),
+            ToolChoice::Required if job.plan.tools.len() == 1 => job.plan.tools[0]["function"]["name"]
+                .as_str()
+                .map(str::to_owned),
+            _ => None,
+        };
+        if let Some(name) = single_name {
+            let prefix = forced_named_call_prefix(&name);
+            prompt_text.push_str(&prefix);
+            parser_prefill = Some(prefix);
+        } else {
+            let names: Vec<String> = job
+                .plan
+                .tools
+                .iter()
+                .filter_map(|t| t["function"]["name"].as_str().map(str::to_owned))
+                .collect();
+            prompt_text.push_str(" to=");
+            parser_prefill = Some(" to=".to_owned());
+            multi_tool_names = Some(names);
+        }
+    } else if need_json && explicit_no_think {
+        let direct = " to=user<|message|>";
+        prompt_text.push_str(direct);
+        parser_prefill = Some(direct.to_owned());
+        json_wait_marker = None;
+    }
+
     let mut mm_embeds: std::collections::HashMap<usize, Vec<f32>> = std::collections::HashMap::new();
     let (prompt_usize, mm_key) = if has_images {
         if engine.vision.is_none() {
             let _ = job.ready.send(Err("Image input requires a paired mmproj GGUF placed beside the Muse Glimmer model".into()));
-            return Ok(());
+            return Ok(false);
         }
         let mut encoded = Vec::with_capacity(image_urls.len());
         let mut img_hashes = Vec::with_capacity(image_urls.len());
         for url in &image_urls {
             let raw = match crate::vision::image::decode_data_url(url) {
                 Ok(b) => b,
-                Err(e) => { let _ = job.ready.send(Err(e.to_string())); return Ok(()); }
+                Err(e) => { let _ = job.ready.send(Err(e.to_string())); return Ok(false); }
             };
             img_hashes.push(crate::vision::cache::hash_bytes("muse_glimmer:6656", &raw));
             let enc = match crate::vision::cache::get_or_encode("muse_glimmer:6656", &raw, || {
@@ -2230,14 +2468,14 @@ fn infer_muse_glimmer(
                 engine.encode_image(&rgb).map_err(|err| err.to_string().into())
             }) {
                 Ok(v) => v,
-                Err(e) => { let _ = job.ready.send(Err(e.to_string())); return Ok(()); }
+                Err(e) => { let _ = job.ready.send(Err(e.to_string())); return Ok(false); }
             };
             encoded.push(enc);
         }
         let segments: Vec<&str> = prompt_text.split(super::tokenizer::IMAGE_MARKER).collect();
         if segments.len() != encoded.len() + 1 {
             let _ = job.ready.send(Err("image marker mismatch in Muse Glimmer prompt".into()));
-            return Ok(());
+            return Ok(false);
         }
         let mut ids = Vec::new();
         let mut mm_entries = Vec::with_capacity(encoded.len());
@@ -2249,12 +2487,12 @@ fn infer_muse_glimmer(
             };
             if let Err(e) = tok_res {
                 let _ = job.ready.send(Err(e.to_string()));
-                return Ok(());
+                return Ok(false);
             }
             if seg_idx < encoded.len() {
                 if let Err(e) = bpe.append(&mut ids, "<|image_start|>", true) {
                     let _ = job.ready.send(Err(e.to_string()));
-                    return Ok(());
+                    return Ok(false);
                 }
                 let enc = &encoded[seg_idx];
                 let n_out = enc.grid_h * enc.grid_w;
@@ -2269,7 +2507,7 @@ fn infer_muse_glimmer(
                 }
                 if let Err(e) = bpe.append(&mut ids, "<|image_end|>", true) {
                     let _ = job.ready.send(Err(e.to_string()));
-                    return Ok(());
+                    return Ok(false);
                 }
             }
         }
@@ -2279,7 +2517,7 @@ fn infer_muse_glimmer(
             Ok(ids) => (ids, 0u64),
             Err(e) => {
                 let _ = job.ready.send(Err(e.to_string()));
-                return Ok(());
+                return Ok(false);
             }
         }
     };
@@ -2291,35 +2529,112 @@ fn infer_muse_glimmer(
         Ok(n) => n,
         Err(msg) => {
             let _ = job.ready.send(Err(msg));
-            return Ok(());
+            return Ok(false);
         }
     };
     if job.ready.send(Ok(prompt_ids.len())).is_err() {
-        return Ok(());
+        return Ok(false);
     }
 
     // Multi-slot Host RAM Prefix KV cache reuse (0 extra GPU VRAM, SWA & DFlash ring safe).
     let t_prompt = std::time::Instant::now();
-    let mut sampler = super::Sampler::new(
-        job.request.temperature.unwrap_or(0.0),
-        job.request.top_p.unwrap_or(1.0),
-        job.request.seed,
-    );
-    let cache_n = prefix_pool.checkout(engine, &prompt_ids, mm_key)?;
-    if has_images {
-        engine.prefill_multimodal(&prompt_ids[cache_n..], cache_n, &mm_embeds)?;
-    } else {
-        engine.prefill(&prompt_ids[cache_n..], cache_n, true)?;
+    let mut sampler = super::Sampler::with_config(super::SamplingConfig {
+        temperature: job.request.temperature.unwrap_or(0.0),
+        top_p: job.request.top_p.unwrap_or(1.0),
+        top_k: job.request.top_k.unwrap_or(0),
+        min_p: job.request.min_p.unwrap_or(0.0),
+        presence_penalty: job.request.presence_penalty.unwrap_or(0.0),
+        frequency_penalty: job.request.frequency_penalty.unwrap_or(0.0),
+        repeat_penalty: job.request.repeat_penalty.unwrap_or(1.0),
+        seed: job.request.seed,
+    });
+    if multi_tool_names.is_some() || need_json {
+        let table = piece_table
+            .get_or_insert_with(|| {
+                super::json_constraint::PieceTable::build_with_controls(
+                    bpe.vocab_size(),
+                    vec![EOT_ID as usize, EOS_ID as usize],
+                    |id, buf| {
+                        bpe.decode_for_constraint(
+                            id,
+                            buf,
+                            &[b"<|message|>", b"<|eom|>", b"<|start|>"],
+                        )
+                    },
+                )
+            })
+            .clone();
+        if let Some(names) = multi_tool_names {
+            sampler.set_constraint(super::json_constraint::TokenConstraint::tool_name_with_suffix(
+                table,
+                &names,
+                "<|message|>",
+            ));
+        } else if let ResponseFormat::JsonSchema { schema, .. } = &job.response_format {
+            sampler.set_constraint(
+                super::json_constraint::TokenConstraint::json_schema_with_marker(
+                    table,
+                    schema,
+                    json_wait_marker,
+                ),
+            );
+        } else {
+            sampler.set_constraint(
+                super::json_constraint::TokenConstraint::json_object_with_marker(
+                    table,
+                    json_wait_marker,
+                ),
+            );
+        }
     }
-    let cached_tokens = prefix_pool.active_tokens_mut();
+    let cache_n = prefix_pool.checkout(engine, &prompt_ids, mm_key)?;
+    let prefill_ok = if has_images {
+        engine.prefill_multimodal_checked(&prompt_ids[cache_n..], cache_n, &mm_embeds, || {
+            job.parts.is_closed()
+        })?
+    } else {
+        let r_stride = if mm_key == 0 { prefix_pool.radix_stride() } else { 0 };
+        engine.prefill_checked_with_radix(
+            &prompt_ids[cache_n..],
+            cache_n,
+            true,
+            r_stride,
+            &mut |pos_end| prefix_pool.capture_radix_block(engine, &prompt_ids[..pos_end]),
+            || job.parts.is_closed(),
+        )?
+    };
+    if !prefill_ok || job.parts.is_closed() {
+        engine.sync_hip()?;
+        prefix_pool.invalidate_active();
+        eprintln!(
+            "MUSE_DISCONNECT prefill cache_n={cache_n} prompt_ms={:.2}",
+            t_prompt.elapsed().as_secs_f64() * 1000.0
+        );
+        return Ok(false);
+    }
     let mut cur = engine.sample(&mut sampler)?;
     let prompt_elapsed = t_prompt.elapsed();
 
-    cached_tokens.truncate(cache_n);
-    cached_tokens.extend_from_slice(&prompt_ids[cache_n..]);
+    {
+        let cached_tokens = prefix_pool.active_tokens_mut();
+        cached_tokens.truncate(cache_n);
+        cached_tokens.extend_from_slice(&prompt_ids[cache_n..]);
+    }
 
     let send = |part: Part| job.parts.blocking_send(part).is_ok();
     let mut parser = AtemStreamParser::default();
+    if let Some(prefill) = parser_prefill {
+        let _ = parser.push(&prefill);
+    }
+    let allowed_names: Vec<String> = match &job.tool_choice {
+        ToolChoice::Named(name) => vec![name.clone()],
+        _ => job
+            .plan
+            .tools
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str().map(str::to_owned))
+            .collect(),
+    };
     let mut pending = Vec::new();
     let mut withheld = String::new();
     let mut matched_stop = false;
@@ -2350,15 +2665,27 @@ fn infer_muse_glimmer(
                     }
                 }
                 AtemEvent::ToolCall(tc) => {
+                    if !allowed_names.is_empty() && !allowed_names.iter().any(|a| a == &tc.name) {
+                        continue;
+                    }
+                    if !job.plan.parallel && *tool_idx >= 1 {
+                        continue;
+                    }
                     let idx = *tool_idx;
                     *tool_idx += 1;
                     let args_str = serde_json::to_string(&tc.arguments).unwrap_or_else(|_| "{}".to_owned());
                     let call = json!({
-                        "id": format!("call_mg_{}", idx + 1),
+                        "id": format!("call_mg_{}_{idx}", job.req_seq),
                         "type": "function",
-                        "function": { "name": tc.name, "arguments": args_str }
+                        "function": {
+                            "name": tc.name,
+                            "arguments": if job.request.stream { "" } else { &args_str }
+                        }
                     });
                     if !send(Part::Call(idx, call)) {
+                        return false;
+                    }
+                    if job.request.stream && !send(Part::Arguments(idx, json!(args_str))) {
                         return false;
                     }
                 }
@@ -2394,161 +2721,414 @@ fn infer_muse_glimmer(
 
     let end_tokens = [EOS_ID, EOT_ID];
     let t_dec = std::time::Instant::now();
-    if !job.parts.is_closed()
-        && emit_tok(
-            cur,
-            &mut pending,
-            &mut parser,
-            &mut withheld,
-            &mut matched_stop,
-            &mut tool_idx,
-            &mut count,
-            &mut finished_eog,
-        )?
     {
-        let mut pos = prompt_ids.len();
-        let dflash_sample = std::env::var("MUSE_DFLASH_SAMPLE").as_deref() != Ok("0");
-        if engine.draft.is_some() && (sampler.greedy() || dflash_sample) {
-            let df = engine.draft.as_ref().unwrap();
-            let fb_enabled = std::env::var("MUSE_DFLASH_FALLBACK").as_deref() != Ok("0");
-            let lookup_enabled = !has_images && sampler.greedy() && std::env::var("MUSE_LOOKUP").as_deref() == Ok("1");
-            let tree_enabled = sampler.greedy() && std::env::var("MUSE_TREE").as_deref() == Ok("1");
-            let adaptive_blk = std::env::var("MUSE_ADAPTIVE_BLOCK").as_deref() != Ok("0");
-            let mut fallback = crate::muse_glimmer::dflash::MuseFallback::new(fb_enabled);
-            while count < max && !finished_eog && !matched_stop && !job.parts.is_closed() {
-                let remaining = max - count;
-                if fallback.in_cooldown() || remaining == 1 || pos + df.block > engine.dims.max_pos {
-                    engine.forward_token(cur, pos, true)?;
-                    cached_tokens.push(cur);
-                    cur = engine.sample(&mut sampler)?;
-                    let keep_going = emit_tok(cur, &mut pending, &mut parser, &mut withheld, &mut matched_stop, &mut tool_idx, &mut count, &mut finished_eog)?;
-                    if keep_going && count < max && pos + 1 < engine.dims.max_pos {
-                        df.inject(engine, pos, 1)?;
+        let cached_tokens = prefix_pool.active_tokens_mut();
+        if !job.parts.is_closed()
+            && emit_tok(
+                cur,
+                &mut pending,
+                &mut parser,
+                &mut withheld,
+                &mut matched_stop,
+                &mut tool_idx,
+                &mut count,
+                &mut finished_eog,
+            )?
+        {
+            let mut pos = prompt_ids.len();
+            let gen_start_idx = cached_tokens.len();
+            if engine.phase29b_suffix && !has_images {
+                let mut sc = engine.suffix_cache.borrow_mut();
+                sc.push_boundary();
+                sc.push_slice(&prompt_ids);
+            }
+            let dflash_sample = std::env::var("MUSE_DFLASH_SAMPLE").as_deref() != Ok("0");
+            if engine.draft.is_some() && (sampler.zero_temperature() || dflash_sample) {
+                let df = engine.draft.as_ref().unwrap();
+                let fb_enabled = std::env::var("MUSE_DFLASH_FALLBACK").as_deref() != Ok("0");
+                let lookup_enabled = !has_images && std::env::var("MUSE_LOOKUP").as_deref() == Ok("1");
+                let p26e_lookup = !has_images && engine.phase26e_lookup;
+                let p29b_suffix = !has_images && engine.phase29b_suffix;
+                let p31_adapt_temp = engine.phase31_adapt_temp;
+                let p31_tts = !has_images && engine.phase31_tts;
+                let p31_saguaro = !has_images && engine.phase31_saguaro;
+                let mut temp_ctrl = crate::suffix_cache::AdaptiveTempCtrl::new(engine.p29a_temp_scale);
+                let mut suffix_guard = crate::suffix_cache::SuffixGuard::new();
+                let tree_enabled = std::env::var("MUSE_TREE").as_deref() == Ok("1");
+                let adaptive_blk = std::env::var("MUSE_ADAPTIVE_BLOCK").as_deref() != Ok("0");
+                let df_stats = std::env::var("MUSE_DFLASH_STATS").as_deref() == Ok("1");
+                let mut df_rounds = 0usize;
+                let mut df_accepted = 0usize;
+                let mut df_standalone = 0usize;
+                let mut df_round_ms = 0.0f64;
+                let mut df_lookup_hits = 0usize;
+                let mut df_lookup_accepted = 0usize;
+                let mut df_tree_splits = 0usize;
+                let mut df_branch_b_wins = 0usize;
+                let mut df_branch_b_accepted = 0usize;
+                let mut pl_cooldown = 0usize;
+                let mut pl_next_cooldown = 4usize;
+                let mut df_used_seq: Vec<usize> = Vec::new();
+                let mut fallback = crate::muse_glimmer::dflash::MuseFallback::new_for_mode(fb_enabled, engine.phase27_fa_wmma);
+                while count < max && !finished_eog && !matched_stop && !job.parts.is_closed() {
+                    let remaining = max - count;
+                    let cpu_filtered = sampler.has_cpu_filters();
+                    if cpu_filtered
+                        || fallback.in_cooldown()
+                        || remaining == 1
+                        || pos + df.block > engine.dims.max_pos
+                    {
+                        engine.forward_token(cur, pos, true)?;
+                        cached_tokens.push(cur);
+                        cur = engine.sample(&mut sampler)?;
+                        let keep_going = emit_tok(cur, &mut pending, &mut parser, &mut withheld, &mut matched_stop, &mut tool_idx, &mut count, &mut finished_eog)?;
+                        if keep_going && count < max && pos + 1 < engine.dims.max_pos {
+                            df.inject(engine, pos, 1)?;
+                        }
+                        pos += 1;
+                        df_standalone += 1;
+                        if !cpu_filtered {
+                            fallback.step_standalone();
+                        }
+                        if !keep_going {
+                            break;
+                        }
+                        continue;
                     }
-                    pos += 1;
-                    fallback.step_standalone();
+                    let r_start = std::time::Instant::now();
+                    let _ = engine.take_graph_captured();
+                    let vm = if sampler.greedy() && !tree_enabled {
+                        engine.ddtree_verify_width(pos, remaining, &fallback, adaptive_blk)
+                    } else {
+                        let raw_vm = fallback.verify_block(pos, df.block, remaining, adaptive_blk);
+                        if engine.need_512_split() && pos < 512 && pos + raw_vm > 512 {
+                            512 - pos
+                        } else {
+                            raw_vm
+                        }
+                    };
+                    let mut lookup_used = false;
+                    let mut suffix_used = false;
+                    let (committed, used) = if sampler.greedy() && !tree_enabled {
+                        // Phase 29-B Cross-Turn SuffixDecoding (zero-VRAM session ring + exponential backoff)
+                        // and opt-in Prompt Lookup: on hit (m=8 or m=16), skip DFlash2 draft (-3.5 ms) and
+                        // verify directly via Verify HIP Graph (100% 0-bit exact).
+                        let suffix_hit = if p29b_suffix && !lookup_enabled && suffix_guard.ready() && vm >= 8 {
+                            let max_c = vm.min(crate::muse_glimmer::dflash::DRAFT_BLOCK_MAX).saturating_sub(1);
+                            engine
+                                .suffix_cache
+                                .borrow()
+                                .query(cached_tokens, cur, engine.p29b_suffix_min, 7, max_c)
+                                .map(|m| {
+                                    let snap = if max_c >= 15 && m.cont.len() >= 15 { 15 } else { 7 };
+                                    m.cont[..snap].to_vec()
+                                })
+                        } else {
+                            None
+                        };
+                        let lookup_hit = if suffix_hit.is_some() {
+                            suffix_used = true;
+                            suffix_hit
+                        } else if (lookup_enabled || p26e_lookup) && pl_cooldown == 0 && vm >= 8 {
+                            let lu_max = vm.min(crate::muse_glimmer::dflash::DRAFT_BLOCK_MAX).saturating_sub(1);
+                            if lookup_enabled {
+                                crate::muse_glimmer::dflash::prompt_lookup_propose(
+                                    cached_tokens,
+                                    cur,
+                                    lu_max,
+                                )
+                            } else {
+                                crate::muse_glimmer::dflash::prompt_lookup_propose_strict(
+                                    cached_tokens,
+                                    cur,
+                                    lu_max,
+                                )
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(lu) = lookup_hit {
+                            lookup_used = true;
+                            let mut inputs = Vec::with_capacity(1 + lu.len());
+                            inputs.push(cur);
+                            inputs.extend_from_slice(&lu);
+                            let verified = engine.verify_batch(&inputs, pos)?;
+                            let used = crate::muse_glimmer::dflash::committed_count(&inputs, &verified, &end_tokens);
+                            cached_tokens.extend_from_slice(&inputs[..used]);
+                            (verified[..used].to_vec(), used)
+                        } else if engine.phase29a_ddtree {
+                            let dyn_temp = if p31_adapt_temp {
+                                temp_ctrl.current_temp()
+                            } else {
+                                engine.p29a_temp_scale
+                            };
+                            let sag_hint = if p31_saguaro && vm >= 8 {
+                                let mut h = engine.suffix_cache.borrow().query_saguaro_short(cached_tokens, cur, 5, 5);
+                                if h.match_len >= 5 {
+                                    h.len = h.len.min(h.match_len.saturating_sub(2)).min(5);
+                                } else {
+                                    h.len = 0;
+                                }
+                                h
+                            } else {
+                                crate::suffix_cache::SaguaroHint::default()
+                            };
+                            let tts_hint = if p31_tts {
+                                engine.tts_table.borrow().query(cached_tokens.last().copied(), cur)
+                            } else {
+                                crate::suffix_cache::TtsHint::default()
+                            };
+                            let (tokens, parents, verified, is_tree) =
+                                engine.propose_and_verify_ddtree_p31(df, vm, pos, cur, dyn_temp, sag_hint, tts_hint)?;
+                            if is_tree {
+                                df_tree_splits += 1;
+                            }
+                            let (committed, path_nodes, needs_compact) =
+                                crate::muse_glimmer::dflash::commit_ddtree(
+                                    &tokens,
+                                    &parents,
+                                    &verified,
+                                    &end_tokens,
+                                    remaining,
+                                );
+                            let used = committed.len();
+                            if p31_adapt_temp {
+                                temp_ctrl.observe(used);
+                            }
+                            if p31_tts && used > 0 {
+                                let mut tts_tbl = engine.tts_table.borrow_mut();
+                                let mut prev_tok = cached_tokens.last().copied();
+                                for step in 0..used {
+                                    let node = path_nodes[step];
+                                    let anc = tokens[node];
+                                    let tgt = committed[step];
+                                    let rej = if step + 1 == used {
+                                        // First child of `node` in DDTree was the highest-priority draft guess that missed.
+                                        parents
+                                            .iter()
+                                            .enumerate()
+                                            .skip(node + 1)
+                                            .find_map(|(c, &p)| (p == node as i32 && tokens[c] != tgt).then_some(tokens[c]))
+                                    } else {
+                                        None
+                                    };
+                                    tts_tbl.observe(prev_tok, anc, tgt, rej);
+                                    prev_tok = Some(anc);
+                                }
+                            }
+                            if needs_compact {
+                                df_branch_b_wins += 1;
+                                df_branch_b_accepted += used.saturating_sub(1);
+                                engine.compact_tree_state(pos, &path_nodes)?;
+                            }
+                            for &pn in &path_nodes {
+                                cached_tokens.push(tokens[pn]);
+                            }
+                            (committed, used)
+                        } else {
+                            let (proposals, verified, cur_split) = engine.propose_and_verify_from_dev(df, vm, pos, cur)?;
+                            if cur_split > 0 {
+                                df_tree_splits += 1;
+                            }
+                            let (committed, path_nodes, branch_b_won) =
+                                crate::muse_glimmer::dflash::commit_split_tree(
+                                    &proposals,
+                                    &verified,
+                                    cur_split,
+                                    &end_tokens,
+                                    vm,
+                                );
+                            let used = committed.len();
+                            if branch_b_won {
+                                df_branch_b_wins += 1;
+                                df_branch_b_accepted += used.saturating_sub(1);
+                                engine.compact_tree_state(pos, &path_nodes)?;
+                            }
+                            for &pn in &path_nodes {
+                                cached_tokens.push(if pn == 0 { cur } else { proposals[pn - 1] });
+                            }
+                            (committed, used)
+                        }
+                    } else if sampler.greedy() {
+                        let tree = if lookup_enabled && pl_cooldown == 0 && vm >= 8 {
+                            if let Some(lu) = crate::muse_glimmer::dflash::prompt_lookup_propose(cached_tokens, cur, vm.saturating_sub(1)) {
+                                lookup_used = true;
+                                crate::muse_glimmer::dflash::DraftTree::linear(cur, &lu, vm)
+                            } else if tree_enabled && fallback.prefer_tree() {
+                                df.propose_tree(engine, pos, cur, vm)?
+                            } else {
+                                let proposals = df.propose(engine, pos, cur)?;
+                                crate::muse_glimmer::dflash::DraftTree::linear(cur, &proposals, vm)
+                            }
+                        } else if tree_enabled && fallback.prefer_tree() {
+                            df.propose_tree(engine, pos, cur, vm)?
+                        } else {
+                            let proposals = df.propose(engine, pos, cur)?;
+                            crate::muse_glimmer::dflash::DraftTree::linear(cur, &proposals, vm)
+                        };
+                        let verified = engine.verify_tree(&tree, pos)?;
+                        let (committed, path_nodes) = tree.commit(&verified, &end_tokens, vm);
+                        let used = committed.len();
+                        if !tree.is_linear {
+                            engine.compact_tree_state(pos, &path_nodes)?;
+                        }
+                        for &pn in &path_nodes {
+                            cached_tokens.push(tree.tokens[pn]);
+                        }
+                        (committed, used)
+                    } else {
+                        // Phase 23-A: Fused Propose+Verify Sample HIP Graph + GPU certified 0-TVD sampling.
+                        let (inputs, committed) = engine.propose_and_verify_sample_from_dev(
+                            df,
+                            vm,
+                            pos,
+                            cur,
+                            &mut sampler,
+                            &end_tokens,
+                        )?;
+                        let used = committed.len();
+                        cached_tokens.extend_from_slice(&inputs[..used]);
+                        (committed, used)
+                    };
+                    if suffix_used {
+                        df_lookup_hits += 1;
+                        df_lookup_accepted += used.saturating_sub(1);
+                        suffix_guard.observe_suffix(used, 3, 7);
+                    } else {
+                        suffix_guard.step_non_suffix();
+                        if lookup_used {
+                            df_lookup_hits += 1;
+                            df_lookup_accepted += used.saturating_sub(1);
+                            let min_useful = if p26e_lookup && !lookup_enabled {
+                                4usize
+                            } else {
+                                (fallback.ema_used() * 0.65).floor().max(2.0) as usize
+                            };
+                            if used <= min_useful {
+                                pl_cooldown = pl_next_cooldown;
+                                pl_next_cooldown = (pl_next_cooldown * 2).min(16);
+                            } else if used >= 8 || (!p26e_lookup && used >= 5) {
+                                pl_next_cooldown = 4;
+                            }
+                        } else if pl_cooldown > 0 {
+                            pl_cooldown -= 1;
+                        }
+                    }
+                    let mut keep_going = true;
+                    for &tok in &committed {
+                        cur = tok;
+                        if !emit_tok(tok, &mut pending, &mut parser, &mut withheld, &mut matched_stop, &mut tool_idx, &mut count, &mut finished_eog)? {
+                            keep_going = false;
+                            break;
+                        }
+                    }
+                    df.inject(engine, pos, used)?;
+                    pos += used;
+                    let r_ms = r_start.elapsed().as_secs_f64() * 1000.0;
+                    df_rounds += 1;
+                    df_accepted += used.saturating_sub(1);
+                    df_round_ms += r_ms;
+                    if df_stats {
+                        df_used_seq.push(used);
+                    }
                     if !keep_going {
                         break;
                     }
-                    continue;
+                    if !engine.take_graph_captured() {
+                        let _ = fallback.observe(used, r_ms, pos);
+                    }
                 }
-                let r_start = std::time::Instant::now();
-                let (committed, used) = if sampler.greedy() && !lookup_enabled && !tree_enabled {
-                    // Zero-sync pipelined propose -> verify (0 CPU-GPU sync between propose and verify!)
-                    let vm = fallback.verify_block(pos, df.block, remaining, adaptive_blk);
-                    df.propose_gpu_only(engine, pos, cur, vm)?;
-                    let verified = engine.verify_batch_from_dev(vm, pos)?;
-                    let proposals = df.read_draft_ids(engine, vm - 1)?;
-                    let mut inputs = Vec::with_capacity(vm);
-                    inputs.push(cur);
-                    inputs.extend_from_slice(&proposals);
-                    let used = crate::muse_glimmer::dflash::committed_count(&inputs, &verified, &end_tokens);
-                    cached_tokens.extend_from_slice(&inputs[..used]);
-                    (verified[..used].to_vec(), used)
-                } else if sampler.greedy() {
-                    let tree = if lookup_enabled {
-                        if let Some(lu) = crate::muse_glimmer::dflash::prompt_lookup_propose(cached_tokens, cur, df.block.saturating_sub(1)) {
-                            crate::muse_glimmer::dflash::DraftTree::linear(cur, &lu, remaining)
-                        } else if tree_enabled && fallback.prefer_tree() {
-                            df.propose_tree(engine, pos, cur, remaining)?
-                        } else {
-                            let proposals = df.propose(engine, pos, cur)?;
-                            crate::muse_glimmer::dflash::DraftTree::linear(cur, &proposals, remaining)
-                        }
-                    } else if tree_enabled && fallback.prefer_tree() {
-                        df.propose_tree(engine, pos, cur, remaining)?
-                    } else {
-                        let proposals = df.propose(engine, pos, cur)?;
-                        crate::muse_glimmer::dflash::DraftTree::linear(cur, &proposals, remaining)
-                    };
-                    let verified = engine.verify_tree(&tree, pos)?;
-                    let (committed, path_nodes) = tree.commit(&verified, &end_tokens, remaining);
-                    let used = committed.len();
-                    if !tree.is_linear {
-                        engine.compact_tree_state(pos, &path_nodes)?;
-                    }
-                    for &pn in &path_nodes {
-                        cached_tokens.push(tree.tokens[pn]);
-                    }
-                    (committed, used)
-                } else {
-                    let proposals = df.propose(engine, pos, cur)?;
-                    let mut inputs = Vec::with_capacity(df.block.min(remaining));
-                    inputs.push(cur);
-                    inputs.extend(proposals.into_iter().take(remaining - 1));
-                    let committed = engine.verify_batch_sample(&inputs, pos, &mut sampler, &end_tokens)?;
-                    let used = committed.len();
-                    cached_tokens.extend_from_slice(&inputs[..used]);
-                    (committed, used)
-                };
-                let mut keep_going = true;
-                for &tok in &committed {
-                    cur = tok;
-                    if !emit_tok(tok, &mut pending, &mut parser, &mut withheld, &mut matched_stop, &mut tool_idx, &mut count, &mut finished_eog)? {
-                        keep_going = false;
+                if df_stats {
+                    eprintln!(
+                        "{}",
+                        serde_json::json!({
+                            "event": "muse_dflash",
+                            "prompt_n": prompt_ids.len(),
+                            "cache_n": cache_n,
+                            "rounds": df_rounds,
+                            "accepted": df_accepted,
+                            "standalone": df_standalone,
+                            "lookup_hits": df_lookup_hits,
+                            "lookup_accepted": df_lookup_accepted,
+                            "tree_splits": df_tree_splits,
+                            "branch_b_wins": df_branch_b_wins,
+                            "branch_b_accepted": df_branch_b_accepted,
+                            "round_ms": (df_round_ms * 100.0).round() / 100.0,
+                            "ms_per_round": if df_rounds > 0 { ((df_round_ms / df_rounds as f64) * 100.0).round() / 100.0 } else { 0.0 },
+                            "mean_used": if df_rounds > 0 { (((df_accepted + df_rounds) as f64 / df_rounds as f64) * 1000.0).round() / 1000.0 } else { 0.0 },
+                            "fallback": fallback.ever_triggered(),
+                            "used_seq": df_used_seq,
+                        })
+                    );
+                }
+                if p29b_suffix && cached_tokens.len() > gen_start_idx {
+                    let mut sc = engine.suffix_cache.borrow_mut();
+                    sc.push_slice(&cached_tokens[gen_start_idx..]);
+                    sc.push_boundary();
+                }
+            } else {
+                while count < max && !finished_eog && !matched_stop && !job.parts.is_closed() {
+                    engine.forward_token(cur, pos, true)?;
+                    cached_tokens.push(cur);
+                    cur = engine.sample(&mut sampler)?;
+                    pos += 1;
+                    if !emit_tok(cur, &mut pending, &mut parser, &mut withheld, &mut matched_stop, &mut tool_idx, &mut count, &mut finished_eog)? {
                         break;
                     }
-                }
-                df.inject(engine, pos, used)?;
-                pos += used;
-                if !keep_going {
-                    break;
-                }
-                let _ = fallback.observe(used, r_start.elapsed().as_secs_f64() * 1000.0, pos);
-            }
-        } else {
-            while count < max && !finished_eog && !matched_stop && !job.parts.is_closed() {
-                engine.forward_token(cur, pos, true)?;
-                cached_tokens.push(cur);
-                cur = engine.sample(&mut sampler)?;
-                pos += 1;
-                if !emit_tok(cur, &mut pending, &mut parser, &mut withheld, &mut matched_stop, &mut tool_idx, &mut count, &mut finished_eog)? {
-                    break;
                 }
             }
         }
     }
     let decode_elapsed = t_dec.elapsed();
 
-    if !job.parts.is_closed() {
-        let tail_utf8 = take_text(&mut pending, true);
-        if !tail_utf8.is_empty() && !matched_stop {
-            let events = parser.push(&tail_utf8);
-            let _ = dispatch_events(events, &mut withheld, &mut matched_stop, &mut tool_idx);
-        }
-        if !matched_stop {
-            let events = parser.finish();
-            let _ = dispatch_events(events, &mut withheld, &mut matched_stop, &mut tool_idx);
-        }
-        let (final_text, last_stop) = if matched_stop {
-            (String::new(), false)
-        } else {
-            filter_stop(&mut withheld, &job.stops, String::new(), true)
-        };
-        if !final_text.is_empty() {
-            let _ = send(Part::Text(final_text));
-        }
-        let reason = if tool_idx > 0 {
-            "tool_calls"
-        } else if finished_eog || matched_stop || last_stop {
-            "stop"
-        } else {
-            "length"
-        };
-        let timings = GenerationTimings {
-            first_in_prompt: true,
-            cache_n,
-            prompt: prompt_elapsed,
-            predicted: decode_elapsed,
-        };
-        if send(Part::Finished { reason, count, timings }) && job.request.stream {
-            if job.request.stream_options.as_ref().is_some_and(|v| v.include_usage) {
-                let _ = send(Part::Usage { count, timings });
-            }
-            let _ = send(Part::Done);
-        }
+    if job.parts.is_closed() {
+        engine.sync_hip()?;
+        prefix_pool.invalidate_active();
+        eprintln!(
+            "MUSE_DISCONNECT decode emitted={count} prompt_ms={:.2} decode_ms={:.2}",
+            prompt_elapsed.as_secs_f64() * 1000.0,
+            decode_elapsed.as_secs_f64() * 1000.0
+        );
+        return Ok(false);
     }
-    Ok(())
+
+    let tail_utf8 = take_text(&mut pending, true);
+    if !tail_utf8.is_empty() && !matched_stop {
+        let events = parser.push(&tail_utf8);
+        let _ = dispatch_events(events, &mut withheld, &mut matched_stop, &mut tool_idx);
+    }
+    if !matched_stop {
+        let events = parser.finish();
+        let _ = dispatch_events(events, &mut withheld, &mut matched_stop, &mut tool_idx);
+    }
+    let (final_text, last_stop) = if matched_stop {
+        (String::new(), false)
+    } else {
+        filter_stop(&mut withheld, &job.stops, String::new(), true)
+    };
+    if !final_text.is_empty() {
+        let _ = send(Part::Text(final_text));
+    }
+    let reason = if tool_idx > 0 {
+        "tool_calls"
+    } else if finished_eog || matched_stop || last_stop {
+        "stop"
+    } else {
+        "length"
+    };
+    let timings = GenerationTimings {
+        first_in_prompt: true,
+        cache_n,
+        prompt: prompt_elapsed,
+        predicted: decode_elapsed,
+    };
+    if send(Part::Finished { reason, count, timings }) && job.request.stream {
+        if job.request.stream_options.as_ref().is_some_and(|v| v.include_usage) {
+            let _ = send(Part::Usage { count, timings });
+        }
+        let _ = send(Part::Done);
+    }
+    Ok(true)
 }
 
 fn run_muse_glimmer_worker(
@@ -2606,18 +3186,22 @@ fn run_muse_glimmer_worker(
         );
         let mut prefix_pool = crate::muse_glimmer::MusePrefixPool::from_env_with_disk(
             crate::kv_disk_cache::KvDiskCache::from_env(muse_fp),
+            engine.prefill_chunk,
         );
+        let mut piece_table = None;
         while let Some(job) = receiver.blocking_recv() {
             if job.parts.is_closed() {
                 continue;
             }
             let parts = job.parts.clone();
-            if let Err(e) = infer_muse_glimmer(&engine, &bpe, &mut prefix_pool, job) {
-                prefix_pool.invalidate_active();
-                eprintln!("Muse Glimmer inference failed: {e}");
-                let _ = parts.blocking_send(Part::Error(e.to_string()));
-            } else {
-                prefix_pool.maybe_persist_active(&engine);
+            match infer_muse_glimmer(&engine, &bpe, &mut prefix_pool, &mut piece_table, job) {
+                Ok(true) => prefix_pool.maybe_persist_active(&engine),
+                Ok(false) => {}
+                Err(e) => {
+                    prefix_pool.invalidate_active();
+                    eprintln!("Muse Glimmer inference failed: {e}");
+                    let _ = parts.blocking_send(Part::Error(e.to_string()));
+                }
             }
         }
         prefix_pool.flush_active_to_disk(&engine);

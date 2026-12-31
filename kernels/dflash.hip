@@ -194,6 +194,343 @@ extern "C" __global__ void draft_walk(const int* ids,const float* lattice,int* p
     }
 }
 
+// Phase 26-B: Extracts Branch A[0..active], Branch B[0..min(active,3)] (forking from anchor's
+// runner-up candidate), and calibrated softmax probabilities packed as u16 in out[10..15] (60 B total).
+__device__ static __forceinline__ unsigned short df_prob_u16(float p) {
+    int v = int(p * 65535.0f + 0.5f);
+    if (v < 0) v = 0;
+    if (v > 65535) v = 65535;
+    return static_cast<unsigned short>(v);
+}
+
+extern "C" __global__ __launch_bounds__(1) void draft_walk_tree(
+        const int* __restrict__ ids,
+        const float* __restrict__ lattice,
+        int* __restrict__ out,
+        int k,
+        int rows) {
+    const int active = rows - 1;
+    for (int i = 0; i < 15; ++i) out[i] = 0;
+    unsigned short* probs = reinterpret_cast<unsigned short*>(out + 10);
+
+    int prior_a = 0;
+    int prior_b = 0;
+    for (int t = 1; t <= active && t <= 7; ++t) {
+        const float* sc = lattice + ((t - 1) * k + prior_a) * k;
+        int b1 = 0;
+        int b2 = (k > 1) ? 1 : 0;
+        if (k > 1 && sc[1] > sc[0]) {
+            b1 = 1;
+            b2 = 0;
+        }
+        for (int j = 2; j < k; ++j) {
+            const float s = sc[j];
+            if (s > sc[b1]) {
+                b2 = b1;
+                b1 = j;
+            } else if (s > sc[b2]) {
+                b2 = j;
+            }
+        }
+        const float mx = sc[b1];
+        float sum = 0.0f;
+        for (int j = 0; j < k; ++j) sum += expf(sc[j] - mx);
+        const float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+        out[t - 1] = ids[t * k + b1];
+        probs[t - 1] = df_prob_u16(inv);
+        if (t == 1) {
+            out[7] = ids[t * k + b2];
+            probs[7] = df_prob_u16((k > 1) ? (expf(sc[b2] - mx) * inv) : 0.0f);
+            prior_b = b2;
+        }
+        prior_a = b1;
+    }
+
+    const int b_max = (active < 3) ? active : 3;
+    for (int t = 2; t <= b_max; ++t) {
+        const float* sc = lattice + ((t - 1) * k + prior_b) * k;
+        int b1 = 0;
+        for (int j = 1; j < k; ++j) {
+            if (sc[j] > sc[b1]) b1 = j;
+        }
+        const float mx = sc[b1];
+        float sum = 0.0f;
+        for (int j = 0; j < k; ++j) sum += expf(sc[j] - mx);
+        const float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+        out[7 + (t - 1)] = ids[t * k + b1];
+        probs[7 + (t - 1)] = df_prob_u16(inv);
+        prior_b = b1;
+    }
+}
+
+// Phase 26-D: Graph-capturable zero-H2D warp-parallel initialization of inject/propose params &
+// draft tokens directly from zero-copy mapped host control block (ctrl[0..15]).
+// Grid: (1, 1, 1), Block: (32, 1, 1).
+extern "C" __global__ __launch_bounds__(32) void draft_init_p26d(
+        const unsigned int* __restrict__ ctrl,
+        unsigned int* __restrict__ tokens_dev,
+        int* __restrict__ propose_params,
+        int* __restrict__ inject_params,
+        int block_m) {
+    __shared__ unsigned int s_ctrl[16];
+    const int tid = threadIdx.x;
+    if (tid < 13) {
+        s_ctrl[tid] = __hip_atomic_load(ctrl + tid, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        const int anchor = int(s_ctrl[1]);
+        propose_params[0] = anchor;
+        propose_params[1] = int(s_ctrl[3]);
+        inject_params[0] = anchor;
+        inject_params[1] = int(s_ctrl[2]);
+    }
+    if (tid < block_m) {
+        tokens_dev[tid] = (tid == 0) ? s_ctrl[1] : s_ctrl[12];
+    }
+}
+
+// Phase 26-D: Warp-parallel GPU-autonomous tree walk + 2-branch split selector + verify stage
+// writer + zero-copy host publish. When verify_m == 0 (split mode), skips tree split & stage write
+// and publishes only raw_out[0..15] + seq in a single coalesced burst (100% bit-identical to draft_walk_tree).
+// ctrl[0..15]: [0]=seq, [1]=anchor, [2]=len_before, [3]=len_after, [4]=pos, [5]=prev_keep,
+//   [6]=prev_pos, [7]=cur_parity, [8]=prev_split, [9]=tree_flags, [10]=cal_f32, [11]=margin_f32, [12]=mask
+// verify_stage (i32[20]): [0..8]=positions, [8..16]=tokens, [16..20]=lazy[4]
+// mailbox_prop (u32[26]): [0]=prop_done_seq, [1]=cur_split, [2..10]=inputs[0..8], [10..25]=raw_out[0..15]
+// Grid: (1, 1, 1), Block: (32, 1, 1).
+extern "C" __global__ __launch_bounds__(32) void draft_walk_tree_p26d(
+        const int* __restrict__ ids,
+        const float* __restrict__ lattice,
+        const unsigned int* __restrict__ ctrl,
+        int* __restrict__ verify_stage,
+        unsigned int* __restrict__ mailbox_prop,
+        int k,
+        int rows,
+        int verify_m) {
+    const int tid = threadIdx.x;
+    const int active = rows - 1;
+    __shared__ unsigned int s_ctrl[16];
+    __shared__ unsigned int s_p31[10];
+    __shared__ int out[15];
+    __shared__ float s_sc[64];
+    __shared__ float s_exp[64];
+    __shared__ double qa[7];
+    __shared__ double qb[3];
+    __shared__ unsigned int inputs[8];
+    __shared__ int s_b1, s_b2, s_prior, s_prior_b, s_split;
+    __shared__ float s_mx;
+
+    if (tid < 12) {
+        s_ctrl[tid] = __hip_atomic_load(ctrl + tid, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+    if (tid < 10) {
+        s_p31[tid] = __hip_atomic_load(ctrl + 52 + tid, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+    if (tid < 15) out[tid] = 0;
+    if (tid == 0) {
+        s_prior = 0;
+        s_prior_b = 0;
+        s_split = 0;
+    }
+    __syncthreads();
+
+    unsigned short* probs = reinterpret_cast<unsigned short*>(out + 10);
+    const unsigned int p31_flags = s_p31[8];
+    const unsigned int tts_corr = s_p31[4];
+    const float tts_bonus = __uint_as_float(s_p31[5]);
+    const unsigned int tts_rej = s_p31[6];
+    const float tts_pen = __uint_as_float(s_p31[7]);
+
+    for (int t = 1; t <= active && t <= 7; ++t) {
+        const float* sc = lattice + ((t - 1) * k + s_prior) * k;
+        for (int j = tid; j < k; j += 32) {
+            float v = sc[j];
+            if (t == 1 && (p31_flags & 1u)) {
+                const unsigned int cid = unsigned(ids[t * k + j]);
+                if (tts_corr != 0xffffffffu && cid == tts_corr) v += tts_bonus;
+                if (tts_rej != 0xffffffffu && cid == tts_rej) v -= tts_pen;
+            }
+            s_sc[j] = v;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int b1 = 0;
+            int b2 = (k > 1) ? 1 : 0;
+            if (k > 1 && s_sc[1] > s_sc[0]) {
+                b1 = 1;
+                b2 = 0;
+            }
+            for (int j = 2; j < k; ++j) {
+                const float s = s_sc[j];
+                if (s > s_sc[b1]) {
+                    b2 = b1;
+                    b1 = j;
+                } else if (s > s_sc[b2]) {
+                    b2 = j;
+                }
+            }
+            s_b1 = b1;
+            s_b2 = b2;
+            s_mx = s_sc[b1];
+        }
+        __syncthreads();
+        const float mx = s_mx;
+        for (int j = tid; j < k; j += 32) {
+            s_exp[j] = expf(s_sc[j] - mx);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float sum = 0.0f;
+            for (int j = 0; j < k; ++j) sum += s_exp[j];
+            const float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+            out[t - 1] = ids[t * k + s_b1];
+            probs[t - 1] = df_prob_u16(inv);
+            if (t == 1) {
+                out[7] = ids[t * k + s_b2];
+                probs[7] = df_prob_u16((k > 1) ? (s_exp[s_b2] * inv) : 0.0f);
+                s_prior_b = s_b2;
+            }
+            s_prior = s_b1;
+        }
+        __syncthreads();
+    }
+
+    const int b_max = (active < 3) ? active : 3;
+    for (int t = 2; t <= b_max; ++t) {
+        const float* sc = lattice + ((t - 1) * k + s_prior_b) * k;
+        if (tid == 0) {
+            int b1 = 0;
+            for (int j = 1; j < k; ++j) {
+                if (sc[j] > sc[b1]) b1 = j;
+            }
+            s_b1 = b1;
+            s_mx = sc[b1];
+        }
+        __syncthreads();
+        const float mx = s_mx;
+        for (int j = tid; j < k; j += 32) {
+            s_exp[j] = expf(sc[j] - mx);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float sum = 0.0f;
+            for (int j = 0; j < k; ++j) sum += s_exp[j];
+            const float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+            out[7 + (t - 1)] = ids[t * k + s_b1];
+            probs[7 + (t - 1)] = df_prob_u16(inv);
+            s_prior_b = s_b1;
+        }
+        __syncthreads();
+    }
+
+    if (verify_m > 0) {
+        if (tid == 0) {
+            const unsigned int anchor = s_ctrl[1];
+            const int pos = int(s_ctrl[4]);
+            const int prev_keep = int(s_ctrl[5]);
+            const int prev_pos = int(s_ctrl[6]);
+            const int cur_parity = int(s_ctrl[7]);
+            const int prev_split = int(s_ctrl[8]);
+            const unsigned int tree_flags = s_ctrl[9];
+            const double cal = double(__uint_as_float(s_ctrl[10]));
+            const double margin = double(__uint_as_float(s_ctrl[11]));
+
+            for (int i = 0; i < 7; ++i) {
+                double p = (i < active) ? (double(probs[i]) / 65535.0) * cal : 0.0;
+                if (p < 0.02) p = 0.02;
+                if (p > 0.995) p = 0.995;
+                qa[i] = p;
+            }
+            for (int i = 0; i < 3; ++i) {
+                double p = (i < b_max) ? (double(probs[7 + i]) / 65535.0) * cal : 0.0;
+                if (p < 0.0) p = 0.0;
+                if (p > 0.95) p = 0.95;
+                qb[i] = p;
+            }
+
+            // Phase 31 Saguaro-Hybrid Short N-gram Branch-B Injection (zero risk to Branch A).
+            const int sag_len = (p31_flags & 2u) ? int(s_p31[0]) : 0;
+            const int sag_mlen = (p31_flags & 2u) ? int(s_p31[9]) : 0;
+            const bool sag_disagrees = (sag_len >= 1) && (s_p31[1] != unsigned(out[0]));
+            const double sag_p0 = (sag_mlen >= 6) ? 0.72 : ((sag_mlen >= 4) ? 0.56 : 0.38);
+
+            int cur_split = 0;
+            const bool branch_b_valid = (b_max >= 1 && out[7] != out[0]);
+            if (verify_m == 4 && (tree_flags & 1u) && active >= 2) {
+                const double e_lin = 1.0 + qa[0] + qa[0] * qa[1] + qa[0] * qa[1] * qa[2];
+                const double e_t4 = branch_b_valid ? (1.0 + qa[0] + qa[0] * qa[1] + qb[0]) : 0.0;
+                const double e_t4_sag = (sag_disagrees && sag_mlen >= 4)
+                    ? (1.0 + qa[0] + qa[0] * qa[1] + sag_p0) : 0.0;
+                if (e_t4_sag > e_t4 && (e_t4_sag - margin) > e_lin) {
+                    out[7] = int(s_p31[1]);
+                    cur_split = 3;
+                } else if (branch_b_valid && (e_t4 - margin) > e_lin) {
+                    cur_split = 3;
+                }
+            } else if (verify_m == 8 && (tree_flags & 2u) && active >= 4 && b_max >= 3) {
+                double e_lin = 1.0, prod = 1.0;
+                for (int i = 0; i < 7; ++i) {
+                    prod *= qa[i];
+                    e_lin += prod;
+                }
+                double e_a = 1.0;
+                prod = 1.0;
+                for (int i = 0; i < 4; ++i) {
+                    prod *= qa[i];
+                    e_a += prod;
+                }
+                const double e_t8 = branch_b_valid ? (e_a + qb[0] * (1.0 + qb[1] * (1.0 + qb[2]))) : 0.0;
+                double e_t8_sag = 0.0;
+                if (sag_disagrees && sag_len >= 2 && sag_mlen >= 4) {
+                    const double b_gain = sag_p0 * (1.0 + 0.85 * (1.0 + ((sag_len >= 3) ? 0.85 : 0.0)));
+                    e_t8_sag = e_a + b_gain;
+                }
+                if (e_t8_sag > e_t8 && (e_t8_sag - margin) > e_lin) {
+                    out[7] = int(s_p31[1]);
+                    out[8] = int(s_p31[2]);
+                    if (sag_len >= 3) out[9] = int(s_p31[3]);
+                    cur_split = 5;
+                } else if (branch_b_valid && (e_t8 - margin) > e_lin) {
+                    cur_split = 5;
+                }
+            }
+            s_split = cur_split;
+
+            for (int i = 0; i < 8; ++i) inputs[i] = 0u;
+            inputs[0] = anchor;
+            if (cur_split > 0) {
+                const int a_len = cur_split - 1;
+                const int b_len = verify_m - cur_split;
+                for (int i = 0; i < a_len; ++i) inputs[1 + i] = unsigned(out[i]);
+                for (int i = 0; i < b_len; ++i) inputs[cur_split + i] = unsigned(out[7 + i]);
+            } else {
+                for (int i = 1; i < verify_m; ++i) inputs[i] = unsigned(out[i - 1]);
+            }
+
+            verify_stage[16] = prev_keep;
+            verify_stage[17] = prev_pos;
+            verify_stage[18] = cur_parity;
+            verify_stage[19] = (prev_split & 0xFF) | ((cur_split & 0xFF) << 8);
+        }
+        __syncthreads();
+        if (tid < verify_m) {
+            verify_stage[tid] = int(s_ctrl[4]) + tid;
+            verify_stage[8 + tid] = int(inputs[tid]);
+        }
+        if (tid == 0) mailbox_prop[1] = unsigned(s_split);
+        if (tid < 8) mailbox_prop[2 + tid] = inputs[tid];
+    }
+
+    if (tid < 15) {
+        mailbox_prop[10 + tid] = unsigned(out[tid]);
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (tid == 0) {
+        __hip_atomic_store(mailbox_prop + 0, s_ctrl[0], __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+}
+
 // Ordered by score, then by the lower vocabulary ID. Zero denotes a padded lane.
 __device__ unsigned long long draft_rank_key(float score, int id) {
     unsigned bits = score == 0.f ? 0u : __float_as_uint(score);
@@ -2062,5 +2399,829 @@ extern "C" __global__ __launch_bounds__(128) void draft_mm_cs_q8_m8(
         s += __shfl_xor(s, 2, 32);
         s += __shfl_xor(s, 1, 32);
         if (!lane) out[size_t(m) * n + row] = s;
+    }
+}
+
+// ============================================================================
+// Phase 24 Pillar 3: Fused Q6_K Vocab Projection + In-Tile Top-K & Graph-Capturable 5L Inject.
+// ============================================================================
+__device__ static __forceinline__ unsigned df_u6x4_to_s8x4(unsigned q) {
+    const unsigned neg_mask = (~(q >> 5) & 0x01010101u) * 0xE0u;
+    return (q & 0x1F1F1F1Fu) | neg_mask;
+}
+
+template<int M>
+__device__ static __forceinline__ void draft_q6_vocab_topk_mN(
+        const unsigned char* __restrict__ w,
+        const DraftQ8Block* __restrict__ x,
+        float* __restrict__ scores,
+        int* __restrict__ tiles,
+        int cols, int vocab, int top_k, int groups) {
+    __shared__ DraftQ8Block s_x[M][64];
+    __shared__ float s_scores[M][256];
+    __shared__ unsigned long long s_sort[256];
+    const int tid = threadIdx.x;
+    const int nb = cols >> 5;
+    const int total_u32 = M * nb * 9;
+    const unsigned* src_u32 = reinterpret_cast<const unsigned*>(x);
+    unsigned* dst_u32 = reinterpret_cast<unsigned*>(s_x);
+    for (int i = tid; i < total_u32; i += 256) dst_u32[i] = src_u32[i];
+    __syncthreads();
+
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int blocks = cols >> 8;
+    const int r = lane >> 3;
+    const int group = (lane >> 2) & 1;
+    const int off = (lane & 3) * 2;
+    const int half_idx = r & 1;
+    const int tile_base = int(blockIdx.x) * 256;
+
+    for (int r_local = wid; r_local < 256; r_local += 8) {
+        const int row = tile_base + r_local;
+        if (row < vocab) {
+            const unsigned char* wr = w + size_t(row) * blocks * 210;
+            float sum[M];
+            #pragma unroll
+            for (int t = 0; t < M; ++t) sum[t] = 0.f;
+            for (int wave = 0; wave < 2; ++wave) {
+                float local[M];
+                #pragma unroll
+                for (int t = 0; t < M; ++t) local[t] = 0.f;
+                for (int b = 2 * wave + (r >> 1); b < blocks; b += 4) {
+                    const unsigned char* blk = wr + size_t(b) * 210;
+                    const unsigned lo0 = df_load_u32_a2(blk + 64 * half_idx + 32 * group + 4 * off);
+                    const unsigned lo1 = df_load_u32_a2(blk + 64 * half_idx + 32 * group + 4 * (off + 1));
+                    const unsigned hi0 = df_load_u32_a2(blk + 128 + 32 * half_idx + 4 * off);
+                    const unsigned hi1 = df_load_u32_a2(blk + 128 + 32 * half_idx + 4 * (off + 1));
+                    float pair[M];
+                    #pragma unroll
+                    for (int t = 0; t < M; ++t) pair[t] = 0.f;
+                    #pragma unroll
+                    for (int i = 0; i < 2; ++i) {
+                        const int g = 4 * half_idx + group + 2 * i;
+                        const unsigned q0 = df_u6x4_to_s8x4(((lo0 >> (4 * i)) & 0x0f0f0f0fu) | (((hi0 >> (2 * group + 4 * i)) & 0x03030303u) << 4));
+                        const unsigned q1 = df_u6x4_to_s8x4(((lo1 >> (4 * i)) & 0x0f0f0f0fu) | (((hi1 >> (2 * group + 4 * i)) & 0x03030303u) << 4));
+                        const int scale = int(static_cast<signed char>(blk[192 + 2 * g + off / 4]));
+                        const int idx_b = 8 * b + g;
+                        #pragma unroll
+                        for (int t = 0; t < M; ++t) {
+                            const DraftQ8Block& a = s_x[t][idx_b];
+                            int d = __builtin_amdgcn_sudot4(true, q0, true, a.qs[off], 0, false);
+                            d = __builtin_amdgcn_sudot4(true, q1, true, a.qs[off + 1], d, false);
+                            pair[t] += a.d * float(d * scale);
+                        }
+                    }
+                    const float bd = df_load_f16_a2(blk + 208);
+                    #pragma unroll
+                    for (int t = 0; t < M; ++t) local[t] += bd * pair[t];
+                }
+                #pragma unroll
+                for (int t = 0; t < M; ++t) sum[t] += local[t];
+            }
+            #pragma unroll
+            for (int t = 0; t < M; ++t) {
+                float v = sum[t];
+                v += __shfl_xor(v, 16, 32);
+                v += __shfl_xor(v, 8, 32);
+                v += __shfl_xor(v, 4, 32);
+                v += __shfl_xor(v, 2, 32);
+                v += __shfl_xor(v, 1, 32);
+                if (!lane) s_scores[t][r_local] = v;
+            }
+        }
+    }
+    __syncthreads();
+
+    const int id = tile_base + tid;
+    #pragma unroll
+    for (int t = 0; t < M; ++t) {
+        unsigned long long key = (id < vocab) ? draft_rank_key(s_scores[t][tid], id) : 0ULL;
+        for (int span = 2; span <= 256; span *= 2) {
+            for (int step = span / 2; step; step /= 2) {
+                unsigned long long other;
+                if (step < warpSize) {
+                    other = __shfl_xor(key, step);
+                } else {
+                    s_sort[tid] = key;
+                    __syncthreads();
+                    other = s_sort[tid ^ step];
+                    __syncthreads();
+                }
+                const bool take_max = ((tid & span) == 0) == ((tid & step) == 0);
+                if (take_max ? (other > key) : (other < key)) key = other;
+            }
+        }
+        if (tid < top_k) {
+            const int win_id = key ? int(~unsigned(key)) : -1;
+            tiles[(size_t(t) * groups + blockIdx.x) * top_k + tid] = win_id;
+            if (win_id >= 0) {
+                scores[size_t(t) * vocab + win_id] = s_scores[t][win_id - tile_base];
+            }
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256) void draft_q6_vocab_topk_m2(
+        const unsigned char* __restrict__ w, const DraftQ8Block* __restrict__ x,
+        float* __restrict__ scores, int* __restrict__ tiles,
+        int cols, int vocab, int top_k, int groups) {
+    draft_q6_vocab_topk_mN<2>(w, x, scores, tiles, cols, vocab, top_k, groups);
+}
+extern "C" __global__ __launch_bounds__(256) void draft_q6_vocab_topk_m3(
+        const unsigned char* __restrict__ w, const DraftQ8Block* __restrict__ x,
+        float* __restrict__ scores, int* __restrict__ tiles,
+        int cols, int vocab, int top_k, int groups) {
+    draft_q6_vocab_topk_mN<3>(w, x, scores, tiles, cols, vocab, top_k, groups);
+}
+extern "C" __global__ __launch_bounds__(256) void draft_q6_vocab_topk_m7(
+        const unsigned char* __restrict__ w, const DraftQ8Block* __restrict__ x,
+        float* __restrict__ scores, int* __restrict__ tiles,
+        int cols, int vocab, int top_k, int groups) {
+    draft_q6_vocab_topk_mN<7>(w, x, scores, tiles, cols, vocab, top_k, groups);
+}
+
+extern "C" __global__ __launch_bounds__(64) void draft_kv_norm_rope_store_5L_param(
+        const DraftInjectLayerDesc* __restrict__ descs,
+        const float* __restrict__ k_all, const float* __restrict__ v_all,
+        int m_rows, int kv_heads, const int* __restrict__ d_params, int window, float base, float epsilon) {
+    __shared__ float waves[2];
+    const int layer = int(blockIdx.y);
+    const int row = int(blockIdx.x);
+    const int tok = row / kv_heads;
+    const int h = row - tok * kv_heads;
+    const int i = threadIdx.x;
+    const int lane = i & 31;
+    const int wave = i >> 5;
+    const int first = d_params[1];
+    const DraftInjectLayerDesc desc = descs[layer];
+    const size_t base_off = (size_t(layer) * m_rows * kv_heads + row) * 128;
+    const float* kr = k_all + base_off;
+    const float* vr = v_all + base_off;
+    float a = kr[i], b = kr[i + 64];
+    float sq = fmaf(a, a, fmaf(b, b, 0.f));
+    for (int d = 16; d; d >>= 1) sq += __shfl_down(sq, d, 32);
+    if (lane == 0) waves[wave] = sq;
+    __syncthreads();
+    const float inv = rsqrtf((waves[0] + waves[1]) / 128.f + epsilon);
+    a = (a * inv) * desc.k_scale[i];
+    b = (b * inv) * desc.k_scale[i + 64];
+    const float angle = float(first + tok) * powf(base, -2.f * i / 128.f);
+    const float c = cosf(angle), s = sinf(angle);
+    const size_t dst = (size_t((first + tok) % window) * kv_heads + h) * 128;
+    desc.ring_k[dst + i] = __float2half(a * c - b * s);
+    desc.ring_k[dst + i + 64] = __float2half(a * s + b * c);
+    desc.ring_v[dst + i] = __float2half(vr[i]);
+    desc.ring_v[dst + i + 64] = __float2half(vr[i + 64]);
+}
+
+// ============================================================================
+// Phase 30-A: True Persistent 5-Layer DFlash 2 Megakernel for RX 7900 XTX (96 CUs).
+// Collapses ~72 separate backbone + output_norm + final Q8 pack launches into 1 single
+// HIP-Graph-capturable persistent kernel using a lock-free monotonic L2 atomic grid barrier.
+// Grid: (192, 1, 1) [2 WGs/CU on 96-CU gfx1100], Block: (128, 1, 1), static LDS < 10 KiB.
+// ============================================================================
+struct DraftMegaLayer {
+    const float* attn_norm;
+    const float* attn_conv_base;
+    const unsigned char* attn_conv_proj;
+    const unsigned char* attn_q;
+    const unsigned char* attn_k;
+    const unsigned char* attn_v;
+    const float* attn_q_norm;
+    const float* attn_k_norm;
+    const unsigned char* attn_output;
+    __half* ring_k;
+    __half* ring_v;
+    const float* ffn_norm;
+    const float* ffn_conv_base;
+    const unsigned char* ffn_conv_proj;
+    const unsigned char* ffn_gate;
+    const unsigned char* ffn_up;
+    const unsigned char* ffn_down;
+};
+
+struct DraftMegaDesc {
+    DraftMegaLayer layers[5];
+    const float* output_norm;
+    float* x;
+    float* norm;
+    float* coeff;
+    DraftQ8Block* q8_buf;
+    float* q;
+    float* k;
+    float* v;
+    float* ctx;
+    float* tmp;
+    float* ffn_act;
+    const int* d_params;
+    unsigned int* barrier_state;
+};
+
+__device__ static __forceinline__ void grid_barrier_p30(
+        unsigned int* barrier_state,
+        unsigned int grid_n,
+        unsigned int& gen) {
+    __syncthreads();
+    gen += 1u;
+    if (threadIdx.x == 0) {
+        __threadfence();
+        const unsigned int target = gen * grid_n;
+        __hip_atomic_fetch_add(barrier_state, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        while ((int)(__hip_atomic_load(barrier_state, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) - target) < 0) {
+            __builtin_amdgcn_s_sleep(1);
+        }
+        #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__)
+        asm volatile("buffer_gl0_inv" ::: "memory");
+        #endif
+    }
+    __syncthreads();
+}
+
+__device__ static __forceinline__ void mega_conv_proj_m8(
+        const unsigned char* __restrict__ w,
+        float* norm,
+        float* coeff,
+        int wg, int tid) {
+    if (wg >= 64) return;
+    const int row = wg * 4 + (tid >> 5);
+    const int lane = tid & 31;
+    const int sub = lane & 7;
+    const int grp = lane >> 3;
+    const unsigned char* wr = w + size_t(row) * 64 * 34;
+    float acc[8] = {};
+    for (int b = grp; b < 64; b += 4) {
+        const unsigned char* blk = wr + size_t(b) * 34;
+        const float wd = df_load_f16_a2(blk);
+        const unsigned word = df_load_u32_a2(blk + 2 + sub * 4);
+        const float w0 = float(static_cast<signed char>(word));
+        const float w1 = float(static_cast<signed char>(word >> 8));
+        const float w2 = float(static_cast<signed char>(word >> 16));
+        const float w3 = float(static_cast<signed char>(word >> 24));
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            const float4 xv = reinterpret_cast<const float4*>(norm + size_t(m) * 2048)[b * 8 + sub];
+            float dot = fmaf(w0, xv.x, 0.f);
+            dot = fmaf(w1, xv.y, dot);
+            dot = fmaf(w2, xv.z, dot);
+            dot = fmaf(w3, xv.w, dot);
+            acc[m] = fmaf(wd, dot, acc[m]);
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        float s = acc[m];
+        s += __shfl_xor(s, 16, 32);
+        s += __shfl_xor(s, 8, 32);
+        s += __shfl_xor(s, 4, 32);
+        s += __shfl_xor(s, 2, 32);
+        s += __shfl_xor(s, 1, 32);
+        if (!lane) coeff[size_t(m) * 256 + row] = s;
+    }
+}
+
+__device__ static __forceinline__ void mega_conv_pack_q8(
+        float* norm,
+        float* coeff,
+        const float* __restrict__ conv_base,
+        DraftQ8Block* q8_buf,
+        int wg, int tid) {
+    if (wg >= 128) return;
+    const int t = wg >> 4;
+    const int blk4 = wg & 15;
+    const int c = blk4 * 128 + tid;
+    const int grp_idx = c >> 5;
+    float val = 0.f;
+    for (int j = 0; j < 2 && j <= t; ++j) {
+        const float w = conv_base[j * 2048 + c] + coeff[(t * 4 + j) * 64 + grp_idx];
+        val = fmaf(w, norm[size_t(t - j) * 2048 + c], val);
+    }
+    float amax = fabsf(val);
+    amax = fmaxf(amax, __shfl_xor(amax, 16, 32));
+    amax = fmaxf(amax, __shfl_xor(amax, 8, 32));
+    amax = fmaxf(amax, __shfl_xor(amax, 4, 32));
+    amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
+    amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
+    const float d = amax * (1.0f / 127.0f);
+    const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    const int q = max(-127, min(127, __float2int_rn(val * inv_d))) & 0xff;
+    const int q1 = __shfl_down(q, 1, 32);
+    const int q2 = __shfl_down(q, 2, 32);
+    const int q3 = __shfl_down(q, 3, 32);
+    const int lane = tid & 31;
+    const int b = blk4 * 4 + (tid >> 5);
+    DraftQ8Block& dst = q8_buf[size_t(t) * 64 + b];
+    if ((lane & 3) == 0) dst.qs[lane >> 2] = q | (q1 << 8) | (q2 << 16) | (q3 << 24);
+    if (lane == 0) dst.d = d;
+}
+
+__device__ static __forceinline__ void mega_pack_q8_w(
+        float* src,
+        DraftQ8Block* q8_buf,
+        int cols,
+        int wg, int tid, int grid_n) {
+    const int nb = cols >> 5;
+    const int blk4_per_tok = cols >> 7;
+    const int total_tiles = 8 * blk4_per_tok;
+    const int lane = tid & 31;
+    for (int tile = wg; tile < total_tiles; tile += grid_n) {
+        const int tok = tile / blk4_per_tok;
+        const int blk4 = tile - tok * blk4_per_tok;
+        const int c = blk4 * 128 + tid;
+        const float val = src[size_t(tok) * cols + c];
+        float amax = fabsf(val);
+        amax = fmaxf(amax, __shfl_xor(amax, 16, 32));
+        amax = fmaxf(amax, __shfl_xor(amax, 8, 32));
+        amax = fmaxf(amax, __shfl_xor(amax, 4, 32));
+        amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
+        amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
+        const float d = amax * (1.0f / 127.0f);
+        const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        const int q = max(-127, min(127, __float2int_rn(val * inv_d))) & 0xff;
+        const int q1 = __shfl_down(q, 1, 32);
+        const int q2 = __shfl_down(q, 2, 32);
+        const int q3 = __shfl_down(q, 3, 32);
+        const int b = blk4 * 4 + (tid >> 5);
+        DraftQ8Block& dst = q8_buf[size_t(tok) * nb + b];
+        if ((lane & 3) == 0) dst.qs[lane >> 2] = q | (q1 << 8) | (q2 << 16) | (q3 << 24);
+        if (lane == 0) dst.d = d;
+    }
+}
+
+__device__ static __forceinline__ void mega_mm_cs_q8_m8(
+        const unsigned char* __restrict__ w,
+        DraftQ8Block* q8_buf,
+        float* out,
+        int nb, int n,
+        int wg, int tid, int grid_n) {
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    const int j = 2 * (lane & 3);
+    const int total_tiles = n >> 2;
+    for (int tile = wg; tile < total_tiles; tile += grid_n) {
+        const int row = tile * 4 + wave;
+        const unsigned char* wr = w + size_t(row) * nb * 34;
+        float acc[8] = {};
+        for (int b = lane >> 2; b < nb; b += 8) {
+            const unsigned char* p = wr + size_t(b) * 34;
+            const unsigned w0 = df_load_u32_a2(p + 2 + 4 * j);
+            const unsigned w1 = df_load_u32_a2(p + 6 + 4 * j);
+            const float wd = df_load_f16_a2(p);
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                const DraftQ8Block& a = q8_buf[size_t(m) * nb + b];
+                int d = __builtin_amdgcn_sudot4(true, w0, true, a.qs[j], 0, false);
+                d = __builtin_amdgcn_sudot4(true, w1, true, a.qs[j + 1], d, false);
+                acc[m] = fmaf(wd * a.d, float(d), acc[m]);
+            }
+        }
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            float s = acc[m];
+            s += __shfl_xor(s, 16, 32);
+            s += __shfl_xor(s, 8, 32);
+            s += __shfl_xor(s, 4, 32);
+            s += __shfl_xor(s, 2, 32);
+            s += __shfl_xor(s, 1, 32);
+            if (!lane) out[size_t(m) * n + row] = s;
+        }
+    }
+}
+
+__device__ static __forceinline__ void mega_conv_res_rms_m8(
+        float* tmp_in,
+        float* coeff,
+        const float* __restrict__ conv_base,
+        float* x_io,
+        float* norm_out,
+        const float* __restrict__ norm_scale,
+        float* sh_waves,
+        float eps,
+        int wg, int tid) {
+    if (wg >= 8) return;
+    const int t = wg;
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    float4* x4 = reinterpret_cast<float4*>(x_io + size_t(t) * 2048);
+    float4* n4_out = reinterpret_cast<float4*>(norm_out + size_t(t) * 2048);
+    const float4* sc4 = reinterpret_cast<const float4*>(norm_scale);
+    float sum_sq = 0.f;
+    for (int i = tid; i < 512; i += 128) {
+        float4 xv = x4[i];
+        float vals[4] = {xv.x, xv.y, xv.z, xv.w};
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int c = i * 4 + u;
+            float s = 0.f;
+            for (int j = 0; j < 2 && j <= t; ++j) {
+                const float w = conv_base[(2 + j) * 2048 + c] + coeff[((t * 2 + 1) * 2 + j) * 64 + (c >> 5)];
+                s = fmaf(w, tmp_in[size_t(t - j) * 2048 + c], s);
+            }
+            vals[u] += s;
+            sum_sq = fmaf(vals[u], vals[u], sum_sq);
+        }
+        x4[i] = make_float4(vals[0], vals[1], vals[2], vals[3]);
+    }
+    for (int d = 16; d; d >>= 1) sum_sq += __shfl_down(sum_sq, d, 32);
+    if (lane == 0) sh_waves[wave] = sum_sq;
+    __syncthreads();
+    const float inv = rsqrtf((sh_waves[0] + sh_waves[1] + sh_waves[2] + sh_waves[3]) / 2048.f + eps);
+    for (int i = tid; i < 512; i += 128) {
+        const float4 v = x4[i];
+        const float4 sc = sc4[i];
+        n4_out[i] = make_float4((v.x * inv) * sc.x, (v.y * inv) * sc.y, (v.z * inv) * sc.z, (v.w * inv) * sc.w);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128, 6) void draft_mega_5L_p30(
+        const DraftMegaDesc* __restrict__ desc,
+        int window,
+        float eps,
+        float rope_base,
+        int active,
+        int pack_final_q8) {
+    union MegaLds {
+        struct {
+            float scores[2056];
+            float q_lds[128];
+            float wave_tmp[4];
+            float2 v_part[2][64];
+        } attn;
+        struct {
+            float waves[4];
+            unsigned int gen;
+        } rms;
+    };
+    __shared__ MegaLds lds;
+
+    const int wg = int(blockIdx.x);
+    const int grid_n = int(gridDim.x);
+    const int tid = int(threadIdx.x);
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+
+    if (tid == 0) {
+        lds.rms.gen = __hip_atomic_load(desc->barrier_state + 1, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+    }
+    __syncthreads();
+    unsigned int gen = lds.rms.gen;
+
+    // Stage 0: Layer 0 attn_norm (x -> norm)
+    if (wg < 8) {
+        const float4* s4 = reinterpret_cast<const float4*>(desc->x + size_t(wg) * 2048);
+        float4* d4 = reinterpret_cast<float4*>(desc->norm + size_t(wg) * 2048);
+        const float4* sc4 = reinterpret_cast<const float4*>(desc->layers[0].attn_norm);
+        float sum = 0.f;
+        for (int i = tid; i < 512; i += 128) {
+            const float4 vv = s4[i];
+            sum = fmaf(vv.x, vv.x, sum);
+            sum = fmaf(vv.y, vv.y, sum);
+            sum = fmaf(vv.z, vv.z, sum);
+            sum = fmaf(vv.w, vv.w, sum);
+        }
+        for (int d = 16; d; d >>= 1) sum += __shfl_down(sum, d, 32);
+        if (lane == 0) lds.rms.waves[wave] = sum;
+        __syncthreads();
+        const float inv = rsqrtf((lds.rms.waves[0] + lds.rms.waves[1] + lds.rms.waves[2] + lds.rms.waves[3]) / 2048.f + eps);
+        for (int i = tid; i < 512; i += 128) {
+            const float4 vv = s4[i];
+            const float4 sc = sc4[i];
+            d4[i] = make_float4((vv.x * inv) * sc.x, (vv.y * inv) * sc.y, (vv.z * inv) * sc.z, (vv.w * inv) * sc.w);
+        }
+    }
+    grid_barrier_p30(desc->barrier_state, unsigned(grid_n), gen);
+
+    #pragma nounroll
+    for (int l = 0; l < 5; ++l) {
+        // Stage 1: attn_conv_proj (norm -> coeff)
+        mega_conv_proj_m8(desc->layers[l].attn_conv_proj, desc->norm, desc->coeff, wg, tid);
+        grid_barrier_p30(desc->barrier_state, unsigned(grid_n), gen);
+
+        // Stage 2: attn conv_pack_q8 (norm + coeff -> q8_buf)
+        mega_conv_pack_q8(desc->norm, desc->coeff, desc->layers[l].attn_conv_base, desc->q8_buf, wg, tid);
+        grid_barrier_p30(desc->barrier_state, unsigned(grid_n), gen);
+
+        // Stage 3: Q+K+V cs_q8_m8 (q8_buf -> q, k, v)
+        {
+            const unsigned char* wq = desc->layers[l].attn_q;
+            const unsigned char* wk = desc->layers[l].attn_k;
+            const unsigned char* wv = desc->layers[l].attn_v;
+            DraftQ8Block* q8_buf = desc->q8_buf;
+            float* oq = desc->q;
+            float* ok = desc->k;
+            float* ov = desc->v;
+            const int j = 2 * (lane & 3);
+            for (int tile = wg; tile < 768; tile += grid_n) {
+                const int gid = tile * 4 + wave;
+                const unsigned char* bw;
+                float* out;
+                int row, stride;
+                if (gid < 2048) { row = gid; stride = 2048; bw = wq; out = oq; }
+                else if (gid < 2560) { row = gid - 2048; stride = 512; bw = wk; out = ok; }
+                else { row = gid - 2560; stride = 512; bw = wv; out = ov; }
+                const unsigned char* wr = bw + size_t(row) * 64 * 34;
+                float acc[8] = {};
+                for (int b = lane >> 2; b < 64; b += 8) {
+                    const unsigned char* p = wr + size_t(b) * 34;
+                    const unsigned w0 = df_load_u32_a2(p + 2 + 4 * j);
+                    const unsigned w1 = df_load_u32_a2(p + 6 + 4 * j);
+                    const float wd = df_load_f16_a2(p);
+                    #pragma unroll
+                    for (int m = 0; m < 8; ++m) {
+                        const DraftQ8Block& a = q8_buf[size_t(m) * 64 + b];
+                        int d = __builtin_amdgcn_sudot4(true, w0, true, a.qs[j], 0, false);
+                        d = __builtin_amdgcn_sudot4(true, w1, true, a.qs[j + 1], d, false);
+                        acc[m] = fmaf(wd * a.d, float(d), acc[m]);
+                    }
+                }
+                #pragma unroll
+                for (int m = 0; m < 8; ++m) {
+                    float s = acc[m];
+                    s += __shfl_xor(s, 16, 32);
+                    s += __shfl_xor(s, 8, 32);
+                    s += __shfl_xor(s, 4, 32);
+                    s += __shfl_xor(s, 2, 32);
+                    s += __shfl_xor(s, 1, 32);
+                    if (!lane) out[size_t(m) * stride + row] = s;
+                }
+            }
+        }
+        grid_barrier_p30(desc->barrier_state, unsigned(grid_n), gen);
+
+        // Stage 4: Q + K RMSNorm + RoPE (160 heads)
+        if (wg < 160) {
+            const int first = desc->d_params[1];
+            const bool is_k = wg >= 128;
+            const int row = is_k ? (wg - 128) : wg;
+            const int heads = is_k ? 4 : 16;
+            const float* scale = is_k ? desc->layers[l].attn_k_norm : desc->layers[l].attn_q_norm;
+            float* r = (is_k ? desc->k : desc->q) + size_t(row) * 128;
+            float a = 0.f, b_v = 0.f;
+            if (tid < 64) {
+                a = r[tid];
+                b_v = r[tid + 64];
+                float sq = fmaf(a, a, fmaf(b_v, b_v, 0.f));
+                for (int d = 16; d; d >>= 1) sq += __shfl_down(sq, d, 32);
+                if (lane == 0) lds.rms.waves[wave] = sq;
+            }
+            __syncthreads();
+            if (tid < 64) {
+                const float inv = rsqrtf((lds.rms.waves[0] + lds.rms.waves[1]) / 128.f + eps);
+                a = (a * inv) * scale[tid];
+                b_v = (b_v * inv) * scale[tid + 64];
+                const float angle = float(first + row / heads) * powf(rope_base, -2.f * tid / 128.f);
+                const float c = cosf(angle), s = sinf(angle);
+                r[tid] = a * c - b_v * s;
+                r[tid + 64] = a * s + b_v * c;
+            }
+        }
+        grid_barrier_p30(desc->barrier_state, unsigned(grid_n), gen);
+
+        // Stage 5: Attention (16 heads x 8 tokens = 128 WGs, Block=128)
+        if (wg < 128) {
+            const int first = desc->d_params[1];
+            const __half* ring_k = desc->layers[l].ring_k;
+            const __half* ring_v = desc->layers[l].ring_v;
+            const float* bk = desc->k;
+            const float* bv = desc->v;
+            const int h = wg & 15;
+            const int t = wg >> 4;
+            const int g = h >> 2;
+            const int lo = max(0, first + t - window + 1);
+            const int hist_len = first - lo;
+            const int length = hist_len + 8;
+            const int wmask = window - 1;
+            const float* query = desc->q + (size_t(t) * 16 + h) * 128;
+            lds.attn.q_lds[tid] = query[tid];
+            __syncthreads();
+
+            const float scale = rsqrtf(128.f);
+            const float q0 = lds.attn.q_lds[lane * 4];
+            const float q1 = lds.attn.q_lds[lane * 4 + 1];
+            const float q2 = lds.attn.q_lds[lane * 4 + 2];
+            const float q3 = lds.attn.q_lds[lane * 4 + 3];
+            for (int j = wave; j < hist_len; j += 4) {
+                const int slot = (lo + j) & wmask;
+                const size_t start = (size_t(slot) * 4 + g) * 128 + lane * 4;
+                const __half2* kp2 = reinterpret_cast<const __half2*>(ring_k + start);
+                const float2 f01 = __half22float2(kp2[0]);
+                const float2 f23 = __half22float2(kp2[1]);
+                float sum = fmaf(q0, f01.x, 0.f);
+                sum = fmaf(q1, f01.y, sum);
+                sum = fmaf(q2, f23.x, sum);
+                sum = fmaf(q3, f23.y, sum);
+                for (int d = 16; d; d >>= 1) sum += __shfl_down(sum, d, 32);
+                if (lane == 0) lds.attn.scores[j] = sum * scale;
+            }
+            for (int bj = wave; bj < 8; bj += 4) {
+                const size_t start = (size_t(bj) * 4 + g) * 128 + lane * 4;
+                const float4 kv4 = *reinterpret_cast<const float4*>(bk + start);
+                float sum = fmaf(q0, __half2float(__float2half(kv4.x)), 0.f);
+                sum = fmaf(q1, __half2float(__float2half(kv4.y)), sum);
+                sum = fmaf(q2, __half2float(__float2half(kv4.z)), sum);
+                sum = fmaf(q3, __half2float(__float2half(kv4.w)), sum);
+                for (int d = 16; d; d >>= 1) sum += __shfl_down(sum, d, 32);
+                if (lane == 0) lds.attn.scores[hist_len + bj] = sum * scale;
+            }
+            __syncthreads();
+
+            float local_max = -INFINITY;
+            for (int j = tid; j < length; j += 128) local_max = fmaxf(local_max, lds.attn.scores[j]);
+            for (int d = 16; d; d >>= 1) local_max = fmaxf(local_max, __shfl_down(local_max, d, 32));
+            if (lane == 0) lds.attn.wave_tmp[wave] = local_max;
+            __syncthreads();
+            const float peak = fmaxf(fmaxf(lds.attn.wave_tmp[0], lds.attn.wave_tmp[1]),
+                                     fmaxf(lds.attn.wave_tmp[2], lds.attn.wave_tmp[3]));
+
+            float local_sum = 0.f;
+            for (int j = tid; j < length; j += 128) {
+                const float e = expf(lds.attn.scores[j] - peak);
+                lds.attn.scores[j] = e;
+                local_sum += e;
+            }
+            for (int d = 16; d; d >>= 1) local_sum += __shfl_down(local_sum, d, 32);
+            if (lane == 0) lds.attn.wave_tmp[wave] = local_sum;
+            __syncthreads();
+            const float inv_total = 1.f / ((lds.attn.wave_tmp[0] + lds.attn.wave_tmp[1]) + (lds.attn.wave_tmp[2] + lds.attn.wave_tmp[3]));
+            for (int j = tid; j < length; j += 128) lds.attn.scores[j] *= inv_total;
+            __syncthreads();
+
+            const int split = tid >> 6;
+            const int dim2 = tid & 63;
+            float acc_x = 0.f, acc_y = 0.f;
+            for (int j = split; j < hist_len; j += 2) {
+                const int slot = (lo + j) & wmask;
+                const float w = lds.attn.scores[j];
+                const __half2 vh = reinterpret_cast<const __half2*>(ring_v + (size_t(slot) * 4 + g) * 128)[dim2];
+                const float2 vf = __half22float2(vh);
+                acc_x = fmaf(w, vf.x, acc_x);
+                acc_y = fmaf(w, vf.y, acc_y);
+            }
+            for (int bj = split; bj < 8; bj += 2) {
+                const float w = lds.attn.scores[hist_len + bj];
+                const float2 vf = reinterpret_cast<const float2*>(bv + (size_t(bj) * 4 + g) * 128)[dim2];
+                acc_x = fmaf(w, __half2float(__float2half(vf.x)), acc_x);
+                acc_y = fmaf(w, __half2float(__float2half(vf.y)), acc_y);
+            }
+            lds.attn.v_part[split][dim2] = make_float2(acc_x, acc_y);
+            __syncthreads();
+            if (tid < 64) {
+                const float2 p0 = lds.attn.v_part[0][dim2];
+                const float2 p1 = lds.attn.v_part[1][dim2];
+                lds.attn.q_lds[2 * dim2] = p0.x + p1.x;
+                lds.attn.q_lds[2 * dim2 + 1] = p0.y + p1.y;
+            }
+            __syncthreads();
+            // Fused Stage 6: pack attention output directly from LDS into q8_buf (0 global ctx traffic, -5 barriers).
+            {
+                const float val = lds.attn.q_lds[tid];
+                float amax = fabsf(val);
+                amax = fmaxf(amax, __shfl_xor(amax, 16, 32));
+                amax = fmaxf(amax, __shfl_xor(amax, 8, 32));
+                amax = fmaxf(amax, __shfl_xor(amax, 4, 32));
+                amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
+                amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
+                const float d = amax * (1.0f / 127.0f);
+                const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+                const int qv = max(-127, min(127, __float2int_rn(val * inv_d))) & 0xff;
+                const int q1 = __shfl_down(qv, 1, 32);
+                const int q2 = __shfl_down(qv, 2, 32);
+                const int q3 = __shfl_down(qv, 3, 32);
+                DraftQ8Block& dst = desc->q8_buf[size_t(t) * 64 + h * 4 + wave];
+                if ((lane & 3) == 0) dst.qs[lane >> 2] = qv | (q1 << 8) | (q2 << 16) | (q3 << 24);
+                if (lane == 0) dst.d = d;
+            }
+        }
+        grid_barrier_p30(desc->barrier_state, unsigned(grid_n), gen);
+
+        // Stage 7: attn_output (q8_buf -> tmp)
+        mega_mm_cs_q8_m8(desc->layers[l].attn_output, desc->q8_buf, desc->tmp, 64, 2048, wg, tid, grid_n);
+        grid_barrier_p30(desc->barrier_state, unsigned(grid_n), gen);
+
+        // Stage 8: attn conv_res_rms (tmp -> x, norm with ffn_norm)
+        mega_conv_res_rms_m8(desc->tmp, desc->coeff, desc->layers[l].attn_conv_base, desc->x, desc->norm, desc->layers[l].ffn_norm, lds.rms.waves, eps, wg, tid);
+        grid_barrier_p30(desc->barrier_state, unsigned(grid_n), gen);
+
+        // Stage 9: ffn_conv_proj (norm -> coeff)
+        mega_conv_proj_m8(desc->layers[l].ffn_conv_proj, desc->norm, desc->coeff, wg, tid);
+        grid_barrier_p30(desc->barrier_state, unsigned(grid_n), gen);
+
+        // Stage 10: ffn conv_pack_q8 (norm + coeff -> q8_buf)
+        mega_conv_pack_q8(desc->norm, desc->coeff, desc->layers[l].ffn_conv_base, desc->q8_buf, wg, tid);
+        grid_barrier_p30(desc->barrier_state, unsigned(grid_n), gen);
+
+        // Stage 11: FFN gate+up+SiLU cs_q8_m8 (q8_buf -> ffn_act, 6144 rows = 1536 tiles)
+        {
+            const unsigned char* wg_ptr = desc->layers[l].ffn_gate;
+            const unsigned char* wu_ptr = desc->layers[l].ffn_up;
+            DraftQ8Block* q8_buf = desc->q8_buf;
+            float* ffn_act = desc->ffn_act;
+            const int j = 2 * (lane & 3);
+            for (int tile = wg; tile < 1536; tile += grid_n) {
+                const int row = tile * 4 + wave;
+                const unsigned char* rg = wg_ptr + size_t(row) * 64 * 34;
+                const unsigned char* ru = wu_ptr + size_t(row) * 64 * 34;
+                float ag[8] = {}, au[8] = {};
+                for (int b = lane >> 2; b < 64; b += 8) {
+                    const unsigned char* pg = rg + size_t(b) * 34;
+                    const unsigned char* pu = ru + size_t(b) * 34;
+                    const unsigned g0 = df_load_u32_a2(pg + 2 + 4 * j);
+                    const unsigned g1 = df_load_u32_a2(pg + 6 + 4 * j);
+                    const float wdg = df_load_f16_a2(pg);
+                    const unsigned u0 = df_load_u32_a2(pu + 2 + 4 * j);
+                    const unsigned u1 = df_load_u32_a2(pu + 6 + 4 * j);
+                    const float wdu = df_load_f16_a2(pu);
+                    #pragma unroll
+                    for (int m = 0; m < 8; ++m) {
+                        const DraftQ8Block& a = q8_buf[size_t(m) * 64 + b];
+                        const int a0 = a.qs[j], a1 = a.qs[j + 1];
+                        int dg = __builtin_amdgcn_sudot4(true, g0, true, a0, 0, false);
+                        dg = __builtin_amdgcn_sudot4(true, g1, true, a1, dg, false);
+                        int du = __builtin_amdgcn_sudot4(true, u0, true, a0, 0, false);
+                        du = __builtin_amdgcn_sudot4(true, u1, true, a1, du, false);
+                        ag[m] = fmaf(wdg * a.d, float(dg), ag[m]);
+                        au[m] = fmaf(wdu * a.d, float(du), au[m]);
+                    }
+                }
+                #pragma unroll
+                for (int m = 0; m < 8; ++m) {
+                    float g_v = ag[m], u_v = au[m];
+                    g_v += __shfl_xor(g_v, 16, 32); u_v += __shfl_xor(u_v, 16, 32);
+                    g_v += __shfl_xor(g_v, 8, 32);  u_v += __shfl_xor(u_v, 8, 32);
+                    g_v += __shfl_xor(g_v, 4, 32);  u_v += __shfl_xor(u_v, 4, 32);
+                    g_v += __shfl_xor(g_v, 2, 32);  u_v += __shfl_xor(u_v, 2, 32);
+                    g_v += __shfl_xor(g_v, 1, 32);  u_v += __shfl_xor(u_v, 1, 32);
+                    if (!lane) ffn_act[size_t(m) * 6144 + row] = (g_v / (1.0f + expf(-g_v))) * u_v;
+                }
+            }
+        }
+        grid_barrier_p30(desc->barrier_state, unsigned(grid_n), gen);
+
+        // Stage 12: pack_q8(ffn_act -> q8_buf, 6144 cols = 384 tiles)
+        mega_pack_q8_w(desc->ffn_act, desc->q8_buf, 6144, wg, tid, grid_n);
+        grid_barrier_p30(desc->barrier_state, unsigned(grid_n), gen);
+
+        // Stage 13: ffn_down (q8_buf -> tmp, 6144 -> 2048)
+        mega_mm_cs_q8_m8(desc->layers[l].ffn_down, desc->q8_buf, desc->tmp, 192, 2048, wg, tid, grid_n);
+        grid_barrier_p30(desc->barrier_state, unsigned(grid_n), gen);
+
+        // Stage 14: FFN conv_res_rms (next layer attn_norm OR final output_norm + Q8 pack)
+        if (l < 4) {
+            mega_conv_res_rms_m8(desc->tmp, desc->coeff, desc->layers[l].ffn_conv_base, desc->x, desc->norm, desc->layers[l + 1].attn_norm, lds.rms.waves, eps, wg, tid);
+            grid_barrier_p30(desc->barrier_state, unsigned(grid_n), gen);
+        } else {
+            // Safe to advance persisted generation counter: all WGs have passed Stage 13 barrier.
+            if (wg == 0 && tid == 0) {
+                __hip_atomic_store(desc->barrier_state + 1, gen, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            }
+            if (wg < active) {
+                const int t = wg + 1;
+                float* xt = desc->x + size_t(t) * 2048;
+                float* tmp = desc->tmp;
+                float* coeff = desc->coeff;
+                const float* ffn_cb = desc->layers[4].ffn_conv_base;
+                const float* sc = desc->output_norm;
+                float sum_sq = 0.f;
+                for (int blk4 = 0; blk4 < 16; ++blk4) {
+                    const int c = blk4 * 128 + tid;
+                    float s = 0.f;
+                    for (int j = 0; j < 2; ++j) {
+                        const float w = ffn_cb[(2 + j) * 2048 + c] + coeff[((t * 2 + 1) * 2 + j) * 64 + (c >> 5)];
+                        s = fmaf(w, tmp[size_t(t - j) * 2048 + c], s);
+                    }
+                    const float v_new = xt[c] + s;
+                    xt[c] = v_new;
+                    sum_sq = fmaf(v_new, v_new, sum_sq);
+                }
+                for (int d = 16; d; d >>= 1) sum_sq += __shfl_down(sum_sq, d, 32);
+                if (lane == 0) lds.rms.waves[wave] = sum_sq;
+                __syncthreads();
+                const float inv = rsqrtf((lds.rms.waves[0] + lds.rms.waves[1] + lds.rms.waves[2] + lds.rms.waves[3]) / 2048.f + eps);
+                DraftQ8Block* q8_buf = desc->q8_buf;
+                for (int blk4 = 0; blk4 < 16; ++blk4) {
+                    const int c = blk4 * 128 + tid;
+                    const float val = (xt[c] * inv) * sc[c];
+                    xt[c] = val;
+                    if (pack_final_q8) {
+                        float amax = fabsf(val);
+                        amax = fmaxf(amax, __shfl_xor(amax, 16, 32));
+                        amax = fmaxf(amax, __shfl_xor(amax, 8, 32));
+                        amax = fmaxf(amax, __shfl_xor(amax, 4, 32));
+                        amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
+                        amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
+                        const float d = amax * (1.0f / 127.0f);
+                        const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+                        const int qv = max(-127, min(127, __float2int_rn(val * inv_d))) & 0xff;
+                        const int q1 = __shfl_down(qv, 1, 32);
+                        const int q2 = __shfl_down(qv, 2, 32);
+                        const int q3 = __shfl_down(qv, 3, 32);
+                        const int b = blk4 * 4 + wave;
+                        DraftQ8Block& dst = q8_buf[size_t(t - 1) * 64 + b];
+                        if ((lane & 3) == 0) dst.qs[lane >> 2] = qv | (q1 << 8) | (q2 << 16) | (q3 << 24);
+                        if (lane == 0) dst.d = d;
+                    }
+                }
+            }
+        }
     }
 }

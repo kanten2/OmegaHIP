@@ -647,13 +647,13 @@ impl Vocabulary {
         let mut effort_written = false;
         for msg in wire {
             let role = msg["role"].as_str().unwrap_or("user");
-            if !effort_written && role != "system" {
+            if !effort_written && !matches!(role, "system" | "developer") {
                 let add_bos = prompt.is_empty();
                 self.append(&mut prompt, EFFORT, add_bos, true)?;
                 effort_written = true;
             }
             let role_tok = match role {
-                "system" => "<|message_system|>",
+                "system" | "developer" => "<|message_system|>",
                 "user" => "<|message_user|>",
                 "assistant" => "<|message_model|>",
                 "tool" => "<|message_tool|>",
@@ -992,6 +992,34 @@ impl Vocabulary {
 
     pub fn append_piece(&self, token: usize, pending: &mut Vec<u8>) -> Result<()> {
         self.piece_bytes(token, pending, false)
+    }
+
+    pub(super) fn decode_for_constraint(
+        &self,
+        token: usize,
+        out: &mut Vec<u8>,
+        allowed_controls: &[&[u8]],
+    ) -> bool {
+        if let Backend::Native(q) = &self.backend {
+            return q.decode_for_constraint(token, out, allowed_controls);
+        }
+        let start = out.len();
+        if self.piece_bytes(token, out, false).is_ok() && out.len() > start {
+            let emitted = &out[start..];
+            if allowed_controls.contains(&emitted) {
+                return true;
+            }
+            return false;
+        }
+        out.truncate(start);
+        let mut tmp = Vec::new();
+        if self.piece_bytes(token, &mut tmp, true).is_ok()
+            && !tmp.is_empty()
+            && allowed_controls.iter().any(|c| *c == tmp.as_slice())
+        {
+            out.extend_from_slice(&tmp);
+        }
+        true
     }
 
     pub(super) fn piece_bytes(&self, token: usize, pending: &mut Vec<u8>, special: bool) -> Result<()> {

@@ -2089,7 +2089,7 @@ extern "C" __global__ void moe_tiles16(const int* ids,int* map,int slots,int wid
     if(!e)map[3*slots]=tiles|(padded<<16);
 }
 
-extern "C" __global__ void moe_project16(const uint8_t* w,int fmt,const Q8ActBlock* in,
+extern "C" __global__ __launch_bounds__(128) void moe_project16(const uint8_t* w,int fmt,const Q8ActBlock* in,
         float* out,int cols,int rows,const int* map,int stride,int slots){
     int p=blockIdx.z;
     if(p>=(map[3*slots]&65535))return;

@@ -178,10 +178,28 @@ impl Text {
         Ok(())
     }
 
+    pub(crate) fn vocab_size(&self) -> usize {
+        self.pieces.len()
+    }
+
     pub(crate) fn decode(&self,id:usize,out:&mut Vec<u8>,special:bool)->Result<()>{
         let piece=self.pieces.get(id).ok_or("invalid token")?;
         if special || piece==b"</think>" || piece==b"<think>" || self.normal.get(piece)==Some(&id) {out.extend_from_slice(piece);}
         Ok(())
+    }
+
+    pub(crate) fn decode_for_constraint(&self, id: usize, out: &mut Vec<u8>, allowed_controls: &[&[u8]]) -> bool {
+        let Some(piece) = self.pieces.get(id) else {
+            return true;
+        };
+        if self.normal.get(piece) == Some(&id) {
+            out.extend_from_slice(piece);
+            return false;
+        }
+        if allowed_controls.iter().any(|c| *c == piece.as_slice()) {
+            out.extend_from_slice(piece);
+        }
+        true
     }
     fn ordinary(&self,ids:&mut Vec<usize>,text:&str)->Result<()>{
         let pattern:Vec<_>=self.pattern.encode_utf16().collect();

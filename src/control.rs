@@ -269,7 +269,7 @@ pub async fn run(listener:TcpListener,app:Router,c:Arc<Control>,standalone:bool)
         let app=app.layer(middleware::from_fn(move |req:Request,next:Next|{
             let owner=owner.clone();
             async move {
-                if req.uri().path()=="/v1/chat/completions" {
+                if matches!(req.uri().path(), "/v1/chat/completions" | "/v1/messages") {
                     let Ok(permit)=owner.workload.clone().try_read_owned() else{return error(StatusCode::CONFLICT,"Benchmark running")};
                     return guarded(owner.generation(),next.run(req),Some(permit)).await
                 }

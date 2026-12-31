@@ -6,15 +6,17 @@ pub(super) const SYMBOLS: &[&str] = &[
     "graph_qsa_select", "graph_qsa_mask", "hc_add_norm_pack", "q4_route_shared",
 ];
 
-// Up to 8 positions (32 B), 8 token IDs (32 B), then up to 8 packed IQ4_NL PLE vectors.
+// Up to 8 positions (32 B), 8 token IDs (32 B), 4 lazy-commit i32s (16 B), then up to 8 packed IQ4_NL PLE vectors.
 // A completed greedy readback fences the staging slot before its next use.
 pub(super) const MAX_M: usize = 8;
 pub(super) const TOK_OFFSET: usize = MAX_M * 4;
-const PLE_OFFSET: usize = MAX_M * 8;
+pub(super) const LAZY_OFFSET: usize = MAX_M * 8;
+const PLE_OFFSET: usize = LAZY_OFFSET + 16;
 const SIZE: usize = PLE_OFFSET + MAX_M * 1152;
 pub(super) struct Graphs<'a> {
     hip: &'a QwenHip,
     cached: BTreeMap<(u8, u8), CapturedGraph>,
+    cached_fused: BTreeMap<(u8, u8, u8), CapturedGraph>,
     slot: Option<(PinnedBox<[u8; SIZE]>, DeviceBuffer)>,
     pub builds: Vec<(u8, f64)>,
     pub launches: [usize; MAX_M],
@@ -36,6 +38,7 @@ impl<'a> Graphs<'a> {
         Self {
             hip,
             cached: BTreeMap::new(),
+            cached_fused: BTreeMap::new(),
             slot: None,
             builds: Vec::new(),
             launches: [0; MAX_M],
@@ -64,6 +67,20 @@ impl<'a> Graphs<'a> {
         gpu: &PleGpu,
         record: impl FnOnce(Option<Ptr>, Ptr) -> Result<()>,
     ) -> Result<()> {
+        self.run_tagged_lazy(tag, enabled, parallel, pos, ids, [0; 4], bytes, gpu, record)
+    }
+    pub fn run_tagged_lazy(
+        &mut self,
+        tag: u8,
+        enabled: bool,
+        parallel: bool,
+        pos: usize,
+        ids: &[u32],
+        lazy: [i32; 4],
+        bytes: &[u8],
+        gpu: &PleGpu,
+        record: impl FnOnce(Option<Ptr>, Ptr) -> Result<()>,
+    ) -> Result<()> {
         if !enabled {
             return record(None, gpu.upload(bytes)?);
         }
@@ -81,6 +98,9 @@ impl<'a> Graphs<'a> {
         for (i, id) in ids.iter().enumerate() {
             stage[4 * i..4 * i + 4].copy_from_slice(&((pos + i) as u32).to_le_bytes());
             stage[TOK_OFFSET + 4 * i..TOK_OFFSET + 4 * i + 4].copy_from_slice(&id.to_le_bytes());
+        }
+        for (i, v) in lazy.iter().enumerate() {
+            stage[LAZY_OFFSET + 4 * i..LAZY_OFFSET + 4 * i + 4].copy_from_slice(&v.to_le_bytes());
         }
         stage[PLE_OFFSET..PLE_OFFSET + bytes.len()].copy_from_slice(bytes);
         host.set(stage);
@@ -108,6 +128,90 @@ impl<'a> Graphs<'a> {
         }
         self.launches[m - 1] += 1;
         self.cached[&(tag, key)].launch(hip.stream)
+    }
+
+    /// Ensures the reusable device verify staging buffer (9 KB) exists and returns its device pointer.
+    pub fn ensure_stage_dev(&mut self) -> Result<Ptr> {
+        if self.slot.is_none() {
+            self.slot = Some((PinnedBox::new(&self.hip.api, [0; SIZE])?, self.hip.alloc(SIZE)?));
+        }
+        Ok(self.slot.as_ref().unwrap().1.ptr())
+    }
+
+    /// Ensures a single-stream Phase 26-D fused `Inject+Propose+LivePLE+Verify` graph is captured
+    /// on `self.hip.stream` (0 extra streams, 0.0 MiB extra resident GPU VRAM).
+    pub fn ensure_p26d_fused_graph(
+        &mut self,
+        tag: u8,
+        prev_keep: usize,
+        pos: usize,
+        m: usize,
+        gpu: &PleGpu,
+        record: impl FnOnce(Ptr, Ptr, Ptr) -> Result<()>,
+    ) -> Result<()> {
+        if !matches!(m, 2 | 3 | 4 | 8) || gpu.output.len() < m * 2048 * 4 {
+            return Err("invalid Qwen4 P26-D fused graph stage".into());
+        }
+        let key = regime(pos, m, true);
+        let ck = (tag, prev_keep as u8, key);
+        if self.cached_fused.contains_key(&ck) {
+            return Ok(());
+        }
+        let dev_ptr = self.ensure_stage_dev()?;
+        let dst = gpu.output.ptr();
+        let start = Instant::now();
+        let exec = CapturedGraph::capture(&self.hip.api, self.hip.stream, |stream| {
+            record(stream, dev_ptr, dst)
+        })?;
+        let ms = start.elapsed().as_secs_f64() * 1000.;
+        eprintln!("Q4 fused graph tag={tag} pk={prev_keep} regime={key} m={m} capture_ms={ms:.3}");
+        self.builds.push((key, ms));
+        self.cached_fused.insert(ck, exec);
+        Ok(())
+    }
+
+    /// Launches a pre-captured Phase 26-D single-stream fused graph on `self.hip.stream`.
+    pub fn launch_p26d_fused(&mut self, tag: u8, prev_keep: usize, pos: usize, m: usize) -> Result<()> {
+        let key = regime(pos, m, true);
+        self.launches[m - 1] += 1;
+        self.cached_fused[&(tag, prev_keep as u8, key)].launch(self.hip.stream)
+    }
+
+    /// Ensures a Phase 26-D split-mode verify graph (zero-SDMA stage load + live PLE unpack +
+    /// dynamic GPU tree split + mapped host verify-ID publish) is captured on `self.hip.stream`.
+    pub fn ensure_p26d_graph(
+        &mut self,
+        tag: u8,
+        pos: usize,
+        m: usize,
+        gpu: &PleGpu,
+        record: impl FnOnce(Ptr, Ptr) -> Result<()>,
+    ) -> Result<()> {
+        if !matches!(m, 2 | 3 | 4 | 8) || gpu.output.len() < m * 2048 * 4 {
+            return Err("invalid Qwen4 P26-D graph stage".into());
+        }
+        let key = regime(pos, m, true);
+        if self.cached.contains_key(&(tag, key)) {
+            return Ok(());
+        }
+        let dev_ptr = self.ensure_stage_dev()?;
+        let dst = gpu.output.ptr();
+        let start = Instant::now();
+        let exec = CapturedGraph::capture(&self.hip.api, self.hip.stream, |_stream| {
+            record(dev_ptr, dst)
+        })?;
+        let ms = start.elapsed().as_secs_f64() * 1000.;
+        eprintln!("Q4 graph tag={tag} regime={key} m={m} capture_ms={ms:.3}");
+        self.builds.push((key, ms));
+        self.cached.insert((tag, key), exec);
+        Ok(())
+    }
+
+    /// Launches a pre-captured Phase 26-D split-mode verify graph on `self.hip.stream`.
+    pub fn launch_p26d_on(&mut self, stream: Ptr, tag: u8, pos: usize, m: usize) -> Result<()> {
+        let key = regime(pos, m, true);
+        self.launches[m - 1] += 1;
+        self.cached[&(tag, key)].launch(stream)
     }
 }
 impl Drop for Graphs<'_> {

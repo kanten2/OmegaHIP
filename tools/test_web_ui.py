@@ -186,7 +186,7 @@ def main():
             for width,height in [(1280,850),(390,844)]:
                 flags = [args.browser, "--headless","--disable-gpu","--disable-background-networking",
                          "--no-first-run","--no-default-browser-check","--disable-extensions",
-                         "--user-data-dir="+profile,f"--window-size={width},{height}",
+                         "--user-data-dir="+str(Path(profile)/str(width)),f"--window-size={width},{height}",
                          "--virtual-time-budget=5000","--hide-scrollbars"]
                 for case in (["home","settings","chat","test"] if args.screenshots else ["test"]):
                     mode = "--dump-dom" if case=="test" else "--screenshot="+str(out/f"ui-{case}-{width}.png")

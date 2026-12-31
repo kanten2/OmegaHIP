@@ -1,5 +1,9 @@
+mod anthropic;
 mod api_guard;
 mod ollama;
+mod prefix_budget;
+mod radix_prefix;
+mod suffix_cache;
 #[cfg(windows)]
 mod embeddings;
 #[cfg(not(windows))]
@@ -315,7 +319,9 @@ async fn chat(State(app): State<Shared>, Json(mut body): Json<Value>) -> Respons
             public_model(&mut value, &public_id);
             Ok(event.data(value.to_string()))
         });
-        return Sse::new(events).keep_alive(Default::default()).into_response();
+        return Sse::new(events)
+            .keep_alive(axum::response::sse::KeepAlive::new().interval(Duration::from_millis(200)))
+            .into_response();
     }
     match upstream.json::<Value>().await {
         Ok(mut value) => {
@@ -412,7 +418,7 @@ Example: omega-hip.exe router --models-dir models --open", env!("CARGO_PKG_VERSI
         eprintln!("Bearer API key authentication enabled");
     }
     let app = build_router(config,c.clone(),listener.local_addr()?)?;
-    eprintln!("Listening on http://{}/v1 (OpenAI + Ollama API)", listener.local_addr()?);
+    eprintln!("Listening on http://{}/v1 (OpenAI + Anthropic + Ollama API)", listener.local_addr()?);
     web_ui::announce(listener.local_addr()?, opts.open);
     control::run(listener,app,c,false).await?;
     Ok(())
@@ -446,6 +452,7 @@ fn build_router(config:Config,c:Arc<control::Control>,addr:SocketAddr)->Result<R
         .route("/api/models/load", post(load_model))
         .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
         .with_state(state.clone())
+        .merge(anthropic::router(state.clone()))
         .merge(ollama::router(state.clone()))
         .merge(web_ui::routes());
     let app=bench::router(app,state,addr);

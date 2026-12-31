@@ -58,7 +58,8 @@ def run(root, output):
             audit = mode in ("df", "sync")
             trials, trace = check(root, quant, mode)
             widths = collections.Counter()
-            offset = restores = total = verified = 0
+            offset = restores = total = verified = total_rejected = 0
+            mode_lazy = None
             cases = []
             for i, (m1, case) in enumerate(zip(base, trials, strict=True)):
                 ids = m1["generated"]
@@ -72,6 +73,19 @@ def run(root, output):
                 stats = case["dflash"]
                 restores += stats["restores"]
                 require(stats["rounds"] > 0, name + ": DFlash inactive")
+                gdn_lazy = stats.get("gdn_lazy")
+                if mode == "rollback":
+                    require(gdn_lazy is False or gdn_lazy is None, name + ": rollback must disable gdn_lazy")
+                    is_lazy = False
+                else:
+                    require(isinstance(gdn_lazy, bool), name + ": missing gdn_lazy flag")
+                    is_lazy = gdn_lazy
+                if mode_lazy is None:
+                    mode_lazy = is_lazy
+                else:
+                    require(mode_lazy == is_lazy, name + ": inconsistent gdn_lazy mode")
+                if is_lazy:
+                    require(stats["restores"] == 0, name + ": lazy path must report 0 restores")
                 if audit:
                     start = case["prompt"]
                     rejected = 0
@@ -85,14 +99,24 @@ def run(root, output):
                         verified += k
                         widths[w] += 1
                         rejected += k < w
-                    require(rejected == stats["restores"] and
-                            n - (start - case["prompt"]) in (1, 2), name + ": prefix")
+                    total_rejected += rejected
+                    if is_lazy:
+                        require(stats["restores"] == 0 and
+                                n - (start - case["prompt"]) in (1, 2), name + ": prefix")
+                    else:
+                        require(rejected == stats["restores"] and
+                                n - (start - case["prompt"]) in (1, 2), name + ": prefix")
                     a, b = [np.fromfile(root / f"{quant}-{suffix}/{i}.bin",
                                         dtype="<f4").reshape(-1, VOCAB) for suffix in ("m1", mode)]
                     row["equal_fp32_sha256"] = compare(a, b, ids, name)
                 cases.append(row)
-            require(offset == len(trace) and restores > 0, label + ": rollback coverage")
-            result = dict(positions=total, restores=restores, cases=cases, ids_and_finish_equal=True)
+            require(offset == len(trace), label + ": trace count")
+            if mode == "rollback" or not mode_lazy:
+                require(restores > 0, label + ": eager rollback coverage")
+            elif audit:
+                require(total_rejected > 0 and restores == 0, label + ": lazy rejection coverage")
+            result = dict(positions=total, restores=restores, gdn_lazy=bool(mode_lazy),
+                          cases=cases, ids_and_finish_equal=True)
             if audit:
                 require(set(widths) == {2, 3, 4, 8}, label + ": width coverage")
                 result.update(verify_positions=verified, rounds=offset, widths=dict(widths),

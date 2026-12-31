@@ -332,3 +332,36 @@ extern "C" __global__ __launch_bounds__(256) void qwen_full_pass2(
         }
     }
 }
+
+// System-scope completion signal for low-latency Windows WDDM host polling.
+// Grid: (1, 1), Block: (32, 1)
+extern "C" __global__ __launch_bounds__(32) void omega_signal_seq(
+    unsigned int* __restrict__ host_flag,
+    unsigned int seq
+) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        __threadfence_system();
+        *reinterpret_cast<volatile unsigned int*>(host_flag) = seq;
+    }
+}
+
+// Copy small device u32 payload (<= 16 words) directly into mapped pinned host memory
+// on the compute queue, avoiding SDMA engine switches, then publish completion seq.
+// Grid: (1, 1), Block: (32, 1)
+extern "C" __global__ __launch_bounds__(32) void omega_copy_u32_and_signal(
+    const unsigned int* __restrict__ src,
+    unsigned int* __restrict__ host_dst,
+    int count,
+    unsigned int* __restrict__ host_flag,
+    unsigned int seq
+) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        const int n = count < 16 ? count : 16;
+        for (int i = 0; i < n; ++i) {
+            host_dst[i] = src[i];
+        }
+        __threadfence_system();
+        *reinterpret_cast<volatile unsigned int*>(host_flag) = seq;
+    }
+}
+

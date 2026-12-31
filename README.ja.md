@@ -7,16 +7,16 @@
 
 GGUF モデルを自分の PC で動かせる、ネイティブ HIP 推論エンジンです。内蔵チャットは 10 言語に対応。配布版なら Python や ROCm SDK のインストールは不要です。
 
-> **コード生成 290.86 tok/s**　·　**一般文章の生成 226.71 tok/s**<br>
-> RX 7900 XTX · Qwen4-35B-A3B UD-IQ4_XS · DFlash 2 Q8_0 · T = 0
+> **32K の入力処理 · 標準 3334 token/s · 高速 5008 token/s**<br>
+> Qwen4-35B-A3B UD-IQ4_XS · RX 7900 XTX 24 GiB · T = 0 · E7 `78194915`
 >
-> 長い会話の続きもすぐに。Qwen4 の再起動後、NVMe から 25,203 トークンを再利用した試験では、追加の質問から回答完了まで **0.416 秒**。
+> Qwen4 の再起動後、NVMe から 25,203 トークンを再利用した試験では、追加の質問から回答完了まで **0.416 秒**。
 
 ![Qwen4 が添付した棒グラフを読み取り、数列が最速、一般文章が最も遅いと数値付きで回答した画面](docs/images/v016-chat-ja.png)
 
 内蔵チャットで **Qwen4-35B-A3B UD-IQ3_XXS** にグラフを添付した実例です。画面の生成速度はこの回答の実測値で、グラフ内の数値は別のテキスト生成試験の結果です。
 
-**[Windows x64 版を入手](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.7)** · [v0.1.7 の変更点](release/v1/RELEASE_NOTES.ja.md) · [セットアップをエージェントに任せる](docs/AGENT_SETUP.md) · [バージョン別の歩み](#バージョン別の歩み)
+**[Windows x64 版を入手](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.8)** · [v0.1.8 の変更点](release/v1/RELEASE_NOTES.ja.md) · [セットアップをエージェントに任せる](docs/AGENT_SETUP.md) · [バージョン別の歩み](#バージョン別の歩み)
 
 | やりたいこと | OmegaHIP でできること |
 |---|---|
@@ -29,7 +29,7 @@ GGUF モデルを自分の PC で動かせる、ネイティブ HIP 推論エン
 
 Windows x64、対応する AMD ドライバー、Microsoft Visual C++ x64 ランタイムを用意してください。
 
-1. **配布版を展開**　上のリンクから `omega-hip-v0.1.7-windows-x64.zip` と `.zip.sha256` を取得し、下の手順で照合してから新しいフォルダーに展開します。
+1. **配布版を展開**　上のリンクから `omega-hip-v0.1.8-windows-x64.zip` と `.zip.sha256` を取得し、下の手順で照合してから新しいフォルダーに展開します。
 2. **ランタイムを準備**　展開先の PowerShell で `.\omega-hip.exe setup --dry-run` を実行し、内容を確認して `.\omega-hip.exe setup --apply` を実行します。
 3. **モデルを追加**　本体 GGUF を `models/` に置きます。Qwen4 は同じ量子化の 2 ファイルが必要です。画像・スキャン PDF には対応する `mmproj` も置きます。
 4. **チャットを開始**　`start-webui.bat` をダブルクリックし、[内蔵チャット](http://127.0.0.1:19488/) でモデルを選びます。まだモデルがなければ、画面の入手ガイドを利用できます。
@@ -39,10 +39,10 @@ Windows x64、対応する AMD ドライバー、Microsoft Visual C++ x64 ラン
 
 ## 1. 内蔵 Web UI で始める
 
-[公式リリース](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.7) から Windows ZIP と同名の .zip.sha256 を保存します。展開前に両方を置いたフォルダーで PowerShell を開き、次の 1 行を実行してください。ハッシュだけでは発行元を証明できません。入手元を信頼でき、**True** と表示された場合だけ進みます。
+[公式リリース](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.8) から Windows ZIP と同名の .zip.sha256 を保存します。展開前に両方を置いたフォルダーで PowerShell を開き、次の 1 行を実行してください。ハッシュだけでは発行元を証明できません。入手元を信頼でき、**True** と表示された場合だけ進みます。
 
 ~~~powershell
-$z='omega-hip-v0.1.7-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
+$z='omega-hip-v0.1.8-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
 ~~~
 
 実行ファイルは未署名です。SmartScreen が未認識のアプリと表示した場合はファイル名と入手元を再確認してから **詳細情報 → 実行** を選びます。エラー、管理ポリシーによる禁止、脅威の検出時は中止してください。保護機能は無効にしません。
@@ -67,20 +67,20 @@ $z='omega-hip-v0.1.7-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256
 
 ## RX 7900 XTX での実測
 
-**Qwen4-35B-A3B · DFlash 2 Q8_0 · tok/s**<br>
-RX 7900 XTX · `ctx=4096` · `T=0` · ABBA (OFF → ON → ON → OFF) · `6222F619`
+**32K の入力処理 · RX 7900 XTX 24 GiB · T = 0 · E7 `78194915`**
 
-| 量子化 | Phase 20 | 一般文章 (511) | 日本語 (255) | Python (255) | 数列 (95) |
-|---|---|---:|---:|---:|---:|
-| `UD-IQ4_XS` | OFF | 210.37 | 192.36 | 264.77 | 266.48 |
-| `UD-IQ4_XS` | ON | **226.71** | **207.10** | **290.86** | **286.69** |
-| `UD-IQ3_XXS` | OFF | 198.92 | 205.46 | 245.60 | 364.11 |
-| `UD-IQ3_XXS` | ON | **214.97** | **222.69** | **286.66** | **411.55** |
+| モデル | 標準 | 高速 |
+|---|---:|---:|
+| Qwen4-35B-A3B UD-IQ4_XS | 3334 | **5008** |
+| Muse Glimmer 1.5 30B INT4-Q4_K | 790 | **1397** |
 
-Phase 20 は RX 7900 XTX と確認できた場合のみ有効です。全8課題で正順・逆順ともに高速化しました。ピン留めメモリを確保できない場合は同期転送に切り替わります。`QWEN4_PHASE20=0` は個別設定より優先されます。
+E7 計測版で 32,768 トークンを入力した 2 走の平均速度です。投機生成・KV 再利用はオフ。単位は入力 token/s です。
 
-括弧内は初回出力を除く生成トークン数です。各値は同じ計測版での 2 走平均で、入力処理時間は含みません。
+普段は標準で使い、長い書類を読むときはチャット入力欄の「高速」を試せます。高速では計算の丸め方が変わり、回答が変わることがあります。
 
+Qwen4 と Muse は、RAM の予算内で複数の質問に共通する先頭部分の計算結果を再利用できます。対応クライアントから `POST /v1/messages` で JSON 応答とストリーミングを利用できます。
+
+Qwen4 の標準モードでは、RX 7900 XTX で丸め順が変わりました。チャット形式の HumanEval は従来方式 156/164、標準 151/164、高速 154/164 問正解でした。従来の丸め順で比較する場合は、起動前に `QWEN4_B32_EXACT=0` を設定し、標準を選んでください。[回答品質の比較](release/v1/RELEASE_NOTES.ja.md)
 
 | 課題 | 結果 | 測定条件 |
 |---|---:|---|
@@ -112,7 +112,8 @@ Phase 20 は RX 7900 XTX と確認できた場合のみ有効です。全8課題
 
 | バージョン | できるようになったこと |
 |---|---|
-| **[v0.1.7](release/v1/RELEASE_NOTES.ja.md)** | Qwen4 の DFlash 2 生成を高速化。3 階層の KV キャッシュと Inkling の画像・ツール併用に対応 |
+| **[v0.1.8](release/v1/RELEASE_NOTES.ja.md)** | Qwen4 と Muse の長文入力を高速化。共通部分のキャッシュ再利用と Anthropic Messages API に対応 |
+| [v0.1.7](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.7) | Qwen4 の DFlash 2 生成を高速化。3 階層の KV キャッシュと Inkling の画像・ツール併用に対応 |
 | [v0.1.6](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.6) | 画像や書類への質問、NVMe からの会話キャッシュ復元、10 言語のチャット画面に対応 |
 | [v0.1.5](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.5)<br>2026-12-24 | Qwen4 で DFlash 2 と追加の 4 ビット量子化に対応。Open WebUI との連携を強化 |
 | [v0.1.4](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.4)<br>2026-12-22 | Muse Glimmer 1.5 に対応。入力処理を「標準／高速」から選択可能に |
@@ -149,7 +150,7 @@ Phase 20 は RX 7900 XTX と確認できた場合のみ有効です。全8課題
 
 ボタンを押すとモードが切り替わり、モデルを再読み込みします。下書きと思考モードの選択は残ります。ブラウザーはモデル ID ごとに設定を保存するので、Qwen4 の量子化違いも別々に選べます。高速が有効になると「高速入力」バッジが付きます。簡易ベンチマークには実行時のモード（`prefill_mode`）も記録されます。
 
-Open WebUI 等の外部クライアント向けには、対応 RDNA3 GPU（`gfx1100` / `gfx1101` / `gfx1102`）で `/v1/models` に `<モデルID>-Fast` 仮想エイリアスが自動登録されます（GGUF の重複保存は不要、`OMEGA_FAST_ALIASES=0` で無効化）。`<モデルID>-Fast` と標準 `<モデルID>` を切り替えるだけで高速／標準が自動で切り替わり、同一ホストから `POST /v1/models/unload`（JSON `{}`）を呼ぶことでルーターを終了せずに VRAM を解放できます。また、内蔵 Web UI では左サイドバーの会話履歴（IndexedDB 保存・検索・Markdown/JSON 出力）、テキスト／コードファイルの添付、コンテキスト長選択（`auto` / `4K`〜`128K`）に対応し、長文 KV キャッシュは NVMe ディスクへ自動永続化されます（既定 `OMEGA_KV_CACHE_GIB=8`, `OMEGA_KV_CACHE_MIN_TOKENS=512`, `0` で無効）。再ビルドは `cargo build --release --locked` です。
+Open WebUI 等の外部クライアント向けには、対応 RDNA3 GPU（`gfx1100` / `gfx1101` / `gfx1102`）で `/v1/models` に `<モデルID>-Fast` 仮想エイリアスが自動登録されます（GGUF の重複保存は不要、`OMEGA_FAST_ALIASES=0` で無効化）。`<モデルID>-Fast` と標準 `<モデルID>` を切り替えるだけで高速／標準が自動で切り替わり、同一ホストから `POST /v1/models/unload`（JSON `{}`）を呼ぶことでルーターを終了せずに VRAM を解放できます。また、内蔵 Web UI では左サイドバーの会話履歴（IndexedDB 保存・検索・Markdown/JSON 出力）、テキスト／コードファイルの添付、コンテキスト長選択（`auto` / `4K`〜`128K`）に対応し、長文 KV キャッシュは NVMe ディスクへ自動永続化されます（既定 `OMEGA_KV_CACHE_GIB=8`, `OMEGA_KV_CACHE_MIN_TOKENS=512`, `0` で無効）。Host RAM のプレフィックスキャッシュは搭載 RAM に応じて自動拡張され（128 GiB 機で既定 32 GiB／手動最大 96 GiB：`OMEGA_PREFIX_RAM_MIB`・`<MODEL>_PREFIX_RAM_MIB`、既定 64 枠／最大 128 枠：`OMEGA_PREFIX_SLOTS`、ピン留め DMA 枠：`OMEGA_PINNED_KV_MIB`）、Qwen4 および Muse Glimmer 1.5 では 0-bit 完全一致の固定グリッド・ブロック共有 Radix プレフィックス再利用（`QWEN4_RADIX_STRIDE=2048` / `MUSE_RADIX_STRIDE=2048`、`0` または `OMEGA_RADIX_CACHE=0` で無効化；Muse は SWA 2,048 窓リングおよび DFlash 2 リングを分岐越しに完全復元）と `/api/status` の `prefix_cache` 統計出力に対応します。再ビルドは `cargo build --release --locked` です。
 
 モデル選択欄では「推奨」を省き、「省メモリ」「VRAM 不足」「RAM 注意」などを表示します。「DFlash 2 認識済み」はドラフトの検出、「内蔵 MTP 対応」は Qwen4 の機能を示します。実際の有効状態はロード後のステータス欄で確認してください。
 
@@ -163,7 +164,7 @@ Qwen4 の PLE はシステム RAM も使います。64 GiB 以上を推奨し、
 
 ### 8 / 12 / 16 GiB の候補
 
-[Qwen3.5-9B Q4_K_M](https://huggingface.co/unsloth/Qwen3.5-9B-GGUF)（5.68 GB、テキスト専用）を選びます。コンテキストは 2,048、ドラフトなしです。RX 7900 XTX に各容量の判定上限を設定して検証しました。物理 8 / 12 / 16 GiB GPU は未検証です。他の 9B 量子化や画像入力の互換性は保証しません。
+[Qwen3.5-9B Q4_K_M](https://huggingface.co/unsloth/Qwen3.5-9B-GGUF)（5.68 GB、ここではテキスト入力で検証）を選びます。コンテキストは 2,048、ドラフトなしです。RX 7900 XTX に各容量の判定上限を設定して検証しました。物理 8 / 12 / 16 GiB GPU は未検証です。他の 9B 量子化や画像入力の互換性は保証しません。
 
 初回は空のモデル画面からコマンドをコピーし、容量を確認して OmegaHIP フォルダーで実行します。取得後に「モデルを再スキャン」を押し、モデル選択欄にメモリの注意表示がないか確認してください。標準設定で収まる場合は「推奨」を表示しません。詳細は `doctor --json` の `fitness` で確認できます。
 
@@ -173,9 +174,9 @@ SHA-256 `03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8`
 
 **16 GiB 向け追加候補**　[Qwen3.5-27B-Q3_K_M.gguf](https://huggingface.co/unsloth/Qwen3.5-27B-GGUF/tree/3221f178a6b842d04f1fb42f1c413534adcc0a6a)（13.51 GB）を `models/` に置き、再スキャン後に `doctor --json` で確認します。DFlash 2 なし、既定は 2,048 です。4,096 を試す場合は起動前に `QWEN35_Q3K_CONTEXT=4096` を設定します。RX 7900 XTX の 16 GiB 制限試験で専用ピークは順に 13.67／13.79 GiB でした。物理 16 GiB GPU は未検証で、初回導入の推奨は引き続き 9B です。
 
-RX 7900 XTX の自動設定では、幅 64 の Q3_K FFN に WMMA を使います。計算順による数値差があるため、従来の経路へ戻す場合は起動前に `QWEN35_Q3K_PREFILL_FAST=0` を設定してください。幅 1 の Decode と RDNA4 には適用しません。
+RX 7900 XTX の自動設定では、幅 64 の Q3_K FFN に WMMA を使うほか（`QWEN35_Q3K_PREFILL_FAST=0` で復帰）、Qwen3.8 / Qwen3.5 の生 GGUF `Q4_K`（`m=192..512` 全幅）・`Q6_K`（`m<=384`）Prefill へ Track B Phase 4 オンライン逆量子化融合 Marlin-RDNA3 FP16 WMMA を自動適用し（既定 `QWEN35_MARLIN_RDNA3=1`、`0` で旧 2 パスへ即時復帰；`dequant_12`/`dequant_14`＋`gemm_128x128` と 0-bit 完全一致・追加 VRAM `0 MiB`・リパック不要、Qwen3.5-9B 最大 `+26.8%`・Qwen3.8-27B 最大 `+5.0%`）、Qwen4 高速モード（`QWEN4_PREFILL_FAST_WMMA=1`）では Track C Phase C1 コアレス LDS＋64 トークン MoE（`QWEN4_MOE_FAST_V3=1`）・Phase C3 パイプライン化 `split_k=1` 融合 QSA FlashAttention-2 v3（`QWEN4_QSA_FLASH_V3=1`）・Phase C2 Dense `Q5_K`/`Q6_K`/`Q8_0` 直接 FP16 WMMA（`QWEN4_DENSE_F16_V3=1`、いずれも既定 ON・`0` で復帰；追加 VRAM `0 MiB`・32K `w=1024` `5,007 tok/s` / `6.54 s`）、Qwen4 標準モード（エンジン内部全経路 0-bit 完全一致）では Track D/E1〜E3（`QWEN4_B32_EXACT=1` 統一ブロック 32 完全一致契約［`Q5_K`/`Q4_K`/`Q8_0`/`Q6_K`/`IQ4_XS`］＋`QWEN4_EXACT_DENSE_V3=1`・`QWEN4_EXACT_GQA_V3=1`、既定 ON・`0` で復帰；追加 VRAM `0 MiB`・4K `3,472 tok/s` / 32K `3,283 tok/s`［`9.98 秒`、`w=1024` で `3,547 tok/s` / `9.24 秒`］、`M=1 == Batch == MTP` 100% 一致）を自動適用します。RDNA4 には適用しません。
 
-カーネル再ビルド時は `python -B tools/build_hip_targets.py --rocm <ROCm> --ggml <ggml-src> --nvfp4 <nvfp4-src> --only qwen35-embed-q3k qwen35-q3k-prefill` を実行し、末尾の `--only qwen35-embed-q3k qwen35-q3k-prefill` を `--verify` に替えて全件検査後、`cargo build --release --locked` を実行します。
+カーネル再ビルド時は `python -B tools/build_hip_targets.py --rocm <ROCm> --ggml <ggml-src> --nvfp4 <nvfp4-src> --only qwen35-embed-q3k qwen35-q3k-prefill marlin-rdna3-q4k` を実行し、末尾の `--only ...` を `--verify` に替えて全件検査後、`cargo build --release --locked` を実行します。
 
 
 
@@ -196,13 +197,28 @@ RX 7900 XTX の自動設定では、幅 64 の Q3_K FFN に WMMA を使います
 | `MUSE_DFLASH_SAMPLE` | 1 | 温度が 0 より高い場合も投機生成を使用 |
 | `MUSE_DFLASH_FALLBACK` | 1 | 採択率が落ちたときに通常生成へ自動復帰 |
 | `MUSE_REPACK` | 1 | ロード時に重みを並べ替える |
-| `MUSE_PREFIX_SLOTS` | 4 | 会話を切り替えた後に再利用できる履歴の枠数 |
-| `MUSE_PREFIX_RAM_MIB` | 2048 | 履歴保存用のシステム RAM 予算（MiB） |
-| `MUSE_WMMA` | 0 | RX 7900 XTX で任意の FP16 入力処理を試す。回答が変わる場合あり |
+| `MUSE_PREFIX_SLOTS` | 自動 (64) | 会話を切り替えた後に再利用できる履歴の枠数（最大 128、共通 `OMEGA_PREFIX_SLOTS` でも指定可） |
+| `MUSE_PREFIX_RAM_MIB` | 自動 | 履歴保存用のシステム RAM 予算（MiB。128 GiB 機で既定 32 GiB・手動最大 96 GiB、共通 `OMEGA_PREFIX_RAM_MIB` でも指定可） |
+| `MUSE_EXACT_SHORT_GQA` | 1 | 512 トークン以下の位置正規化 4 分割厳密 GQA（`mg_gqa_exact_split4` / `_dev`、`m=1`・バッチ Prefill・DFlash 2 検証間の 0-bit 一致、`0` で旧経路へ復帰） |
+| `MUSE_EXACT_LONG_GQA` | 1 | 513 トークン以上（最大 128K）の位置正規化 16 分割 `Bc=8` 厳密 GQA（`(b & 15) == s`・4-head/CTA・`float4` 結合、`m=1`・バッチ Prefill・DFlash 2 検証間の 0-bit 一致、`0` で旧経路へ復帰） |
+| `MUSE_PHASE26C` | 1 | RX 7900 XTX 向けの Phase 26-C 標準（0-bit 一致）Prefill 刷新：ゼロバリア 2 パス `BN=64` `INT8 WMMA`＋融合 SwiGLU/`Q8ActTile16` パック＋融合 PostNorm/RMS パック（`MUSE_P26C_I8_LARGE=1`）および 8-head/CTA `float4` LDS 高速長文 GQA（`MUSE_P26C_GQA_FAST=1`）。`0` で一括復帰（4K〜29K で `+19.8%〜+24.9%`、ビット差 0・追加 VRAM 0 MiB） |
+| `MUSE_PHASE26E` | 1 | RX 7900 XTX 向けの Phase 26-E DFlash 2 `m<=16` Verify 強化：ゼロバリア `BN=16` `INT8 WMMA v3`＋融合 SwiGLU/`Q8ActTile16` パック（`MUSE_P26E_I8_M16=1`, `MUSE_P26E_M16_BN=16`）、8-head/CTA 高速長文 GQA Verify v2（`MUSE_P26E_GQA_VERIFY=1`）、単一グラフ内適応型 2 分岐 0-bit Tree（`MUSE_P26E_TREE=1`, `P1=0.85`, `P2=0.08`）。`0` で一括復帰（9 課題合計 `+10.9%`・29K `+18.4%`・正温度 4-way Seeded Exact `+3.8%`・ビット差 0・追加 VRAM 0 MiB；厳格 `>=8`-gram Lookup は `MUSE_P26E_LOOKUP=1` で任意有効化） |
+| `MUSE_PHASE27` | 1 | RX 7900 XTX 向けの Phase 27 長文強化。**標準モード（`MUSE_WMMA=0`）** では純 FP32 `M=1` v2（`MUSE_P27_M1_FP32_V2=1`）＋既定 Decode HIP Graph（`MUSE_P27_DECODE_GRAPH=1`）により Phase 26-E と **0-bit 完全一致のまま 4K Decode `+5.3%`・32K Decode `+17.8%`（`41.06 tok/s`）**、追加 VRAM `0 MiB`。**高速モード（`MUSE_WMMA=1` / `-Fast`）** では 16-head 正規化 FP16 WMMA FlashAttention（`MUSE_P27_FA_WMMA` 自動 ON）＋融合 `gemm_*_swiglu_f16`（`MUSE_P27_FAST_FUSE=1`）により **32K Prefill `+58.7%`・32K Decode `+27.4%`（`44.40 tok/s`, 4K→32K `-2.37%`）**。`0` で一括復帰 |
+| `MUSE_P27_FA_WMMA` | 自動 | 16-head 正規化 FP16 WMMA FlashAttention の個別切替。既定は **高速モード（`MUSE_WMMA=1`）時のみ ON**（標準モードでは純 FP32 0-bit 完全一致維持のため OFF）。標準モードで Attention のみ FA16 WMMA を試す場合は `1`、高速モードで純 FP32 GQA に戻す場合は `0` または `MUSE_EXACT_FP32_GQA=1` |
+| `MUSE_WMMA_MIN_M` | 256 (Marlin) / 384 | 高速モード（`MUSE_WMMA=1`）で FP16 WMMA GEMM へ切り替える最小バッチ幅（`MUSE_MARLIN_RDNA3=1` 時既定 `256`・`=0` 時既定 `384`、最小 `17`）。`m < min_m` の短文では単一パス `INT8 WMMA`＋`FA16 WMMA` Attention を使い全入力長で無退行を維持 |
+| `MUSE_MARLIN_RDNA3` | 1 | Track B Phase 1＋1b オンライン逆量子化融合 Q4_K FP16 WMMA Prefill（`marlin-rdna3-q4k`、`R=8, S=1`＋`0x5400` ゼロシフト復号＋1-Launch 融合 `mr_ffn_gu_swiglu_f16_m128n64_r8` [`91.15 TFLOPS`]、RX 7900 XTX の高速モード `MUSE_WMMA=1`＋`MUSE_REPACK=1` で既定 ON）：追加常駐 VRAM `0 MiB`（`w_f16` スクラッチ `96 MiB` 削減）、`M=256 +15.08%`・**`M=512 +37.17%`（`1,594 tok/s`）**・**4K `+37.12%`（`1,541 tok/s`, `-0.986 s`）**・**32K `+34.11%`（`1,392.5 tok/s`, `-8.027 s`）**、4K まで全語彙 0-bit 一致・標準モード・DFlash 2 受理率へ非影響。`0` で旧 2 パスへ復帰 |
+| `MUSE_PHASE28` | 1 | RX 7900 XTX 向けの Phase 28 標準（純 FP32 0-bit 一致）長文 Prefill 強化：8-Way Reduce-Scatter＋二重バッファ LDS 長文 GQA v3（`MUSE_P28A_GQA_V3=1`）および `BM=64, BN=32` 厳密 `INT8 WMMA v4`（`MUSE_P28B_I8_V4=1`, `qkvg`/`o_proj`/`ffn_down`）。`0` で一括復帰（4K `+8.3%`・16K `+13.2%`・32K `+17.5%`［`-7.26 s`］・全語彙 `36,974,784` 値ビット差 `0`・追加 VRAM `0 MiB`） |
+| `MUSE_PHASE29` | 1 | RX 7900 XTX 向けの Phase 29-A 動的最適ドラフト木 DDTree（`MUSE_P29A_DDTREE=1`, `MUSE_P29A_VERIFY_M=16`, `MUSE_P29A_TEMP=0.60`）および Phase 29-B セッション横断 SuffixDecoding（`MUSE_P29B_SUFFIX=1`, `MUSE_P29B_SUFFIX_MIN=10`、Qwen4 側は `QWEN4_P29B_SUFFIX=1`）。`0` で一括復帰（Muse 標準 6 課題 `+14.0%`・高速 `+11.5%`・`cross_turn_edit +11.9%`・Qwen4 `cross_turn_edit +16.6%`・全語彙 0-bit 一致・追加 VRAM `0 MiB`） |
+| `QWEN4_PHASE30` / `MUSE_PHASE30` | 0 | オプトイン（既定 OFF）：Qwen4 の 5 層 DFlash 2 Persistent Megakernel（`draft_mega_5L_p30`, `72→1` 起動, `QWEN4_P30_MEGA_GRID=384`）および Muse DFlash 2 融合（`105→69` 起動）。既設 HIP Graph 上で実測差が微差（Qwen4 `+0.03%`・Muse 標準 `-0.29%`・高速 `+0.17%`）のため既定 OFF 維持、`1` で検証有効化（全走 0-bit 一致・追加 VRAM `0 MiB`） |
+| `QWEN4_PHASE31` / `MUSE_PHASE31` | 0 | オプトイン（既定 OFF）：Phase 31 単一 GPU 向け Saguaro-Hybrid 短 N-gram 先読み＋Online TTS 棄却補正＋動的 DDTree 温度制御（個別フラグ：`QWEN4_P31_TTS`, `QWEN4_P31_SAGUARO` / `MUSE_P31_ADAPT_TEMP`, `MUSE_P31_TTS`, `MUSE_P31_SAGUARO`）。実測差 Qwen4 `+0.40%`・Muse 高速 `+0.39%`・Muse 標準 `-1.02%` のため既定 OFF 維持、`1` で有効化（全語彙 `65,463,552` 値 0-bit 一致・追加 VRAM `0 MiB`） |
+| `MUSE_PROPOSE_GRAPH` | 1 | RX 7900 XTX 向けの融合 DFlash 2 Propose+Verify HIP Graph（単一同期 Pinned H2D/D2H、0-bit 一致、`0` で旧経路へ復帰） |
+| `MUSE_GPU_SAMPLE` | 1 | 正温度の GPU 完結サンプリング＋融合 Sample HIP Graph（M1・DFlash 2 間で 0-bit シード完全一致、`0` で CPU 経路へ復帰） |
+| `MUSE_COUPLED_SAMPLE` | 1 | 正温度の Direct M1-Coupled 投機サンプリング（先頭 `K=4` 行を Graph 内収録、0-TVD＋M1 と 100% シード完全一致、`0` で旧 Rejection 方式へ復帰） |
+| `MUSE_WMMA` | 0 | RX 7900 XTX で高速モード（16-head FA16 WMMA FlashAttention［Prefill/Decode/Verify 統一］＋`gemm_*_swiglu_f16`＋融合 PostNorm）を有効化。丸めの違いで回答が変わる場合あり |
 
-環境変数は起動前に設定し、変更後は再起動します。診断 CLI では `MUSE_DRAFT_GGUF` でドラフトを指定し、`MUSE_PROFILE_PREFILL=1` で区間時間を確認できます。`MUSE_DECODE_GRAPH`、`MUSE_VERIFY_GRAPH`、`MUSE_TREE`、`MUSE_LOOKUP` は実験用で既定オフです。
+環境変数は起動前に設定し、変更後は再起動します。診断 CLI では `MUSE_DRAFT_GGUF` でドラフトを指定し、`MUSE_PROFILE_PREFILL=1` で区間時間を確認できます。`MUSE_VERIFY_GRAPH` と `MUSE_DECODE_GRAPH` は RX 7900 XTX で既定オン（`0` で無効）、`MUSE_LOOKUP=1` は固定幅（`m=8/16`, `6→5`-gram）の 0-bit 一致 Prompt Lookup を有効化（転記・編集向け任意・既定オフ）、`MUSE_TREE` は実験用で既定オフです。
 
-- **再ビルド**: `python -X utf8 tools/build_hip_targets.py --rocm <ROCm> --ggml <ggml-src> --nvfp4 <nvfp4-src> --only muse-glimmer muse-glimmer-wmma` → `--verify` → `cargo build --release --locked`。
+- **再ビルド**: `python -X utf8 tools/build_hip_targets.py --rocm <ROCm> --ggml <ggml-src> --nvfp4 <nvfp4-src> --only rdna3-fp16-gemm marlin-rdna3-q4k muse-glimmer muse-glimmer-wmma` → `--verify` → `cargo build --release --locked`。
 
 </details>
 
@@ -275,16 +291,18 @@ RX 7900 XTX で Qwen 4 機種 × 思考オン／オフ × JSON／SSE の 16/16 �
 
 Qwen4 は思考オフでも、書式例と過去の関数呼び出しに GGUF の専用トークンを使います。履歴には assistant の配列をそのまま残し、ユーザー本文に XML を埋め込まないでください。並列禁止時は Qwen4 のテンプレートに指示を追加せず、応答処理で複数呼び出しを拒否します。auto では通常回答も可能です。
 
-Muse Glimmer 1.5、Qwen4-35B-A3B、Qwen3.8-27B、Qwen3.6-35B-A3B、Qwen3.5-9B、Qwen3.5-27B Q3_K_M の単体サーバーとルーターで `POST /v1/chat/completions` に OpenAI 形式の関数を渡せます。`MODEL_ID` は `/v1/models` の ID に置き換えます。
+Muse Glimmer 1.5、Qwen4-35B-A3B、Qwen3.8-27B、Qwen3.6-35B-A3B、Qwen3.5-9B、Qwen3.5-27B Q3_K_M、Inkling 2 Mini の単体サーバーとルーターで `POST /v1/chat/completions` に OpenAI 形式の関数を渡せます。`MODEL_ID` は `/v1/models` の ID に置き換えます。
 
 ```json
 {"model":"MODEL_ID","messages":[{"role":"user","content":"Get the weather in Tokyo."}],"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}],"tool_choice":"auto","parallel_tool_calls":false}
 ```
 
-- 既定の `auto` では通常回答も可能です。`none` は定義を渡しません。Qwen4 は `required` と `tools` にある関数の名前指定に対応します。Qwen3 系での強制指定、Inkling 2 Mini でのツール有効化・ツール履歴は HTTP 400 になります。
-- `finish_reason: "tool_calls"` のとき、`content: null` や `reasoning_content` を含めて assistant メッセージを履歴に追加します。`function.arguments` の JSON 文字列を解析し、関数名・引数・実行権限をクライアントで検証してください。OmegaHIP と内蔵 UI は関数を実行しません。`strict` はモデルへの指示で、文法強制はありません。
+- 既定の `auto` では通常回答も可能です。`none` は定義を渡しません。Qwen4、Muse Glimmer 1.5、Qwen3 系（Qwen3.8 / 3.6 / 3.5-27B / 9B）、Inkling 2 Mini のすべてで `tool_choice: "required"` と名前固定強制（`{"type":"function","function":{"name":"..."}}`）に対応します。OpenCode / VS Code Custom Endpoint（BYOK）向けの MCP ドット付きツール名（最大 128 文字）、`role: "developer"`、`name` 省略の `tool_call_id` 応答も受理し、複数ツール `required` は関数名確定直後に投機デコードへ自動復帰します。
+- `response_format` の `json_object` および `json_schema` はトークン単位の厳密 JSON Schema 文法制約（`$defs`/`$ref`・`properties`/`required`/`additionalProperties: false`・重複キー禁止・`array` `minItems`/`maxItems`・`string` `minLength`/`maxLength`・厳密 `integer`/`number`/`boolean`/`null`・`enum`/`const`・`anyOf`/`oneOf`/`allOf`・nullable 配列型）を直接生成・思考付き双方で強制します。
+- `finish_reason: "tool_calls"` のとき、`content: null` や `reasoning_content` を含めて assistant メッセージを履歴に追加します。`function.arguments` の JSON 文字列を解析し、関数名・引数・実行権限をクライアントで検証してください。OmegaHIP と内蔵 UI は関数を実行しません。
 - 各 ID に対して `{"role":"tool","tool_call_id":"CALL_ID","content":"23 C"}` を追加します。テキスト配列も使えます。プレフィックス再利用のため、同じ定義と設定で履歴を再送します。既定では複数呼び出しを許可します。
-- SSE は `delta.tool_calls` の index ごとに引数を連結します。本文と思考は別々に流れ、呼び出しは生成完了後に届きます。終了理由と `[DONE]` を確認してください。途中打ち切り、記法不正、未定義関数、並列禁止時の複数呼び出しでは `length` となり、呼び出しを返しません。必要に応じて生成上限を増やしてください。
+- SSE は全対応モデルで `delta.tool_calls` の index ごとに引数を連結します。単体 `serve`・`router` ともにループバック CORS `OPTIONS` に対応し、SSE 切断を 150〜200 ms 間隔で検知して長文 Prefill／Decode を即時中断しつつ退避済み KV を安全に保護します。本文と思考は別々に流れ、終了理由と `[DONE]` を確認してください。途中打ち切り、記法不正、未定義関数、並列禁止時の複数呼び出しでは `length` となり、呼び出しを返しません。必要に応じて生成上限を増やしてください。
+- **Anthropic Messages API 互換（`POST /v1/messages`）**: ルーター・単体 `serve` の双方で Anthropic 形式の `/v1/messages` に対応しています。非ストリーム JSON、Anthropic SSE（`message_start` / `content_block_*` / `message_delta` / `message_stop`）、`thinking`、`tools` / `tool_use` / `tool_result` / `tool_choice`、Base64 画像ブロック、`x-api-key` 認証（`--api-key` / `OMEGA_API_KEY` 設定時）をサポートします。Claude Code 等からは `ANTHROPIC_BASE_URL=http://127.0.0.1:19486`（ルーター）または `http://127.0.0.1:19488`（単体）を指定して接続できます。
 
 ソース版では、他の利用者がいないローカル環境で `node tools/check_tool_selection.cjs http://127.0.0.1:19488 MODEL_ID`（Node 20 以上）を実行できます。指定した Qwen にモデルが切り替わる場合があります。6 問を思考オン・オフ、JSON・SSE で計 24 回送り、関数と都市の選択、関数不要の算数、場所を省いた質問を確認します。聞き返しの内容は目視でも確認してください。関数は実行しません。末尾に `--city-guidance` を付けると、場所を推測しないよう関数の説明に追記し、日本語の気温 2 問を計 8 回試します。本文で聞き返していても呼び出しが含まれる場合があります。実行前に引数を利用者の指定と照合してください。終了コードは一致で 0、差異または要確認で 1、通信・形式エラーで 2 です。
 
@@ -378,7 +396,7 @@ Qwen と Inkling は [Unsloth](https://huggingface.co/unsloth) の量子化版�
 .\omega-hip.exe inspect-dflash .\models\Inkling-2-Mini-UD-Q4_K_M.gguf .\models\Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf
 ~~~
 
-ヘルプの先頭は `OmegaHIP v0.1.7`。検査成功時は終了コード0で `layers=`、`width=`、`block=`、`window=`、`mask=`、`tensors=`、`taps=` が表示されます。Qwen4・Qwen3.6 でこの検査は不要です。
+ヘルプの先頭は `OmegaHIP v0.1.8`。検査成功時は終了コード0で `layers=`、`width=`、`block=`、`window=`、`mask=`、`tensors=`、`taps=` が表示されます。Qwen4・Qwen3.6 でこの検査は不要です。
 
 **起動**　BAT 起動中なら次の2行は飛ばします。1行目はブラウザーを開かない自動ルーター、2行目は Qwen3.8 ペアの単体起動例です。どちらか1行だけ実行します。切り替えるときは自分で起動したサーバーを先に終了します。
 
@@ -640,6 +658,16 @@ RX 7900 XTX の CLI 8 課題（452 生成、同一実行ファイル ABBA、各�
 Qwen4 向け DFlash 2 ドラフト GGUF（`Q8_0` / `Q6_K` / `Q4_K_M`、例：`Qwen4-35B-A3B-DFlash2-Q8_0.gguf`）をモデルフォルダへ配置する（または `--draft <path>` / `QWEN4_DFLASH_GGUF=<path>` を指定する）と、内蔵 MTP に代えて DFlash 2 が有効になります（RX 7900 XTX で内蔵 MTP 比 120〜337 MiB の VRAM 削減）。温度 0 および正温度の nucleus サンプリング（`temperature > 0, 0 < top_p <= 1`、0-TVD 厳密検証）の両方で 3 段動的幅（`3 / 4 / 8`）が既定で動作します。正温度の DFlash 2 投機を無効化する場合は `QWEN4_DFLASH_SAMPLE=0` を指定します。切り戻しスイッチ：`QWEN4_PHASE20=0`（Phase 20 の 12 施策を一括無効化、個別 `QWEN4_P20_*=0` 指定も可）・`QWEN4_HEAD_ARGMAX_FUSED=0`・`QWEN4_DFLASH_INJECT_FAST=0`・`QWEN4_DFLASH_PINNED_IO=0`・`QWEN4_DFLASH_VERIFY_GRAPH=0`。なおデコード経路は全モデル 100% SHA-256 完全一致であり、長文 RDNA3 FP16 WMMA Prefill を従来経路へ戻す場合は `QWEN35_GEMM_PREFILL=0` を指定します。再ビルドは `cargo build --release --locked`（HIP カーネル変更時は `--only dflash` と `--only qwen4-mtp` → `--verify` を先に実行）。
 
 Phase 20 は RX 7900 XTX と確認できた場合のみ有効です。`QWEN4_PHASE20=0` は Phase 20 の個別指定に優先します。ピン留めメモリの確保に失敗した転送は同期コピーに切り替わります。
+
+Phase 24（`QWEN4_PHASE24=1`、検証済み RX 7900 XTX で既定オン、`QWEN4_PHASE24=0` で全柱一括無効化、個別制御：`QWEN4_P24_GDN_LAZY`・`QWEN4_P24_SPLIT_ELIM`・`QWEN4_P24_VERIFY_KERNELS`・`QWEN4_P24_DRAFT_FAST`・`QWEN4_COUPLED_SAMPLE`）は、ゼロリストア遅延 GDN/PLE コミット（`restores = 0`）、`Q5_K`/`Q4_K` ロード巻き上げ＋96-CU ワイド `Q8_0` HC Up+Mix+Pack、DFlash 2 融合 `Q6_K` 語彙＋Top-K（`draft_q6_vocab_topk_m{2,3,7}`）、および Verify+Sample HIP Graph 内統合の正温度 Direct M1-Coupled GPU サンプリングを導入します（事前暖機 Greedy ABBA：`gen_512`/`ja_256`/`code_256` で `+2.45%〜+3.63%`、`num_96` 定常は `IQ4_XS +1.09%`・`IQ3_XXS -0.17%`［`~521 tok/s`］、全語彙 `231,930,880` FP32 値 0-bit 完全一致；正温度は 4 経路 Seeded Token Exact を達成し、ABBA は条件・走間差あり［`T=1.0/p=1.0` `+12.02%〜+32.31%`、`T=1.0/p=0.95` `+8.43%〜+13.06%`、`T=0.7/p=0.95` は初回 `+8.83%`・追補平均 `+3.07%`／逆順 `-0.22%`］）。再ビルドは `--only qwen4-mtp dflash` → `--verify` → `cargo build --release --locked`。
+
+Phase 26-B（`QWEN4_PHASE26B=1`、検証済み RX 7900 XTX で既定オン・追加常駐 VRAM `0.0 MiB`、`QWEN4_PHASE26B=0` で全柱一括復帰）は、2 分岐 0-bit 一致 Tree 検証（`m=4` `1+2+1`・`m=8` `1+4+3` Verify HIP Graph、GDN `S^(1)` 退避、7 本の `*_split` 位置正規化 QSA カーネル、Branch B 勝利時非重複コンパクション：`QWEN4_P26B_TREE=1`・`QWEN4_P26B_TREE_MARGIN=0.015`）、決定論的ドラフト信頼度マージン動的幅選択（`QWEN4_P26B_CONF_WIDTH=1`）、およびオプトイン線形時間 Suffix Automaton（`QWEN4_P26B_SAM=1`、既定オフ、`QWEN4_P26B_SAM_BYPASS=12`）を導入します。全語彙 `463,861,760` FP32 値でビット差 `0`・`max_abs=0.0`（Branch B 勝利 26 回監査済み）および ABBA 全 84/84 ケース（20,736 トークン）M1 完全一致を確認済みで、公式 DFlash 2 7 課題合計 `+4.57%`（`266.28 → 278.44 tok/s`, `-0.2822 s`, 全 7/7 課題・正逆 14/14 対改善：`ja_256 +7.26%`・`code_256 +4.69%`・`gen_512 +4.47%`）、4 モデル均等合成（`25/25/25/25`）で `282.20 tok/s`（合成 OFF 比 `+3.50%`・公式 OFF 比累積 `+5.98%`）を達成します。再ビルドは `--only dflash qwen4-mtp` → `--verify` → `cargo build --release --locked`。
+
+Phase 26-D（`QWEN4_PHASE26D=1`、検証済み RX 7900 XTX で既定オン・追加常駐 VRAM `0.0 MiB`、`QWEN4_PHASE26D=0` で一括復帰）は、16 KiB Coherent Mapped Host Mailbox 上の単一ストリーム・ゼロ SDMA（`5 → 0 SDMA/rd`）融合 `Inject+Propose` Graph（`draft_init_p26d`・`draft_walk_tree_p26d` ワープ並列化）および Verify Graph（`q4_p26d_load_stage`・`ple_unpack_coherent`・`q4_p26d_publish_ids`）を導入します。既定 `QWEN4_P26D_MODE=auto`（`auto|split|fused`、`QWEN4_P26D_TAP_COPY=0`）は適応幅時にゼロ SDMA `split` で Phase 26-B の `CONF_WIDTH` と 2 分岐 Tree を 100% 維持し、幅固定時に単一ストリーム 1-Fused Graph を選択します。全語彙 `463,861,760` FP32 値（`df` 326/326 ラウンド 100% 発動・Tree 156 回・Branch B 勝利 26 回）すべてビット差 `0`・`max_abs=0.0` および ABBA 全 56/56 ケース（13,824 トークン）M1 完全一致を確認済みで、公式 DFlash 2 7 課題合計 `277.65 → 281.17 tok/s`（`+1.27%`, `-0.0777 s`, 全 7/7 課題・正逆 14/14 対改善）、4 モデル均等合成で `282.24 → 285.49 tok/s`（`+1.15%`, `-0.0694 s`, 全 14/14 対改善・`code_256` `338.05`・`ja_256` `262.00`・公式 Phase 26-B OFF 比累積 `+7.21%`）を達成します。再ビルドは `--only qwen4-ple dflash qwen4-mtp` → `--verify` → `cargo build --release --locked`。
+
+RX 7900 XTX では、Qwen4-35B-A3B UD-IQ4_XS と 5 層の Q4_K_M 版 DFlash 2 を標準モードで使うと、Block-32 検証に Track E7 が自動適用されます。検証時に複数トークンで重みを共有し、採択状況に応じて候補数を調整します。通常生成と長文入力の処理経路は従来どおりです。起動前に `QWEN4_E7=0` を指定すると Block-32 を保って E6 に戻せます。個別に無効化する場合は `QWEN4_E7_` に `HC`・`H8`・`UP`・`Q8`・`Q8_WIDE`・`PROPOSE` のいずれかを付けた変数を `0` にします。再ビルドは上記 SDK パスを指定して `tools/build_hip_targets.py --only qwen4-mtp` を実行し、`--only qwen4-mtp` を `--verify` に替えて検査後、`cargo build --release --locked` を実行します。
+
+Windows WDDM 低遅延待機（`OMEGA_HIP_WAIT_MODE=driver|spin|adaptive`、既定 `driver`、オプトイン推奨 `adaptive`）は、Compute キュー上で小容量 u32 結果を Mapped Pinned ホストメモリへ直接書込＋完了通知する `omega_copy_u32_and_signal`（`decode-gpu-sample` 内、追加 VRAM `0 B`、非対応環境・2 秒超過時は `hipStreamSynchronize` へ自動復帰）により、Qwen4 DFlash 2 全 5 課題の正逆両順で改善（`+0.11%〜+0.51%`, `-19〜-59 µs/rd`, 全 40/40 走 M1 トークン ID 完全一致）を確認済みです。再ビルドは `--only decode-gpu-sample` → `--verify` → `cargo build --release --locked`。
 
 **開発者向け回帰試験**（PowerShell 7、MSVC、ROCm、Python 3.10 以上と NumPy）。SDK ルート、ggml ヘッダーのディレクトリ、HIP の bin、各量子化の第 1 シャード、Q8_0 ドラフトを指定し、出力先には未使用のファイル名を使います。独立した gfx1100 検査版で確定位置の全語彙 FP32 を greedy M1 と比較し、通常版では既定と切り戻しの生成 ID・終了理由を照合します。
 

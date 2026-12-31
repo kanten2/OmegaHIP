@@ -185,7 +185,7 @@ impl Sampler {
             || self.presence_penalty != 0.0
             || self.frequency_penalty != 0.0
             || self.repeat_penalty != 1.0
-            || self.constraint.is_some()
+            || self.constraint.as_ref().is_some_and(|c| !c.is_released())
     }
 
     pub(crate) fn new(temperature: f64, top_p: f64, seed: Option<i64>) -> Self {
@@ -233,7 +233,7 @@ impl Sampler {
     }
 
     pub(crate) fn qwen_gpu(&self) -> bool {
-        self.qwen_gpu && self.constraint.is_none()
+        self.qwen_gpu && self.constraint.as_ref().is_none_or(|c| c.is_released())
     }
 
     #[inline]
@@ -289,8 +289,10 @@ impl Sampler {
 
     pub(crate) fn select_with_draw(&self, logits: &[f32], u: f64) -> usize {
         if let Some(c) = &self.constraint {
-            if let Some(eog) = c.force_eog() {
-                return eog;
+            if !c.is_released() {
+                if let Some(eog) = c.force_eog() {
+                    return eog;
+                }
             }
         }
         let has_pen = self.presence_penalty != 0.0
@@ -336,17 +338,19 @@ impl Sampler {
             }
             let mut best_id = None;
             let mut best_score = f64::NEG_INFINITY;
+            let active_c = self.constraint.as_ref().filter(|c| !c.is_released());
             for (id, &raw) in logits.iter().enumerate() {
-                if let Some(c) = &self.constraint {
+                let s = if has_pen { self.adjusted_logit(id, raw) } else { f64::from(raw) };
+                if s <= best_score {
+                    continue;
+                }
+                if let Some(c) = active_c {
                     if !c.allows(id) {
                         continue;
                     }
                 }
-                let s = if has_pen { self.adjusted_logit(id, raw) } else { f64::from(raw) };
-                if s > best_score {
-                    best_score = s;
-                    best_id = Some(id);
-                }
+                best_score = s;
+                best_id = Some(id);
             }
             return best_id.unwrap_or(0);
         }
@@ -355,8 +359,7 @@ impl Sampler {
         let mut max_score = f64::NEG_INFINITY;
         let mut best = 0usize;
         let mut allowed_scores: Vec<(usize, f64)> = Vec::new();
-        if let Some(c) = &self.constraint {
-            // Fast path: gather top-64 raw logits first; if any allowed, use full allowed scan only if needed.
+        if let Some(c) = self.constraint.as_ref().filter(|c| !c.is_released()) {
             for (id, &raw) in logits.iter().enumerate() {
                 if !c.allows(id) {
                     continue;
@@ -431,6 +434,17 @@ impl Sampler {
     /// the exact residual `p(v) / (1 - p(draft_id))` (`v != draft_id`).
     /// Preserves the exact target distribution with 0 TVD for any `temperature > 0` and `top_p`.
     pub(crate) fn verify_exact_proposal(&mut self, logits: &[f32], draft_id: usize) -> (usize, bool) {
+        let u = self.uniform();
+        self.verify_exact_proposal_with_draw(logits, draft_id, u)
+    }
+
+    /// Exact full-vocabulary rejection sampling reusing a pre-drawn uniform sample `u in [0, 1)`.
+    pub(crate) fn verify_exact_proposal_with_draw(
+        &self,
+        logits: &[f32],
+        draft_id: usize,
+        u: f64,
+    ) -> (usize, bool) {
         let mut best = 0;
         for i in 1..logits.len() {
             if logits[i] > logits[best] {
@@ -448,7 +462,6 @@ impl Sampler {
             .map(|&(_, w)| w)
             .unwrap_or(0.0);
         let p_draft = if mass > 0.0 { w_draft / mass } else { 0.0 };
-        let u = self.uniform();
         if u < p_draft {
             return (draft_id, true);
         }
@@ -522,6 +535,72 @@ impl Sampler {
         !self.has_cpu_filters() && self.top_p > 0. && self.top_p < 1. && self.qwen_gpu
     }
     pub(crate) fn temperature(&self) -> f64 { self.temperature }
+    pub(crate) fn top_p(&self) -> f64 { self.top_p }
+    pub(crate) fn next_uniform(&mut self) -> f64 { self.uniform() }
+
+    /// Peek the next `out.len()` SplitMix64 uniform draws in `[0, 1)` without advancing `self.state`.
+    pub(crate) fn peek_uniforms(&self, out: &mut [f64]) {
+        let mut st = self.state;
+        for slot in out.iter_mut() {
+            st = st.wrapping_add(0x9e3779b97f4a7c15);
+            let mut z = st;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+            *slot = ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64;
+        }
+    }
+
+    /// Advance `self.state` by exactly `n` SplitMix64 steps in O(1).
+    pub(crate) fn advance_uniforms(&mut self, n: usize) {
+        self.state = self
+            .state
+            .wrapping_add(0x9e3779b97f4a7c15u64.wrapping_mul(n as u64));
+    }
+
+    /// For `top_p == 1.0`, certify an exact proposal acceptance directly from `d2_gpu_sample_pass1`
+    /// output (`9220 B`) without copying full logits. Returns `Ok(Some(true))` ONLY when `draft_id`
+    /// appears in the GPU top-1024 and `u < p(draft_id) - guard` proves acceptance; otherwise returns
+    /// `Ok(None)` so the caller falls back to full-vocab `verify_exact_proposal_with_draw` with `u`.
+    pub(crate) fn certified_full_accept(
+        &self,
+        data: &[u8],
+        vocab: usize,
+        draft_id: usize,
+        u: f64,
+    ) -> super::Result<Option<bool>> {
+        if self.top_p != 1.0
+            || !(self.temperature > 0.0)
+            || data.len() != 1024 + 8192 + 4
+            || draft_id >= vocab
+        {
+            return Ok(None);
+        }
+        let total = data[..1024]
+            .chunks_exact(8)
+            .map(|b| f64::from_le_bytes(b.try_into().unwrap()))
+            .sum::<f64>();
+        let max = f32::from_le_bytes(data[9216..].try_into()?);
+        if !total.is_finite() || total < 1.0 || !max.is_finite() {
+            return Ok(None);
+        }
+        for entry in data[1024..9216].chunks_exact(8) {
+            let id = u32::from_le_bytes(entry[4..].try_into()?) as usize;
+            if id == draft_id {
+                let value = f32::from_le_bytes(entry[..4].try_into()?);
+                if !value.is_finite() {
+                    return Ok(None);
+                }
+                let weight = ((f64::from(value) - f64::from(max)) / self.temperature).exp();
+                let p_draft = weight / total;
+                let guard = (vocab as f64 + 1.0) * 8.0 * f64::EPSILON;
+                if u < p_draft - guard {
+                    return Ok(Some(true));
+                }
+                return Ok(None);
+            }
+        }
+        Ok(None)
+    }
 
     /// d2_gpu_sample_pass1 returns 128 FP64 masses covering the entire
     /// vocabulary and the best eight (score, id) pairs from each block.
@@ -681,4 +760,63 @@ fn speculative_nucleus_requires_a_proven_cutoff() {
     assert!(Sampler::new(1.,0.5,None).certified_nucleus(&data,vocab).unwrap().is_none());
     let fast = sampler.certified_nucleus(&data,vocab).unwrap().unwrap();
     assert_eq!(fast, sampler.full_distribution(&[0f32,0.,-40.].map(f32::to_le_bytes).concat()).unwrap());
+}
+
+#[cfg(test)]
+#[test]
+fn certified_full_accept_only_accepts_proven_draws() {
+    let vocab = 202_048;
+    let sampler = Sampler::new(0.7, 1.0, Some(1));
+    let mut data = vec![0u8; 9220];
+    // Token 7 has score 0.0 (max), all others have negligible weight -> total = 2.0, p(7) = 0.5.
+    data[..8].copy_from_slice(&2.0f64.to_le_bytes());
+    data[1024..1028].copy_from_slice(&0.0f32.to_le_bytes());
+    data[1028..1032].copy_from_slice(&7u32.to_le_bytes());
+    data[9216..9220].copy_from_slice(&0.0f32.to_le_bytes());
+    assert_eq!(sampler.certified_full_accept(&data, vocab, 7, 0.25).unwrap(), Some(true));
+    // Near boundary or above p(7) must defer to exact CPU full_distribution.
+    assert_eq!(sampler.certified_full_accept(&data, vocab, 7, 0.5).unwrap(), None);
+    assert_eq!(sampler.certified_full_accept(&data, vocab, 7, 0.499999999999).unwrap(), None);
+    // Token not in top-1024 must defer.
+    assert_eq!(sampler.certified_full_accept(&data, vocab, 9999, 0.0).unwrap(), None);
+}
+
+#[cfg(test)]
+#[test]
+fn coupled_batched_sampling_matches_m1_exact() {
+    let rows: [[f32; 5]; 6] = [
+        [2.4, 1.8, 0.5, -0.3, -1.2],
+        [0.9, 2.7, 1.1, 0.2, -0.8],
+        [1.5, 1.4, 2.2, 0.1, -0.5],
+        [-0.2, 0.8, 1.9, 2.6, 0.3],
+        [3.1, 0.4, 0.2, -0.1, -0.9],
+        [0.6, 1.2, 1.8, 1.7, 2.1],
+    ];
+    for &(temp, top_p) in &[(0.7, 0.95), (1.0, 0.95), (1.0, 1.0)] {
+        let mut s_m1 = Sampler::new(temp, top_p, Some(42));
+        let mut s_batch = Sampler::new(temp, top_p, Some(42));
+        let m1_toks: Vec<usize> = rows.iter().map(|r| s_m1.select(r)).collect();
+
+        let mut got = Vec::new();
+        let mut pos = 0usize;
+        while pos < rows.len() {
+            let chunk = (rows.len() - pos).min(4);
+            let mut u_buf = [0.0f64; 4];
+            s_batch.peek_uniforms(&mut u_buf[..chunk]);
+            let mut used = 0usize;
+            for i in 0..chunk {
+                let tok = s_batch.select_with_draw(&rows[pos + i], u_buf[i]);
+                got.push(tok);
+                used += 1;
+                // Simulate deterministic draft mismatch on odd positions.
+                if i + 1 < chunk && tok != (pos + i) % 5 {
+                    break;
+                }
+            }
+            s_batch.advance_uniforms(used);
+            pos += used;
+        }
+        assert_eq!(got, m1_toks, "temp={temp} top_p={top_p}");
+        assert_eq!(s_batch.next_uniform(), s_m1.next_uniform());
+    }
 }

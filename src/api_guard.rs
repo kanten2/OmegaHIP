@@ -45,13 +45,18 @@ impl ApiGuard {
         let Some(expected) = self.api_key.as_deref() else {
             return false;
         };
-        let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) else {
-            return false;
-        };
-        let Some(token) = auth.strip_prefix("Bearer ").or_else(|| auth.strip_prefix("bearer ")) else {
-            return false;
-        };
-        const_time_eq(token.trim().as_bytes(), expected.as_bytes())
+        if let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())
+            && let Some(token) = auth.strip_prefix("Bearer ").or_else(|| auth.strip_prefix("bearer "))
+            && const_time_eq(token.trim().as_bytes(), expected.as_bytes())
+        {
+            return true;
+        }
+        if let Some(key) = headers.get("x-api-key").and_then(|v| v.to_str().ok())
+            && const_time_eq(key.trim().as_bytes(), expected.as_bytes())
+        {
+            return true;
+        }
+        false
     }
 
     fn matched_origin(&self, headers: &HeaderMap, path: &str) -> Option<String> {
@@ -135,7 +140,9 @@ fn apply_cors(headers: &mut HeaderMap, allow_origin: &str) {
     );
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static("Authorization, Content-Type, X-Requested-With"),
+        HeaderValue::from_static(
+            "Authorization, Content-Type, X-Requested-With, x-api-key, anthropic-version, anthropic-beta",
+        ),
     );
     headers.insert(
         HeaderName::from_static("access-control-max-age"),
@@ -193,6 +200,10 @@ mod tests {
         assert!(!g.verify_bearer(&h));
         h.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer secret-123"));
         assert!(g.verify_bearer(&h));
+
+        let mut xk = HeaderMap::new();
+        xk.insert("x-api-key", HeaderValue::from_static("secret-123"));
+        assert!(g.verify_bearer(&xk));
 
         let mut ch = HeaderMap::new();
         ch.insert(header::ORIGIN, HeaderValue::from_static("http://localhost:3000"));

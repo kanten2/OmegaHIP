@@ -49,7 +49,7 @@ pub(super) const BW_SYMBOLS: [&str; 39] = [
     "q4_bw_hc_up_mix_q8_m3",
     "q4_bw_hc_up_mix_q8_m4",
 ];
-pub(super) const BW_MTP_SYMBOLS: [&str; 48] = [
+pub(super) const BW_MTP_SYMBOLS: [&str; 84] = [
     "q4_bw_q8_pair_m2",
     "q4_bw_q8_pair_m3",
     "q4_bw_q8_pair_m4",
@@ -77,6 +77,13 @@ pub(super) const BW_MTP_SYMBOLS: [&str; 48] = [
     "q4_bw_q6_argmax_m8",
     "q4_bw_argmax_batch_pass2",
     "q4_bw_q6_lds_m8",
+    "q4_bw_q6_lds_m3",
+    "q4_bw_q6_lds_m4",
+    "q4_bw_q5k_lds_m3",
+    "q4_bw_q5k_lds_m4",
+    "q4_bw_q5k_lds_m8",
+    "q4_bw_hc_up_mix_q8_wide",
+    "q4_bw_hc_down_wide",
     "q4_bw_hc_head_mix_pack",
     "q4_gdn_state_step_s0",
     "q4_gdn_restore_all",
@@ -98,6 +105,35 @@ pub(super) const BW_MTP_SYMBOLS: [&str; 48] = [
     "q4_bw_moe_down_shared_q4k_m4",
     "q4_bw_moe_down_shared_q4k_m8",
     "q4_merge_add_norm_pack",
+    "q4_gdn_conv_silu_l2_ba_lazy",
+    "q4_gdn_state_step_lazy",
+    "q4_gdn_norm_gate_pack_strided",
+    "q4_gdn_flush_all",
+    "graph_ple_conv_lazy",
+    "q4_ple_flush",
+    "q4_gqa_qknorm_rope_kv_split",
+    "q4_gqa_scores_split",
+    "q4_gqa_probs_split",
+    "q4_gqa_values_split",
+    "q4_qsa_scores_compact_split",
+    "q4_qsa_probs_compact_split",
+    "q4_qsa_values_compact_split",
+    "q4_gqa_qknorm_rope_kv_split_lazy",
+    "q4_gqa_scores_split_lazy",
+    "q4_gqa_probs_split_lazy",
+    "q4_gqa_values_split_lazy",
+    "q4_qsa_scores_compact_split_lazy",
+    "q4_qsa_probs_compact_split_lazy",
+    "q4_qsa_values_compact_split_lazy",
+    "q4_tap_copy",
+    "q4_p26d_load_stage",
+    "q4_p26d_publish_ids",
+    "q4_bw_router_shared_gu_pack_m2",
+    "q4_bw_router_shared_gu_pack_m3",
+    "q4_bw_router_shared_gu_pack_m4",
+    "q4_bw_router_shared_gu_pack_m8",
+    "q4_bw_moe_gu_pack_dedup_iq4xs",
+    "q4_bw_moe_gu_pack_dedup_iq3s",
 ];
 
 // Only verified XTX cards may use Phase 20. A master rollback always wins.
@@ -117,6 +153,135 @@ pub(super) fn phase20_flag(hip: &super::QwenHip, name: &str) -> bool {
     let master = std::env::var("QWEN4_PHASE20").ok();
     let specific = std::env::var(name).ok();
     phase20_flag_from(true, crate::autoconfig::autoconfig_enabled(), master.as_deref(), specific.as_deref())
+}
+
+pub(super) fn phase24_flag_from(
+    xtx: bool,
+    auto: bool,
+    master20: Option<&str>,
+    master24: Option<&str>,
+    specific: Option<&str>,
+) -> bool {
+    if !xtx || matches!(master20, Some("0")) {
+        return false;
+    }
+    phase20_flag_from(xtx, auto, master24, specific)
+}
+
+#[inline]
+pub(super) fn phase24_flag(hip: &super::QwenHip, name: &str) -> bool {
+    if !hip.api.verified_xtx { return false; }
+    let master20 = std::env::var("QWEN4_PHASE20").ok();
+    let master24 = std::env::var("QWEN4_PHASE24").ok();
+    let specific = std::env::var(name).ok();
+    phase24_flag_from(
+        true,
+        crate::autoconfig::autoconfig_enabled(),
+        master20.as_deref(),
+        master24.as_deref(),
+        specific.as_deref(),
+    )
+}
+
+pub(super) fn phase26b_flag_from(
+    xtx: bool,
+    auto: bool,
+    master20: Option<&str>,
+    master24: Option<&str>,
+    master26b: Option<&str>,
+    specific: Option<&str>,
+) -> bool {
+    if !xtx || matches!(master20, Some("0")) || matches!(master24, Some("0")) {
+        return false;
+    }
+    phase20_flag_from(xtx, auto, master26b, specific)
+}
+
+#[inline]
+pub(super) fn phase26b_flag(hip: &super::QwenHip, name: &str) -> bool {
+    if !hip.api.verified_xtx { return false; }
+    let master20 = std::env::var("QWEN4_PHASE20").ok();
+    let master24 = std::env::var("QWEN4_PHASE24").ok();
+    let master26b = std::env::var("QWEN4_PHASE26B").ok();
+    let specific = std::env::var(name).ok();
+    phase26b_flag_from(
+        true,
+        crate::autoconfig::autoconfig_enabled(),
+        master20.as_deref(),
+        master24.as_deref(),
+        master26b.as_deref(),
+        specific.as_deref(),
+    )
+}
+
+pub(super) fn phase26d_flag_from(
+    xtx: bool,
+    auto: bool,
+    master20: Option<&str>,
+    master24: Option<&str>,
+    master26b: Option<&str>,
+    master26d: Option<&str>,
+    specific: Option<&str>,
+) -> bool {
+    if !xtx
+        || matches!(master20, Some("0"))
+        || matches!(master24, Some("0"))
+        || matches!(master26b, Some("0"))
+    {
+        return false;
+    }
+    phase20_flag_from(xtx, auto, master26d, specific)
+}
+
+#[inline]
+pub(super) fn phase26d_flag(hip: &super::QwenHip, name: &str) -> bool {
+    if !hip.api.verified_xtx { return false; }
+    let master20 = std::env::var("QWEN4_PHASE20").ok();
+    let master24 = std::env::var("QWEN4_PHASE24").ok();
+    let master26b = std::env::var("QWEN4_PHASE26B").ok();
+    let master26d = std::env::var("QWEN4_PHASE26D").ok();
+    let specific = std::env::var(name).ok();
+    phase26d_flag_from(
+        true,
+        crate::autoconfig::autoconfig_enabled(),
+        master20.as_deref(),
+        master24.as_deref(),
+        master26b.as_deref(),
+        master26d.as_deref(),
+        specific.as_deref(),
+    )
+}
+
+pub(super) fn phase30_flag_from(
+    xtx: bool,
+    _auto: bool,
+    master20: Option<&str>,
+    master30: Option<&str>,
+    specific: Option<&str>,
+) -> bool {
+    // Opt-in only: Phase 20-D + Phase 26-D HIP Graphs already saturate launch overhead (+0.03% net on 7-task ABBA).
+    if !xtx || matches!(master20, Some("0")) || matches!(master30, Some("0")) {
+        return false;
+    }
+    match specific {
+        Some(value) => value == "1",
+        None => master30 == Some("1"),
+    }
+}
+
+#[inline]
+pub(super) fn phase30_flag(hip: &super::QwenHip, name: &str) -> bool {
+    if !hip.api.verified_xtx { return false; }
+    let master20 = std::env::var("QWEN4_PHASE20").ok();
+    let master30 = std::env::var("QWEN4_PHASE30").ok();
+    let specific = std::env::var(name).ok();
+    phase30_flag_from(
+        true,
+        crate::autoconfig::autoconfig_enabled(),
+        master20.as_deref(),
+        master30.as_deref(),
+        specific.as_deref(),
+    )
 }
 
 pub(super) fn bw_mask(eligible: bool, setting: Option<&str>) -> Result<u8> {
@@ -307,7 +472,9 @@ impl Qwen4Config {
         }
         let ple_bench = !server && std::env::var("QWEN4_PLE_BENCH").as_deref() == Ok("1");
         let prefix_cache = (server && std::env::var("QWEN4_PREFIX_CACHE").as_deref() != Ok("0"))
-            || (!server && std::env::var("QWEN4_EXTEND").as_deref() == Ok("1"));
+            || (!server
+                && (std::env::var("QWEN4_EXTEND").as_deref() == Ok("1")
+                    || std::env::var("QWEN4_PREFIX_CACHE").as_deref() == Ok("1")));
 
         Ok(Self {
             xtx,
