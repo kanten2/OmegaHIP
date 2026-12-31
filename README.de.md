@@ -67,12 +67,7 @@ Bisher nur auf einer RX 7900 XTX getestet. FP16 WMMA kann die Texterkennung und 
 Vollständige Anleitung · [English](README.md) · [日本語](README.ja.md)
 
 <!-- github-banner -->
-<details>
-<summary>Eigene HIP-Kernel und Prüfung von 120.931.840 FP32-Logits ohne Bitabweichung</summary>
-
 ![Eigene HIP-Kernel und Prüfung von 120.931.840 FP32-Logits ohne Bitabweichung](https://github.com/kanten2/OmegaHIP/raw/79a32553a127d8413480d002c3351b244be069c7/docs/images/v018-promo-03-engine-de.png)
-
-</details>
 <!-- /github-banner -->
 
 ## Versionsverlauf

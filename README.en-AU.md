@@ -69,12 +69,7 @@ Hardware testing covers the RX 7900 XTX only. FP16 WMMA image processing can cha
 Full guide · [English](README.md) · [日本語](README.ja.md)
 
 <!-- github-banner -->
-<details>
-<summary>Custom HIP kernels and bit-for-bit verification of 120,931,840 FP32 logits on Qwen4</summary>
-
 ![Custom HIP kernels and bit-for-bit verification of 120,931,840 FP32 logits on Qwen4](https://github.com/kanten2/OmegaHIP/raw/79a32553a127d8413480d002c3351b244be069c7/docs/images/v018-promo-03-engine-en-AU.png)
-
-</details>
 <!-- /github-banner -->
 
 ## Release history

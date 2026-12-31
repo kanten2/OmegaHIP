@@ -67,12 +67,7 @@ RAM 예산이 허용되면 Qwen4와 Muse는 여러 요청의 공통 앞부분에
 전체 가이드 · [English](README.md) · [日本語](README.ja.md)
 
 <!-- github-banner -->
-<details>
-<summary>자체 HIP 커널과 FP32 로짓 120,931,840개 비트 일치 검증</summary>
-
 ![자체 HIP 커널과 FP32 로짓 120,931,840개 비트 일치 검증](https://github.com/kanten2/OmegaHIP/raw/79a32553a127d8413480d002c3351b244be069c7/docs/images/v018-promo-03-engine-ko.png)
-
-</details>
 <!-- /github-banner -->
 
 ## 버전별 변경 사항

@@ -67,12 +67,7 @@ E7 測試版執行兩次的平均輸入速度，單位為 token/s。每次輸入
 完整指南 · [English](README.md) · [日本語](README.ja.md)
 
 <!-- github-banner -->
-<details>
-<summary>自行開發的 HIP 核心與 120,931,840 個 FP32 logits 的位元一致性驗證</summary>
-
 ![自行開發的 HIP 核心與 120,931,840 個 FP32 logits 的位元一致性驗證](https://github.com/kanten2/OmegaHIP/raw/79a32553a127d8413480d002c3351b244be069c7/docs/images/v018-promo-03-engine-zh-Hant.png)
-
-</details>
 <!-- /github-banner -->
 
 ## 版本歷程

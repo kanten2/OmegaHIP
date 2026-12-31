@@ -67,12 +67,7 @@ Les essais matériels ont porté uniquement sur la RX 7900 XTX. Le traitement de
 Guide complet · [English](README.md) · [日本語](README.ja.md)
 
 <!-- github-banner -->
-<details>
-<summary>Noyaux HIP internes et comparaison de 120 931 840 logits FP32 sans écart binaire</summary>
-
 ![Noyaux HIP internes et comparaison de 120 931 840 logits FP32 sans écart binaire](https://github.com/kanten2/OmegaHIP/raw/79a32553a127d8413480d002c3351b244be069c7/docs/images/v018-promo-03-engine-fr.png)
-
-</details>
 <!-- /github-banner -->
 
 ## Historique des versions

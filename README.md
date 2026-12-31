@@ -133,12 +133,7 @@ Each destination was loaded once from each of the other ten configurations. Line
 </details>
 
 <!-- github-banner -->
-<details>
-<summary>Custom HIP kernels and 120,931,840 bit-identical FP32 logits in the Qwen4 verification run</summary>
-
 ![Custom HIP kernels and 120,931,840 bit-identical FP32 logits in the Qwen4 verification run](https://github.com/kanten2/OmegaHIP/raw/79a32553a127d8413480d002c3351b244be069c7/docs/images/v018-promo-03-engine-en.png)
-
-</details>
 <!-- /github-banner -->
 
 ## Release history

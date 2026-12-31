@@ -133,12 +133,7 @@ Qwen4 の標準モードでは、RX 7900 XTX で丸め順が変わりました�
 </details>
 
 <!-- github-banner -->
-<details>
-<summary>独自 HIP カーネルと Qwen4 の全語彙 FP32 検証。120,931,840 個の値がビット単位で一致。</summary>
-
 ![独自 HIP カーネルと Qwen4 の全語彙 FP32 検証。120,931,840 個の値がビット単位で一致。](https://github.com/kanten2/OmegaHIP/raw/79a32553a127d8413480d002c3351b244be069c7/docs/images/v018-promo-03-engine-ja.png)
-
-</details>
 <!-- /github-banner -->
 
 ## バージョン別の歩み

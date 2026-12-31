@@ -67,12 +67,7 @@ Solo se ha probado en una RX 7900 XTX física. El procesamiento de imágenes con
 Guía completa · [English](README.md) · [日本語](README.ja.md)
 
 <!-- github-banner -->
-<details>
-<summary>Kernels HIP propios y 120 931 840 logits FP32 sin diferencias de bits</summary>
-
 ![Kernels HIP propios y 120 931 840 logits FP32 sin diferencias de bits](https://github.com/kanten2/OmegaHIP/raw/79a32553a127d8413480d002c3351b244be069c7/docs/images/v018-promo-03-engine-es.png)
-
-</details>
 <!-- /github-banner -->
 
 ## Historial de versiones
