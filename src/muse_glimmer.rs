@@ -291,6 +291,14 @@ struct Layer {
     ffn_gate: Ptr,
     ffn_up: Ptr,
     ffn_down: Ptr,
+    q_fmt: i32,
+    k_fmt: i32,
+    v_fmt: i32,
+    gate_fmt: i32,
+    out_fmt: i32,
+    ffn_gate_fmt: i32,
+    ffn_up_fmt: i32,
+    ffn_down_fmt: i32,
     k_cache: DeviceBuffer,
     v_cache: DeviceBuffer,
 }
@@ -437,8 +445,11 @@ pub(crate) struct MuseEngine {
     pub(super) funcs: BTreeMap<&'static str, Ptr>,
     _weights: DeviceBuffer,
     pub(super) tok_embd: Ptr,
+    tok_embd_fmt: i32,
     output_norm: Ptr,
     pub(super) output: Ptr,
+    output_fmt: i32,
+    has_compat: bool,
     layers: Vec<Layer>,
     pub(super) scratch: Scratch,
     swa_slots: usize,
@@ -532,18 +543,31 @@ impl MuseEngine {
                 .into());
             }
             let rel = usize::try_from(t.offset - base_off)?;
-            if expect_fmt == 12 && rel % 16 != 0 {
-                return Err(format!("Q4_K tensor {name} not 16-byte aligned (offset {rel})").into());
-            }
             Ok(weights.offset(rel))
+        };
+        let mut any_compat = false;
+        let mut ptr_any = |name: &str, expect_dims: &[usize]| -> Result<(Ptr, i32)> {
+            let t = m.info(name)?;
+            if !crate::compat::MUSE_WEIGHT_TYPES.contains(&t.format) || t.dims != expect_dims {
+                return Err(format!(
+                    "unexpected tensor {name}: fmt={} dims={:?} (expected dims={expect_dims:?})",
+                    t.format, t.dims
+                )
+                .into());
+            }
+            let rel = usize::try_from(t.offset - base_off)?;
+            if t.format != 12 {
+                any_compat = true;
+            }
+            Ok((weights.offset(rel), t.format as i32))
         };
 
         let d = dims.d;
         let q_dim = dims.heads * dims.head_dim;
         let kv_dim = dims.kv * dims.head_dim;
-        let tok_embd = ptr_of("token_embd.weight", 12, &[d, dims.vocab])?;
+        let (tok_embd, tok_embd_fmt) = ptr_any("token_embd.weight", &[d, dims.vocab])?;
         let output_norm = ptr_of("output_norm.weight", 0, &[d])?;
-        let output = ptr_of("output.weight", 12, &[d, dims.vocab])?;
+        let (output, output_fmt) = ptr_any("output.weight", &[d, dims.vocab])?;
 
         let is_gfx1100 = caps.gcn_arch_name.starts_with("gfx1100");
         let wmma_prefill_env = is_gfx1100 && matches!(std::env::var("MUSE_WMMA").as_deref(), Ok("1") | Ok("all") | Ok("prefill"));
@@ -564,25 +588,46 @@ impl MuseEngine {
             let kv_bytes = slots * kv_dim * 2; // FP16
             let k_cache = hip.alloc(kv_bytes)?;
             let v_cache = hip.alloc(kv_bytes)?;
+            let (attn_q, q_fmt) = ptr_any(&format!("blk.{i}.attn_q.weight"), &[d, q_dim])?;
+            let (attn_k, k_fmt) = ptr_any(&format!("blk.{i}.attn_k.weight"), &[d, kv_dim])?;
+            let (attn_v, v_fmt) = ptr_any(&format!("blk.{i}.attn_v.weight"), &[d, kv_dim])?;
+            let (attn_gate, gate_fmt) = ptr_any(&format!("blk.{i}.attn_gate.weight"), &[d, q_dim])?;
+            let (attn_out, out_fmt) = ptr_any(&format!("blk.{i}.attn_output.weight"), &[q_dim, d])?;
+            let (ffn_gate, ffn_gate_fmt) = ptr_any(&format!("blk.{i}.ffn_gate.weight"), &[d, dims.ff])?;
+            let (ffn_up, ffn_up_fmt) = ptr_any(&format!("blk.{i}.ffn_up.weight"), &[d, dims.ff])?;
+            let (ffn_down, ffn_down_fmt) = ptr_any(&format!("blk.{i}.ffn_down.weight"), &[dims.ff, d])?;
             layers.push(Layer {
                 is_swa,
                 attn_norm: ptr_of(&format!("blk.{i}.attn_norm.weight"), 0, &[d])?,
                 attn_post_norm: ptr_of(&format!("blk.{i}.post_attention_norm.weight"), 0, &[d])?,
-                attn_q: ptr_of(&format!("blk.{i}.attn_q.weight"), 12, &[d, q_dim])?,
-                attn_k: ptr_of(&format!("blk.{i}.attn_k.weight"), 12, &[d, kv_dim])?,
-                attn_v: ptr_of(&format!("blk.{i}.attn_v.weight"), 12, &[d, kv_dim])?,
-                attn_gate: ptr_of(&format!("blk.{i}.attn_gate.weight"), 12, &[d, q_dim])?,
-                attn_out: ptr_of(&format!("blk.{i}.attn_output.weight"), 12, &[q_dim, d])?,
+                attn_q,
+                attn_k,
+                attn_v,
+                attn_gate,
+                attn_out,
                 attn_q_norm: ptr_of(&format!("blk.{i}.attn_q_norm.weight"), 0, &[dims.head_dim])?,
                 attn_k_norm: ptr_of(&format!("blk.{i}.attn_k_norm.weight"), 0, &[dims.head_dim])?,
                 ffn_norm: ptr_of(&format!("blk.{i}.ffn_norm.weight"), 0, &[d])?,
                 ffn_post_norm: ptr_of(&format!("blk.{i}.post_ffw_norm.weight"), 0, &[d])?,
-                ffn_gate: ptr_of(&format!("blk.{i}.ffn_gate.weight"), 12, &[d, dims.ff])?,
-                ffn_up: ptr_of(&format!("blk.{i}.ffn_up.weight"), 12, &[d, dims.ff])?,
-                ffn_down: ptr_of(&format!("blk.{i}.ffn_down.weight"), 12, &[dims.ff, d])?,
+                ffn_gate,
+                ffn_up,
+                ffn_down,
+                q_fmt,
+                k_fmt,
+                v_fmt,
+                gate_fmt,
+                out_fmt,
+                ffn_gate_fmt,
+                ffn_up_fmt,
+                ffn_down_fmt,
                 k_cache,
                 v_cache,
             });
+        }
+        let has_compat = any_compat || std::env::var("MUSE_FORCE_COMPAT").as_deref() == Ok("1");
+        if has_compat {
+            eprintln!("MUSE compat mode active (generic quant fallback via compat-quant)");
+            let _ = hip.compat_kernels()?;
         }
 
         let image = crate::hip_core::hip_images!("muse-glimmer");
@@ -682,7 +727,12 @@ impl MuseEngine {
             funcs.insert(name, module.func(&CString::new(name)?)?);
         }
 
-        let (wmma_prefill, wmma_verify) = if !is_gfx1100 {
+        if has_compat {
+            let vm = hip.vision_module()?;
+            funcs.insert("vit_rmsnorm_unweighted_f32", vm.func(c"vit_rmsnorm_unweighted_f32")?);
+        }
+
+        let (wmma_prefill, wmma_verify) = if !is_gfx1100 || has_compat {
             (false, false)
         } else {
             match std::env::var("MUSE_WMMA").as_deref() {
@@ -692,7 +742,7 @@ impl MuseEngine {
                 _ => (false, false),
             }
         };
-        let i8_wmma = is_gfx1100 && std::env::var("MUSE_I8_WMMA").as_deref() != Ok("0");
+        let i8_wmma = !has_compat && is_gfx1100 && std::env::var("MUSE_I8_WMMA").as_deref() != Ok("0");
         let exact_fp32_gqa = std::env::var("MUSE_EXACT_FP32_GQA").as_deref() == Ok("1");
         let want_p27_fa_wmma = is_gfx1100
             && dims.heads == dims.kv * 16
@@ -758,10 +808,14 @@ impl MuseEngine {
             None
         };
 
-        let decode_fast = match std::env::var("MUSE_DECODE_FAST").as_deref() {
-            Ok("0") => false,
-            Ok("1") => true,
-            _ => is_gfx1100,
+        let decode_fast = if has_compat {
+            false
+        } else {
+            match std::env::var("MUSE_DECODE_FAST").as_deref() {
+                Ok("0") => false,
+                Ok("1") => true,
+                _ => is_gfx1100,
+            }
         };
         let repack_q4k = is_gfx1100
             && !wmma_verify
@@ -817,7 +871,7 @@ impl MuseEngine {
             None
         };
 
-        let dflash_enabled = std::env::var("MUSE_DFLASH").as_deref() != Ok("0");
+        let dflash_enabled = !has_compat && std::env::var("MUSE_DFLASH").as_deref() != Ok("0");
         let draft = match (draft_path, dflash_enabled) {
             (Some(dp), true) => Some(dflash::MuseDraft::load(&hip, &m, dp, prefill_chunk)?),
             _ => None,
@@ -976,10 +1030,14 @@ impl MuseEngine {
             && std::env::var("MUSE_PROPOSE_GRAPH").as_deref() != Ok("0");
         let gpu_sample_enabled = std::env::var("MUSE_GPU_SAMPLE").as_deref() != Ok("0");
         let coupled_sample_enabled = std::env::var("MUSE_COUPLED_SAMPLE").as_deref() != Ok("0");
-        let prefill_batch = match std::env::var("MUSE_PREFILL_BATCH").as_deref() {
-            Ok("0") => false,
-            Ok("1") => true,
-            _ => true,
+        let prefill_batch = if has_compat {
+            false
+        } else {
+            match std::env::var("MUSE_PREFILL_BATCH").as_deref() {
+                Ok("0") => false,
+                Ok("1") => true,
+                _ => true,
+            }
         };
         let phase26c_i8_large = is_gfx1100
             && i8_wmma
@@ -1051,8 +1109,11 @@ impl MuseEngine {
             funcs,
             _weights: weights,
             tok_embd,
+            tok_embd_fmt,
             output_norm,
             output,
+            output_fmt,
+            has_compat,
             layers,
             scratch,
             swa_slots,
@@ -1397,9 +1458,52 @@ impl MuseEngine {
         let s = &self.scratch;
 
         // Embedding + unweighted RMSNorm
-        launch!(self.hip, self.funcs, "mg_embed_q4k_norm", (1, 1, 1), 256;
-            self.tok_embd, s.residual.ptr(), token as i32, d, self.dims.eps);
+        if self.has_compat || self.tok_embd_fmt != 12 {
+            let ck = self.hip.compat_kernels()?;
+            let mut slots = [
+                self.tok_embd as u64,
+                self.tok_embd_fmt as u64,
+                token as u64,
+                s.residual.ptr() as u64,
+                d as u64,
+                self.dims.vocab as u64,
+                1u64,
+            ];
+            let mut args = slots.each_mut().map(|v| std::ptr::addr_of_mut!(*v).cast::<c_void>());
+            unsafe {
+                self.hip.launch(ck.embed_one, ((d / 32) as u32, 1, 1), (32, 1, 1), 0, self.hip.stream, &mut args)?;
+            }
+            launch!(self.hip, self.funcs, "vit_rmsnorm_unweighted_f32", (1, 1, 1), 256;
+                s.residual.ptr(), d, self.dims.eps);
+        } else {
+            launch!(self.hip, self.funcs, "mg_embed_q4k_norm", (1, 1, 1), 256;
+                self.tok_embd, s.residual.ptr(), token as i32, d, self.dims.eps);
+        }
         self.forward_token_body(pos, compute_logits)
+    }
+
+    fn proj_scalar(&self, w: Ptr, fmt: i32, x_q8: Ptr, out: Ptr, k: i32, n: i32) -> Result<()> {
+        if !self.has_compat && fmt == 12 {
+            launch!(self.hip, self.funcs, "mg_q4k_gemv", (((n as u32) + 3) / 4, 1, 1), 128;
+                w, x_q8, out, k, n);
+        } else {
+            let ck = self.hip.compat_kernels()?;
+            let mut slots = [
+                w as u64,
+                fmt as u64,
+                x_q8 as u64,
+                out as u64,
+                k as u64,
+                n as u64,
+                0u64,
+                0u64,
+            ];
+            let mut args = slots.each_mut().map(|v| std::ptr::addr_of_mut!(*v).cast::<c_void>());
+            unsafe {
+                self.hip.launch(ck.proj_any, (((n as u32) + 3) / 4, 1, 1), (128, 1, 1), 0, self.hip.stream, &mut args)?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn forward_token_embed(&self, emb_f32: &[f32], pos: usize, compute_logits: bool) -> Result<()> {
@@ -1501,14 +1605,10 @@ impl MuseEngine {
                         d, q_dim, kv_dim);
                 }
             } else {
-                launch!(self.hip, self.funcs, "mg_q4k_gemv", (((q_dim as u32) + 3) / 4, 1, 1), 128;
-                    layer.attn_q, s.packed.ptr(), s.q.ptr(), d, q_dim);
-                launch!(self.hip, self.funcs, "mg_q4k_gemv", (((kv_dim as u32) + 3) / 4, 1, 1), 128;
-                    layer.attn_k, s.packed.ptr(), s.k.ptr(), d, kv_dim);
-                launch!(self.hip, self.funcs, "mg_q4k_gemv", (((kv_dim as u32) + 3) / 4, 1, 1), 128;
-                    layer.attn_v, s.packed.ptr(), s.v.ptr(), d, kv_dim);
-                launch!(self.hip, self.funcs, "mg_q4k_gemv", (((q_dim as u32) + 3) / 4, 1, 1), 128;
-                    layer.attn_gate, s.packed.ptr(), s.gate.ptr(), d, q_dim);
+                self.proj_scalar(layer.attn_q, layer.q_fmt, s.packed.ptr(), s.q.ptr(), d, q_dim)?;
+                self.proj_scalar(layer.attn_k, layer.k_fmt, s.packed.ptr(), s.k.ptr(), d, kv_dim)?;
+                self.proj_scalar(layer.attn_v, layer.v_fmt, s.packed.ptr(), s.v.ptr(), d, kv_dim)?;
+                self.proj_scalar(layer.attn_gate, layer.gate_fmt, s.packed.ptr(), s.gate.ptr(), d, q_dim)?;
             }
 
             // QK-Norm + NORM RoPE (SWA only) + FP16 KV store
@@ -1606,20 +1706,16 @@ impl MuseEngine {
                         s.branch.ptr(), layer.ffn_post_norm, s.residual.ptr(), d);
                 }
             } else {
-                launch!(self.hip, self.funcs, "mg_q4k_gemv", (((d as u32) + 3) / 4, 1, 1), 128;
-                    layer.attn_out, s.packed.ptr(), s.branch.ptr(), q_dim, d);
+                self.proj_scalar(layer.attn_out, layer.out_fmt, s.packed.ptr(), s.branch.ptr(), q_dim, d)?;
                 launch!(self.hip, self.funcs, "mg_post_norm_add", (1, 1, 1), 256;
                     s.branch.ptr(), layer.attn_post_norm, s.residual.ptr(), d);
                 launch!(self.hip, self.funcs, "mg_rms_norm_pack", (1, 1, 1), 256;
                     s.residual.ptr(), layer.ffn_norm, s.packed.ptr(), d, self.dims.eps);
-                launch!(self.hip, self.funcs, "mg_q4k_gemv", (((ff as u32) + 3) / 4, 1, 1), 128;
-                    layer.ffn_gate, s.packed.ptr(), s.ffn_gate.ptr(), d, ff);
-                launch!(self.hip, self.funcs, "mg_q4k_gemv", (((ff as u32) + 3) / 4, 1, 1), 128;
-                    layer.ffn_up, s.packed.ptr(), s.ffn_up.ptr(), d, ff);
+                self.proj_scalar(layer.ffn_gate, layer.ffn_gate_fmt, s.packed.ptr(), s.ffn_gate.ptr(), d, ff)?;
+                self.proj_scalar(layer.ffn_up, layer.ffn_up_fmt, s.packed.ptr(), s.ffn_up.ptr(), d, ff)?;
                 launch!(self.hip, self.funcs, "mg_swiglu_pack", ((ff as u32) / 256, 1, 1), 256;
                     s.ffn_gate.ptr(), s.ffn_up.ptr(), s.packed.ptr(), ff);
-                launch!(self.hip, self.funcs, "mg_q4k_gemv", (((d as u32) + 3) / 4, 1, 1), 128;
-                    layer.ffn_down, s.packed.ptr(), s.branch.ptr(), ff, d);
+                self.proj_scalar(layer.ffn_down, layer.ffn_down_fmt, s.packed.ptr(), s.branch.ptr(), ff, d)?;
                 launch!(self.hip, self.funcs, "mg_post_norm_add", (1, 1, 1), 256;
                     s.branch.ptr(), layer.ffn_post_norm, s.residual.ptr(), d);
             }
@@ -1642,8 +1738,7 @@ impl MuseEngine {
             } else {
                 launch!(self.hip, self.funcs, "mg_rms_norm_pack", (1, 1, 1), 256;
                     s.residual.ptr(), self.output_norm, s.packed.ptr(), d, self.dims.eps);
-                launch!(self.hip, self.funcs, "mg_q4k_gemv", (((vocab as u32) + 3) / 4, 1, 1), 128;
-                    self.output, s.packed.ptr(), s.logits.ptr(), d, vocab);
+                self.proj_scalar(self.output, self.output_fmt, s.packed.ptr(), s.logits.ptr(), d, vocab)?;
             }
             launch!(self.hip, self.funcs, "mg_logit_scale_softcap", (((vocab as u32) + 255) / 256, 1, 1), 256;
                 s.logits.ptr(), vocab, self.dims.logit_scale, self.dims.softcap);

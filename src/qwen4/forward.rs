@@ -41,9 +41,9 @@ impl Trunk<'_> {
     fn matrix(&self,name:&str,k:usize,n:usize,experts:usize)->Result<Matrix> {
         let shape=[k,n,experts];
         let (w,fmt)=if experts==1 {
-            self.get(name,&shape[..2],&[8,12,13,14])?
+            self.get(name,&shape[..2],crate::compat::QWEN4_DENSE_TYPES)?
         } else {
-            self.get(name,&shape,&[12,13,14,18,21,23])?
+            self.get(name,&shape,crate::compat::QWEN4_EXPS_GATE_UP_TYPES)?
         };
         let stride=i32::try_from(self.model.info(name)?.byte_len()?/experts)?;
         Ok(Matrix{w,fmt,k,n,experts,stride})
@@ -118,7 +118,7 @@ enum Mixer {
     Delta {qz:Matrix,ba:Matrix,conv:Ptr,bias:Ptr,a:Ptr,norm:Ptr,out:Matrix,history:DeviceBuffer,state:DeviceBuffer},
     Attn {index:Option<Indexer>,q:Matrix,k:Matrix,v:Matrix,qn:Ptr,kn:Ptr,out:Matrix,kc:DeviceBuffer,vc:DeviceBuffer},
 }
-struct PleLayer { key:Ptr,value:Ptr,nk:Ptr,nq:Ptr,nc:Ptr,conv:Ptr,history:DeviceBuffer,layer:usize }
+struct PleLayer { key:Ptr,value:Ptr,nk:Ptr,nq:Ptr,nc:Ptr,conv:Ptr,_conv_buf:Option<DeviceBuffer>,history:DeviceBuffer,layer:usize }
 struct Dims {
     d:usize,h:usize,r:usize,hidden:usize,ff:usize,ne:usize,top:usize,
     kh:usize,vh:usize,vd:usize,conv:usize,heads:usize,kv:usize,hd:usize,
@@ -201,7 +201,6 @@ fn layer(t:&Trunk,hip:&QwenHip,x:&Dims,i:usize)->Result<Layer>{
     };
     let exp=|s:&str,k,n|t.matrix(&p(s),k,n,x.ne);
     let down=exp("ffn_down_exps.weight",x.ff,d)?;
-    if down.fmt==18{return Err("IQ3_XXS routed Down unavailable".into())}
     Ok(Layer{mix,attn:hc("attn")?,ffn:hc("ffn")?,
         router:t.get(&p("ffn_gate_inp.weight"),&[d,x.ne],&[0])?.0,
         shared_router:norm("ffn_gate_inp_shexp.weight",d)?,
@@ -663,6 +662,13 @@ impl Ops<'_>{
     Ok(())
  }
  fn dense(&self,w:Matrix,input:Ptr,out:Ptr)->Result<()>{
+    if !matches!(w.fmt, 8 | 12 | 13 | 14) {
+        let ck = self.hip.compat_kernels()?;
+        let mut slots = [w.w as u64, w.fmt as u64, input as u64, out as u64, w.k as u64, w.n as u64, 0u64, 0u64];
+        let mut args = slots.each_mut().map(|s| std::ptr::addr_of_mut!(*s).cast::<c_void>());
+        unsafe { self.hip.launch(ck.proj_any, (grid(w.n, 4).0, 1, 1), (128, 1, 1), 0, self.hip.stream, &mut args)?; }
+        return Ok(());
+    }
     if w.fmt==13 && self.funcs.contains_key("q4_b32_q5k_wave1") {
         go!(self,"q4_b32_q5k_wave1",(grid(w.n,4).0,1,1),128,0;w.w,input,out,w.k,w.n);
     }else if w.fmt==12 && self.funcs.contains_key("q4_b32_q4k_wave1") {
@@ -778,6 +784,13 @@ impl Ops<'_>{
  fn routed(&self,w:Matrix,ids:Ptr,down:bool,out:Ptr)->Result<()>{
     let top=self.x.top;
     let gx=grid(w.n,4).0;
+    if (down && w.fmt==18) || !matches!(w.fmt, 12 | 13 | 14 | 18 | 21 | 23) {
+        let ck = self.hip.compat_kernels()?;
+        let mut slots = [w.w as u64, w.fmt as u64, self.packed as u64, out as u64, w.k as u64, w.n as u64, ids as u64, u64::from(down), w.stride as u64];
+        let mut args = slots.each_mut().map(|s| std::ptr::addr_of_mut!(*s).cast::<c_void>());
+        unsafe { self.hip.launch(ck.moe_any, (gx, 1, top as u32), (128, 1, 1), 0, self.hip.stream, &mut args)?; }
+        return Ok(());
+    }
     if down && w.fmt==12 && self.funcs.contains_key("q4_b32_moe_down_q4k") {
         go!(self,"q4_b32_moe_down_q4k",(grid(w.n,16).0,1,top as u32),128,0;
             w.w,self.packed,out,w.k,w.n,ids,w.stride,top);
@@ -839,6 +852,17 @@ impl Ops<'_>{
     dump!("ple_embd",features,d);
     if let Some(emb)=s.embed_override {
         go!(self,"hc_embed_f32",(grid(d,256).0,x.h as u32,1),256,0;emb,state,d);
+    }else if !matches!(s.embed_fmt, 13 | 20) {
+        let ck = hip.compat_kernels()?;
+        if let Some(p)=step {
+            let mut slots = [s.embed as u64, s.embed_fmt as u64, p.wrapping_byte_add(decode_graph::TOK_OFFSET) as u64, state as u64, d as u64, s.vocab as u64, x.h as u64];
+            let mut args = slots.each_mut().map(|v| std::ptr::addr_of_mut!(*v).cast::<c_void>());
+            unsafe { hip.launch(ck.embed_any, ((d / 32) as u32, 1, x.h as u32), (32, 1, 1), 0, hip.stream, &mut args)?; }
+        } else {
+            let mut slots = [s.embed as u64, s.embed_fmt as u64, s.id as u64, state as u64, d as u64, s.vocab as u64, x.h as u64];
+            let mut args = slots.each_mut().map(|v| std::ptr::addr_of_mut!(*v).cast::<c_void>());
+            unsafe { hip.launch(ck.embed_one, ((d / 32) as u32, 1, x.h as u32), (32, 1, 1), 0, hip.stream, &mut args)?; }
+        }
     }else if let Some(p)=step{
         go!(self,if s.embed_fmt==13{"batch_embed_q5k"}else{"batch_embed"},(grid(d,256).0,x.h as u32,1),256,0;s.embed,state,p.wrapping_byte_add(decode_graph::TOK_OFFSET),d);
     }else{
@@ -1243,14 +1267,67 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
     let layers=(0..x.layers).map(|i|layer(&trunk,&hip,&x,i)).collect::<Result<Vec<_>>>()?;
     let d=x.d;
     let h=x.hidden;
-    let (embed,embed_fmt)=trunk.get("token_embd.weight",&[d,vocab],&[13,20])?;
+    let (embed,embed_fmt)=trunk.get("token_embd.weight",&[d,vocab],crate::compat::QWEN4_EMBED_TYPES)?;
     let output=trunk.matrix("output.weight",d,vocab,1)?;
     let head=Hc{norm:trunk.norm("output_hc_norm.weight",h)?,down:trunk.matrix("output_hc_down.weight",h,x.r,1)?,up:trunk.matrix("output_hc_up.weight",x.r,h,1)?};
+    let has_compat = !matches!(embed_fmt, 13 | 20)
+        || !matches!(output.fmt, 8 | 12 | 13 | 14)
+        || !matches!(head.down.fmt, 8 | 12 | 13 | 14)
+        || !matches!(head.up.fmt, 8 | 12 | 13 | 14)
+        || layers.iter().any(|l| {
+            let hc_bad = [&l.attn, &l.ffn].iter().any(|a| !matches!(a.down.fmt, 8 | 12 | 13 | 14) || !matches!(a.up.fmt, 8 | 12 | 13 | 14));
+            let mix_bad = match &l.mix {
+                Mixer::Delta { qz, ba, out, .. } => !matches!(qz.fmt, 8 | 12 | 13 | 14) || !matches!(ba.fmt, 8 | 12 | 13 | 14) || !matches!(out.fmt, 8 | 12 | 13 | 14),
+                Mixer::Attn { q, k, v, out, .. } => !matches!(q.fmt, 8 | 12 | 13 | 14) || !matches!(k.fmt, 8 | 12 | 13 | 14) || !matches!(v.fmt, 8 | 12 | 13 | 14) || !matches!(out.fmt, 8 | 12 | 13 | 14),
+            };
+            let moe_bad = !matches!(l.gate.fmt, 12 | 13 | 14 | 18 | 21 | 23)
+                || !matches!(l.up.fmt, 12 | 13 | 14 | 18 | 21 | 23)
+                || !matches!(l.down.fmt, 12 | 13 | 14 | 21 | 23)
+                || !matches!(l.sg.fmt, 8 | 12 | 13 | 14)
+                || !matches!(l.su.fmt, 8 | 12 | 13 | 14)
+                || !matches!(l.sd.fmt, 8 | 12 | 13 | 14);
+            hc_bad || mix_bad || moe_bad
+        });
+    if has_compat {
+        eprintln!("QWEN4 compat mode active (generic quant fallback via compat-quant)");
+    }
+    let (ple_conv_ptr, ple_conv_buf) = {
+        let (ptr, fmt) = trunk.get("blk.1.ple_conv1d.weight", &[x.kern, h], &[1, 30])?;
+        if fmt == 30 {
+            let raw = m.rows("blk.1.ple_conv1d.weight", 0, h)?;
+            let mut f16_bytes = Vec::with_capacity(raw.len());
+            for chunk in raw.chunks_exact(2) {
+                let bf = u16::from_le_bytes([chunk[0], chunk[1]]);
+                let f = f32::from_bits((bf as u32) << 16);
+                let bits = f.to_bits();
+                let sign = ((bits >> 16) & 0x8000) as u16;
+                let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
+                let frac = bits & 0x7FFFFF;
+                let h16 = if exp <= 0 {
+                    if exp < -10 { sign } else {
+                        let m = (frac | 0x800000) >> (14 - exp);
+                        sign | ((m + ((m >> 1) & 1)) >> 1) as u16
+                    }
+                } else if exp >= 31 {
+                    sign | 0x7C00
+                } else {
+                    let round = frac + 0x0FFF + ((frac >> 13) & 1);
+                    sign | (((exp as u32) << 10) + (round >> 13)) as u16
+                };
+                f16_bytes.extend_from_slice(&h16.to_le_bytes());
+            }
+            let buf = hip.alloc(f16_bytes.len())?;
+            hip.copy_h2d_sync(buf.ptr(), &f16_bytes)?;
+            (buf.ptr(), Some(buf))
+        } else {
+            (ptr, None)
+        }
+    };
     let pl=PleLayer{layer:1,key:trunk.get("blk.1.ple_key.weight",&[d,h],&[30])?.0,
         value:trunk.get("blk.1.ple_value.weight",&[d,d],&[30])?.0,
         nk:trunk.norm("blk.1.ple_norm_key.weight",h)?,nq:trunk.norm("blk.1.ple_norm_query.weight",h)?,
         nc:trunk.norm("blk.1.ple_norm_conv.weight",h)?,
-        conv:trunk.get("blk.1.ple_conv1d.weight",&[x.kern,h],&[1])?.0,
+        conv:ple_conv_ptr,_conv_buf:ple_conv_buf,
         history:zero(&hip,x.dil*(x.kern-1)*h*4)?};
     let image=crate::hip_core::hip_images!("qwen4-forward");
     let module=LoadedModule::from_image(&hip.api,image)?;
@@ -1258,7 +1335,7 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
     for name in "q4_router_rows q4_router_select q4_product_pack q4_merge_add hc_norm_pack hc_down_act hc_up_wave hc_mix_pack dense_proj qwen_pack_q8 hc_norm hc_low hc_mix hc_head_mix hc_add iq3_mmvq routed_projection hc_embed hc_embed_q5k ple_bf16 ple_gate ple_conv delta_controls qwen_gdn_conv_silu_l2 qwen_gdn_state_step qwen_gdn_norm_gate_pack qwen_gqa_qknorm_rope_kv qwen_gqa_half_v qsa_store qsa_norm qsa_score qsa_select qsa_mask qwen_gqa_scores qwen_gqa_probs qwen4_gqa_values qwen_moe_router_scores qwen_moe_top8_select moe_product moe_merge".split_whitespace(){
         funcs.insert(name,module.func(&CString::new(name)?)?);
     }
-    let (fused,scalar_graph)=(cfg.fused,cfg.scalar_graph);
+    let (fused,scalar_graph)=(cfg.fused && !has_compat, cfg.scalar_graph && !has_compat);
     // Explicit QWEN4_VERIFY_GRAPH=0/1 takes authoritative precedence over legacy QWEN4_MTP_VERIFY_GRAPH.
     // When QWEN4_VERIFY_GRAPH is unset, explicit QWEN4_MTP_VERIFY_GRAPH=0 disables MTP verify graph.
     let verify_graph_env = std::env::var("QWEN4_VERIFY_GRAPH").ok();
@@ -1302,7 +1379,7 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
             }
         }
     }
-    let b32_exact = match std::env::var("QWEN4_B32_EXACT").ok().as_deref() {
+    let b32_exact = !has_compat && match std::env::var("QWEN4_B32_EXACT").ok().as_deref() {
         Some("0") => false,
         Some("1") => true,
         _ => cfg.xtx,
@@ -1402,8 +1479,10 @@ pub(crate) fn with_engine(runtime: PathBuf, paths: &[PathBuf], max_pos: usize, s
     let mut spec_buf=[0u8;1024+8192+4];
     let mut rows=Vec::new();
     let mut bytes=Vec::new();
+    let use_mtp = use_mtp && !has_compat;
+    let dflash_path = if has_compat { None } else { dflash_path };
     let all_q8_hc=layers.iter().all(|l| [&l.attn,&l.ffn].iter().all(|a|a.down.fmt==8 && matches!(a.up.fmt,8|14)));
-    let width=cfg.prefill_width(&caps,server,all_q8_hc)?;
+    let width=if has_compat { 1 } else { cfg.prefill_width(&caps,server,all_q8_hc)? };
     let batch=if width>1 && max_pos>2{
         if !all_q8_hc{
             return Err("batch HC requires Q8_0".into())

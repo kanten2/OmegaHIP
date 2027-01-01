@@ -140,6 +140,24 @@ type ModuleLaunch = unsafe extern "C" fn(
     *mut *mut c_void,
 ) -> i32;
 
+struct CompatInklingKernels {
+    module: *mut c_void,
+    unload: Free,
+    launch: ModuleLaunch,
+    pack_q81: *mut c_void,
+    moe_any: *mut c_void,
+    situ_pack_q81: *mut c_void,
+    moe_merge_add: *mut c_void,
+}
+
+impl Drop for CompatInklingKernels {
+    fn drop(&mut self) {
+        unsafe {
+            (self.unload)(self.module);
+        }
+    }
+}
+
 struct KernelModule {
     module: *mut c_void,
     kernel: *mut c_void,
@@ -693,6 +711,7 @@ pub(crate) struct Runtime {
     expert_situ_q8: Option<KernelModule>,
     expert_q8_down: Option<KernelModule>,
     expert_q5_gate: Option<KernelModule>,
+    compat_quant: std::cell::OnceCell<CompatInklingKernels>,
     force_q5_gate: bool,
     force_q8_down: bool,
     force_expert_handoff: bool,
@@ -871,7 +890,7 @@ impl Runtime {
                     small_batch_value: None,
                     split_batch_value: None,
                     segmented_value_calls: Default::default(),
-                    prefill_vocab: None, embedding: None, q5_input: None, expert_mix: None, expert_situ_q8: None, expert_q8_down: None, expert_q5_gate: None, force_q5_gate: false, force_q8_down: false, force_expert_handoff: false, ffn_normalize: None, route_fp32_expand: None, route_modules: None, resident_bank: None, control_projection: None, mix_kernels: None, post_o: None, force_post_o: false, force_ffn_mix: false, prepare_value: None, force_resident_value: false, force_control_projection: false, force_relative_sink: false, relative_sink: None, score_bias: None,
+                    prefill_vocab: None, embedding: None, q5_input: None, expert_mix: None, expert_situ_q8: None, expert_q8_down: None, expert_q5_gate: None, compat_quant: std::cell::OnceCell::new(), force_q5_gate: false, force_q8_down: false, force_expert_handoff: false, ffn_normalize: None, route_fp32_expand: None, route_modules: None, resident_bank: None, control_projection: None, mix_kernels: None, post_o: None, force_post_o: false, force_ffn_mix: false, prepare_value: None, force_resident_value: false, force_control_projection: false, force_relative_sink: false, relative_sink: None, score_bias: None,
                     online_attention: None, online_attention_fallback: None, shared_key_tile: false, attention_queries: Default::default(), parallel_ffn_norm: None, fused_bias_value: None, raw_scores: Default::default(), score_softmax: None,
                     probabilities: Default::default(),
                     pack_expert_input: match std::env::var_os("INKLING_PREFILL_PACK_EXPERT_INPUT").as_deref() {
@@ -4605,6 +4624,159 @@ impl Runtime {
 
     pub(crate) fn has_decode_experts(&self) -> bool {
         self.decode_experts.is_some() && self.route_modules.is_some() && self.resident_enabled() && self.has_prefill_weighted()
+    }
+
+    fn compat_inkling_kernels(&self) -> Result<&CompatInklingKernels> {
+        if let Some(ck) = self.compat_quant.get() {
+            return Ok(ck);
+        }
+        let image = self.capabilities.target.image(crate::hip_core::hip_images!("compat-quant"));
+        if image.len() < 64 || &image[..4] != b"\x7fELF" {
+            return Err("expected AMDGPU ELF for compat-quant".into());
+        }
+        unsafe {
+            let load = self._hip.get::<unsafe extern "C" fn(*mut *mut c_void, *const c_void) -> i32>(b"hipModuleLoadData")?;
+            let get_fn = self._hip.get::<unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *const c_char) -> i32>(b"hipModuleGetFunction")?;
+            let unload = *self._hip.get::<Free>(b"hipModuleUnload")?;
+            let launch = *self._hip.get::<ModuleLaunch>(b"hipModuleLaunchKernel")?;
+            let mut module = ptr::null_mut();
+            status("hipModuleLoadData(compat-quant)", load(&mut module, image.as_ptr().cast()))?;
+            let resolve = |sym: &CStr| -> Result<*mut c_void> {
+                let mut f = ptr::null_mut();
+                if let Err(e) = status("hipModuleGetFunction", get_fn(&mut f, module, sym.as_ptr())) {
+                    (unload)(module);
+                    return Err(e);
+                }
+                Ok(f)
+            };
+            let ck = CompatInklingKernels {
+                pack_q81: resolve(c"compat_pack_q81")?,
+                moe_any: resolve(c"compat_moe_any")?,
+                situ_pack_q81: resolve(c"compat_situ_pack_q81")?,
+                moe_merge_add: resolve(c"compat_moe_merge_add")?,
+                module,
+                unload,
+                launch,
+            };
+            let _ = self.compat_quant.set(ck);
+        }
+        Ok(self.compat_quant.get().unwrap())
+    }
+
+    pub(crate) fn compat_moe_step(
+        &self,
+        gate_w: &[u8],
+        gate_fmt: i32,
+        down_w: &[u8],
+        down_fmt: i32,
+        x: &[f32],
+        ids: &[usize],
+        gate_scales: &[f32],
+        down_probs: &[f32],
+    ) -> Result<Option<Vec<f32>>> {
+        if x.len() != 2304 || ids.len() != 8 || gate_scales.len() != 8 || down_probs.len() != 8 {
+            return Ok(None);
+        }
+        let Ok(gate_view) = self.resident_view(gate_w) else { return Ok(None); };
+        let Ok(down_view) = self.resident_view(down_w) else { return Ok(None); };
+        let ck = self.compat_inkling_kernels()?;
+        let mut gate_ptr = gate_view.raw;
+        let mut down_ptr = down_view.raw;
+        let mut gate_fmt_i = gate_fmt;
+        let mut down_fmt_i = down_fmt;
+        let mut gate_stride = i32::try_from(gate_w.len() / 128)?;
+        let mut down_stride = i32::try_from(down_w.len() / 128)?;
+        let ids_i32: [i32; 8] = std::array::from_fn(|i| ids[i] as i32);
+        let out = self.with_expert_scratch(|s| {
+            // Stage x[2304] + ids[8] + gate_scales[8] + down_probs[8] in one contiguous H2D copy.
+            let x_bytes = 2304 * 4;
+            let ids_off = x_bytes;
+            let gs_off = ids_off + 8 * 4;
+            let dp_off = gs_off + 8 * 4;
+            let xq8_off = dp_off + 8 * 4;
+            let xq8_bytes = (2304 / 32) * 40;
+            s.batch_staging.clear();
+            unsafe {
+                s.batch_staging.extend_from_slice(std::slice::from_raw_parts(x.as_ptr().cast(), x_bytes));
+                s.batch_staging.extend_from_slice(std::slice::from_raw_parts(ids_i32.as_ptr().cast(), 8 * 4));
+                s.batch_staging.extend_from_slice(std::slice::from_raw_parts(gate_scales.as_ptr().cast(), 8 * 4));
+                s.batch_staging.extend_from_slice(std::slice::from_raw_parts(down_probs.as_ptr().cast(), 8 * 4));
+            }
+            let base = self.scratch_buffer(&mut s.activation, xq8_off + xq8_bytes)?.raw;
+            unsafe {
+                status("compat_moe H2D", self.copy_counted(base, s.batch_staging.as_ptr().cast(), s.batch_staging.len(), 1))?;
+            }
+            let mut x_dev = base;
+            let mut ids_dev: *mut c_void = unsafe { base.cast::<u8>().add(ids_off).cast() };
+            let mut gs_dev: *mut c_void = unsafe { base.cast::<u8>().add(gs_off).cast() };
+            let mut dp_dev: *mut c_void = unsafe { base.cast::<u8>().add(dp_off).cast() };
+            let mut xq8_dev: *mut c_void = unsafe { base.cast::<u8>().add(xq8_off).cast() };
+            let mut raw = self.scratch_buffer(&mut s.resident_raw, 8 * 2304 * 4)?.raw;
+            let mut hidden_q8 = self.scratch_buffer(&mut s.resident_hidden, 8 * (1152 / 32) * 40)?.raw;
+            let mut out_dev = self.scratch_buffer(&mut s.output, 2304 * 4)?.raw;
+            let mut null_ptr: *mut c_void = ptr::null_mut();
+            let mut d2304 = 2304i32;
+            let mut d1152 = 1152i32;
+            let mut zero = 0i32;
+            let mut one = 1i32;
+            let mut eight = 8i32;
+            unsafe {
+                let mut a1: [*mut c_void; 3] = [
+                    ptr::from_mut(&mut x_dev).cast(),
+                    ptr::from_mut(&mut xq8_dev).cast(),
+                    ptr::from_mut(&mut d2304).cast(),
+                ];
+                status("compat_pack_q81", (ck.launch)(ck.pack_q81, 9, 1, 1, 256, 1, 1, 0, ptr::null_mut(), a1.as_mut_ptr(), ptr::null_mut()))?;
+
+                let mut a2: [*mut c_void; 9] = [
+                    ptr::from_mut(&mut gate_ptr).cast(),
+                    ptr::from_mut(&mut gate_fmt_i).cast(),
+                    ptr::from_mut(&mut xq8_dev).cast(),
+                    ptr::from_mut(&mut raw).cast(),
+                    ptr::from_mut(&mut d2304).cast(),
+                    ptr::from_mut(&mut d2304).cast(),
+                    ptr::from_mut(&mut ids_dev).cast(),
+                    ptr::from_mut(&mut zero).cast(),
+                    ptr::from_mut(&mut gate_stride).cast(),
+                ];
+                status("compat_moe_any(gate_up)", (ck.launch)(ck.moe_any, 576, 1, 8, 128, 1, 1, 0, ptr::null_mut(), a2.as_mut_ptr(), ptr::null_mut()))?;
+
+                let mut a3: [*mut c_void; 4] = [
+                    ptr::from_mut(&mut raw).cast(),
+                    ptr::from_mut(&mut gs_dev).cast(),
+                    ptr::from_mut(&mut hidden_q8).cast(),
+                    ptr::from_mut(&mut d1152).cast(),
+                ];
+                status("compat_situ_pack_q81", (ck.launch)(ck.situ_pack_q81, 5, 8, 1, 256, 1, 1, 0, ptr::null_mut(), a3.as_mut_ptr(), ptr::null_mut()))?;
+
+                let mut a4: [*mut c_void; 9] = [
+                    ptr::from_mut(&mut down_ptr).cast(),
+                    ptr::from_mut(&mut down_fmt_i).cast(),
+                    ptr::from_mut(&mut hidden_q8).cast(),
+                    ptr::from_mut(&mut raw).cast(),
+                    ptr::from_mut(&mut d1152).cast(),
+                    ptr::from_mut(&mut d2304).cast(),
+                    ptr::from_mut(&mut ids_dev).cast(),
+                    ptr::from_mut(&mut one).cast(),
+                    ptr::from_mut(&mut down_stride).cast(),
+                ];
+                status("compat_moe_any(down)", (ck.launch)(ck.moe_any, 576, 1, 8, 128, 1, 1, 0, ptr::null_mut(), a4.as_mut_ptr(), ptr::null_mut()))?;
+
+                let mut a5: [*mut c_void; 6] = [
+                    ptr::from_mut(&mut out_dev).cast(),
+                    ptr::from_mut(&mut null_ptr).cast(),
+                    ptr::from_mut(&mut raw).cast(),
+                    ptr::from_mut(&mut dp_dev).cast(),
+                    ptr::from_mut(&mut d2304).cast(),
+                    ptr::from_mut(&mut eight).cast(),
+                ];
+                status("compat_moe_merge_add", (ck.launch)(ck.moe_merge_add, 9, 1, 1, 256, 1, 1, 0, ptr::null_mut(), a5.as_mut_ptr(), ptr::null_mut()))?;
+            }
+            let mut output = vec![0f32; 2304];
+            self.finish_projection(out_dev, &mut output)?;
+            Ok(output)
+        })?;
+        Ok(Some(out))
     }
 
     pub(crate) fn has_decode_q5(&self) -> bool {

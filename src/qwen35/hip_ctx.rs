@@ -104,7 +104,7 @@ const _: () = {
 };
 
 pub(crate) struct HipApi {
-    pub(super) target: crate::hip_core::Target,
+    pub(crate) target: crate::hip_core::Target,
     pub(crate) verified_xtx: bool,
     pub(super) free_at_load: usize,
     pub _lib: Library,
@@ -1201,6 +1201,22 @@ impl QwenKernels {
     }
 }
 
+pub(crate) struct CompatKernels {
+    _mod: LoadedModule,
+    pub embed_any: *mut c_void,
+    pub embed_one: *mut c_void,
+    pub proj_any: *mut c_void,
+    pub vocab_any: *mut c_void,
+    pub moe_any: *mut c_void,
+    #[allow(dead_code)]
+    pub pack_q81: *mut c_void,
+    pub ssm_decay: *mut c_void,
+    pub moe_swiglu_pack: *mut c_void,
+    pub moe_merge_add: *mut c_void,
+    #[allow(dead_code)]
+    pub situ_pack_q81: *mut c_void,
+}
+
 pub(crate) struct QwenHip {
     pub api: Rc<HipApi>,
     pub stream: *mut c_void,
@@ -1208,6 +1224,7 @@ pub(crate) struct QwenHip {
     wait_mode: WaitMode,
     fast_wait: Option<FastWaitSlot>,
     vision_module: std::cell::OnceCell<LoadedModule>,
+    compat_module: std::cell::OnceCell<CompatKernels>,
     pinned_transfer: std::cell::RefCell<Option<PinnedTransfer>>,
 }
 
@@ -1255,6 +1272,7 @@ impl QwenHip {
             wait_mode,
             fast_wait,
             vision_module: std::cell::OnceCell::new(),
+            compat_module: std::cell::OnceCell::new(),
             pinned_transfer: std::cell::RefCell::new(None),
         })
     }
@@ -1282,6 +1300,29 @@ impl QwenHip {
 
     pub fn load_vision_module(&self) -> Result<LoadedModule> {
         LoadedModule::from_image(&self.api, crate::hip_core::hip_images!("vision-vit"))
+    }
+
+    /// Lazily loads the standalone `compat-quant` fallback module (0 VRAM / 0 ms for `Fast` models).
+    pub fn compat_kernels(&self) -> Result<&CompatKernels> {
+        if let Some(ck) = self.compat_module.get() {
+            return Ok(ck);
+        }
+        let m = LoadedModule::from_image(&self.api, crate::hip_core::hip_images!("compat-quant"))?;
+        let ck = CompatKernels {
+            embed_any: m.func(c"compat_embed_any")?,
+            embed_one: m.func(c"compat_embed_one")?,
+            proj_any: m.func(c"compat_proj_any")?,
+            vocab_any: m.func(c"compat_vocab_any")?,
+            moe_any: m.func(c"compat_moe_any")?,
+            pack_q81: m.func(c"compat_pack_q81")?,
+            ssm_decay: m.func(c"compat_ssm_decay")?,
+            moe_swiglu_pack: m.func(c"compat_moe_swiglu_pack")?,
+            moe_merge_add: m.func(c"compat_moe_merge_add")?,
+            situ_pack_q81: m.func(c"compat_situ_pack_q81")?,
+            _mod: m,
+        };
+        let _ = self.compat_module.set(ck);
+        Ok(self.compat_module.get().unwrap())
     }
 
     pub fn enable_mrope(&mut self) -> Result<()> {

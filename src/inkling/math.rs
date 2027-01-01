@@ -728,6 +728,50 @@ impl Math {
         })
     }
 
+    pub(super) fn compat_moe_gpu(
+        &self,
+        m: &Model,
+        gate_name: &str,
+        down_name: &str,
+        x: &[f32],
+        ids: &[usize],
+        scores: &[f32],
+        sum: f32,
+        gate_table: &[f32],
+        down_table: &[f32],
+    ) -> Result<Option<Vec<f32>>> {
+        let Some(gpu) = &self.gpu else { return Ok(None); };
+        let gt = m.info(gate_name)?;
+        let dt = m.info(down_name)?;
+        if gt.format == 40 || dt.format == 40
+            || !crate::compat::COMPAT_ANY_TYPES.contains(&gt.format)
+            || !crate::compat::COMPAT_ANY_TYPES.contains(&dt.format)
+            || gt.dims != [2304, 2304, 128]
+            || dt.dims != [1152, 2304, 128]
+        {
+            return Ok(None);
+        }
+        let gate_w = m.rows(gate_name, 0, 128 * 2304)?;
+        let down_w = m.rows(down_name, 0, 128 * 2304)?;
+        let mut gate_scales = [1.0f32; 8];
+        let mut down_probs = [0.0f32; 8];
+        for (slot, &id) in ids.iter().enumerate() {
+            gate_scales[slot] = *gate_table.get(id).ok_or("missing gate expert scale")?;
+            let ds = *down_table.get(id).ok_or("missing down expert scale")?;
+            down_probs[slot] = ds * (scores[id] / sum * 8.0);
+        }
+        gpu.compat_moe_step(
+            gate_w,
+            gt.format as i32,
+            down_w,
+            dt.format as i32,
+            x,
+            ids,
+            &gate_scales,
+            &down_probs,
+        )
+    }
+
     pub fn project(&self, m: &Model, name: &str, x: &[f32], bank: usize) -> Result<Vec<f32>> {
         let t = m.info(name)?;
         if t.dims.len() < 2 || t.dims[0] != x.len() || x.len() > i32::MAX as usize {

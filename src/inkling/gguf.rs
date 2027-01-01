@@ -298,14 +298,8 @@ impl Model {
                 .collect::<Result<Vec<_>>>()?;
             let format = r.u32le()?;
             let offset = r.u64le()?;
-            let (block, b) = match format {
-                0 => (1, 4),
-                8 => (32, 34),
-                13 => (256, 176),
-                30 => (1, 2),
-                40 => (64, 36),
-                _ => return Err(format!("{name}: unsupported type {format}").into()),
-            };
+            let (block, b) = crate::gguf::quant_block_layout(format)
+                .ok_or_else(|| format!("{name}: unsupported type {format}"))?;
             if dims.contains(&0) || dims[0] % block != 0 {
                 return Err(format!("{name}: invalid block dimensions").into());
             }

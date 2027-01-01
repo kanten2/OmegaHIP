@@ -502,15 +502,122 @@ impl Vocabulary {
                 self.append(&mut prompt, &formatted, true, true)?;
                 return Ok((prompt, None));
             }
+            if self.architecture == "gpt-oss" {
+                let mut formatted = String::new();
+                let mut sys_extra = String::new();
+                for m in messages {
+                    if m.role == Role::System && !m.content.is_empty() {
+                        if !sys_extra.is_empty() {
+                            sys_extra.push('\n');
+                        }
+                        sys_extra.push_str(&m.content);
+                    }
+                }
+                let effort = match enable_thinking {
+                    Some(false) => "low",
+                    _ => "low",
+                };
+                formatted.push_str("<|start|>system<|message|>Reasoning: ");
+                formatted.push_str(effort);
+                formatted.push_str("\n<|end|>");
+                if !sys_extra.is_empty() {
+                    formatted.push_str("<|start|>developer<|message|>");
+                    formatted.push_str(&sys_extra);
+                    formatted.push_str("<|end|>");
+                }
+                for m in messages {
+                    match m.role {
+                        Role::System => {}
+                        Role::User => {
+                            formatted.push_str("<|start|>user<|message|>");
+                            formatted.push_str(&m.content);
+                            formatted.push_str("<|end|>");
+                        }
+                        Role::Assistant => {
+                            formatted.push_str("<|start|>assistant<|channel|>final<|message|>");
+                            formatted.push_str(&m.content);
+                            formatted.push_str("<|end|>");
+                        }
+                    }
+                }
+                if last_role == Some(Role::User) {
+                    formatted.push_str("<|start|>assistant");
+                }
+                let mut prompt = Vec::new();
+                self.append(&mut prompt, &formatted, false, true)?;
+                return Ok((prompt, None));
+            }
             let add_assistant = last_role == Some(Role::User);
             let formatted = if add_assistant {
-                self.try_llama_chat_template(messages, true)
-                    .unwrap_or_else(|| format_chatml(messages).unwrap_or_default())
+                self.try_llama_chat_template(messages, true).unwrap_or_else(|| {
+                    if self.architecture == "phi3" {
+                        let mut out = String::new();
+                        for m in messages {
+                            let tag = match m.role {
+                                Role::System => "<|system|>",
+                                Role::User => "<|user|>",
+                                Role::Assistant => "<|assistant|>",
+                            };
+                            out.push_str(tag);
+                            out.push_str(&m.content);
+                            out.push_str("<|end|>");
+                        }
+                        out.push_str("<|assistant|>");
+                        out
+                    } else if self.architecture == "deepseek2" {
+                        let is_glm4 = self
+                            .chat_template
+                            .as_deref()
+                            .is_some_and(|t| t.contains("[gMASK]<sop>") || t.contains("<|user|>"));
+                        let mut out = String::new();
+                        if is_glm4 {
+                            out.push_str("[gMASK]<sop>");
+                            for m in messages {
+                                let tag = match m.role {
+                                    Role::System => "<|system|>",
+                                    Role::User => "<|user|>",
+                                    Role::Assistant => "<|assistant|>",
+                                };
+                                out.push_str(tag);
+                                out.push('\n');
+                                out.push_str(&m.content);
+                            }
+                            out.push_str("<|assistant|>\n");
+                        } else {
+                            for m in messages {
+                                match m.role {
+                                    Role::System => {
+                                        out.push_str(&m.content);
+                                        out.push_str("\n\n");
+                                    }
+                                    Role::User => {
+                                        out.push_str("User: ");
+                                        out.push_str(&m.content);
+                                        out.push_str("\n\n");
+                                    }
+                                    Role::Assistant => {
+                                        out.push_str("Assistant: ");
+                                        out.push_str(&m.content);
+                                        out.push_str("\n\n");
+                                    }
+                                }
+                            }
+                            out.push_str("Assistant:");
+                        }
+                        out
+                    } else {
+                        format_chatml(messages).unwrap_or_default()
+                    }
+                })
             } else {
                 format_chatml(messages)?
             };
             let mut prompt = Vec::new();
-            self.append(&mut prompt, &formatted, true, true)?;
+            let add_bos = !(formatted.starts_with("<|begin_of_text|>")
+                || formatted.starts_with("<s>")
+                || formatted.starts_with("[gMASK]<sop>")
+                || formatted.starts_with("<｜begin▁of▁sentence｜>"));
+            self.append(&mut prompt, &formatted, add_bos, true)?;
             return Ok((prompt, None));
         }
         const EFFORT: &str =

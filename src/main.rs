@@ -41,6 +41,10 @@ mod web_ui;
 #[cfg(windows)]
 mod qwen35;
 #[cfg(windows)]
+mod std_transformer;
+#[cfg(windows)]
+mod compat;
+#[cfg(windows)]
 mod arch;
 #[cfg(windows)]
 mod gguf;
@@ -359,6 +363,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
 Usage:
   omega-hip.exe setup [--detect-hip|--offline|--managed-only|--download-hip] [--hip-only] [--skip-inkling] [--dry-run|--apply [--yes]]
   omega-hip.exe doctor [--runtime-bin <folder>] [--models-dir <folder>] [--json|--report]
+  omega-hip.exe inspect-compat <model.gguf> [--json]
   omega-hip.exe bench --url http://127.0.0.1:19488 --model <id> [--tokens 64..128] [--json|--markdown]
   omega-hip.exe stop --port <port>
   omega-hip.exe serve <model.gguf> [--draft <draft.gguf>] [--ctx <n|auto>] [--model-id <id>]
@@ -385,6 +390,11 @@ Example: omega-hip.exe router --models-dir models --open", env!("CARGO_PKG_VERSI
         Some("generate-qwen4") => return qwen4::forward::run(),
         Some("generate-muse-glimmer") => return muse_glimmer::run(),
         Some("inspect-qwen4") => return qwen4::inspect(),
+        Some("inspect-compat") => return compat::cli(),
+        Some("std-selftest") => {
+            let dir = std::env::args_os().nth(2).ok_or("Usage: omega-hip.exe std-selftest <runtime-bin>")?;
+            return std_transformer::run_selftest(std::path::Path::new(&dir));
+        }
         Some("inspect-dflash") => return inkling::dflash::inspect(),
         Some("generate") => return inkling::run(true),
         Some("serve") => return inkling::serve_auto().await,

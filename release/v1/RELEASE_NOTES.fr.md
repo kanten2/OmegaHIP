@@ -1,56 +1,49 @@
-# OmegaHIP v0.1.8 for Windows x64
+# OmegaHIP v0.1.9 for Windows x64
 
-**Entrées longues plus rapides pour Qwen4 et Muse, cache des préfixes communs et API Messages d’Anthropic**
+**16 architectures · 20 quantifications GGML, moteur universel StdTransformer Fast+Graph, cache KV 3 niveaux et Prefill rapide 4K–16K**
 
-Commencez en mode Standard. Pour les longs documents, essayez le mode Rapide dans la barre de saisie. Le changement d’arrondi peut modifier la réponse.
+Les noyaux HIP dédiés aux cinq familles existantes restent inchangés. La compatibilité dépend du type et des dimensions des tenseurs. Vérifiez chaque GGUF avant le chargement. Le préremplissage rapide peut modifier le texte généré. `omega-hip.exe inspect-compat <model.gguf>`
 
-![OmegaHIP v0.1.8 pour Windows et AMD Radeon](https://github.com/kanten2/OmegaHIP/raw/79a32553a127d8413480d002c3351b244be069c7/docs/images/v018-promo-01-hero-fr.png)
+![OmegaHIP v0.1.9](https://github.com/kanten2/OmegaHIP/raw/refs/tags/v0.1.9/docs/images/v019-promo-01-hero-fr.png)
 
-## Traitement des entrées de 32K
+## Points forts sur RX 7900 XTX (StdTransformer Fast + Graph)
 
-RX 7900 XTX 24 GiB · T = 0 · E7 `78194915` · llama-benchy · ctx 33792 · Qwen4 thinking off / Muse low
+RX 7900 XTX 24 GiB · T = 0 · ABBA · Phase 6-B / 7-A / 7-B / 8-A / 8-B
 
-| Modèle | Standard | Rapide |
-|---|---:|---:|
-| Qwen4-35B-A3B UD-IQ4_XS | 3334 | **5008** |
-| Muse Glimmer 1.5 30B INT4-Q4_K | 790 | **1397** |
+| Modèle (architecture) | Génération Fast+Graph | Par rapport à Compat | Entrée 4K / 16K | Réutilisation au 2ᵉ tour |
+|---|---:|---:|---:|---:|
+| `Gemma-2-2B-it` (`gemma2`) | **215.0 tok/s** | 5.90× | — | — |
+| `Ministral-3-3B` (`mistral3`) | **200.7 tok/s** | 7.12× | — | — |
+| `Llama-3.2-3B` (`llama`) | **192.8 tok/s** | 6.57× | **2,474** (4K, 7.18×) / **845 tok/s** (16K, 9.59×, `-150.3 s`) | **7.72×** (`705 → 91 ms`) |
+| `gpt-oss-20b-MXFP4` (`gpt-oss`) | **191.7 tok/s** | 5.52× | **918 tok/s** (4K, 4.53×, `-13.2 s`) | **24.14×** (`2,240 → 93 ms`) |
+| `Qwen3-4B` (`qwen3`) | **180.0 tok/s** | 7.74× | **1,614 tok/s** (4K, 8.06×, `-14.9 s`) | — |
+| `Phi-4-mini` (`phi3`) | **170.3 tok/s** | 6.93× | — | — |
+| `DeepSeek-Coder-V2-Lite` (`deepseek2` Legacy MLA) | **147.0 tok/s** | 3.79× | — | — |
+| `Qwen3-30B-A3B` (`qwen3moe` `IQ4_XS`) | **130.2 tok/s** | 4.25× | — | — |
+| `GLM-4.7-Flash` 30B-A3B (`deepseek2` Absorbed MLA) | **92.7 tok/s** | 4.80× | **743** (4K, 9.94×) / **319 tok/s** (16K, 11.05×, `-467.4 s`) | **20.33×** (`2,790 → 137 ms`) |
 
-Débit d’entrée en token/s, moyenne de deux essais avec la version de test E7 et 32 768 jetons, sans génération spéculative ni réutilisation du cache KV.
-
-[Traitement des entrées de 32K · RX 7900 XTX](../../docs/images/v018-prefill-en.png)
+![Benchmarks OmegaHIP v0.1.9 sur RX 7900 XTX](../../docs/images/v019-compat-en.png)
 
 ## Nouveautés
 
-- Sur la RX 7900 XTX, Qwen4 utilise Block-32 en mode Standard. Avec le modèle auxiliaire Q4_K_M à cinq couches, DFlash 2 partage les poids lors de la vérification de plusieurs jetons. Muse Glimmer traite plus vite les textes longs en mode Rapide et corrige un problème de stabilité à 32K en mode Standard avec DFlash 2.
-- Qwen4 et Muse réutilisent les préfixes communs si le budget de RAM le permet. Les clients compatibles peuvent demander du JSON ou un flux d’événements via `POST /v1/messages`.
+- **16 architectures · 20 formats GGML (`F32` à `MXFP4`)** : Nouveau moteur `StdTransformer` pour `llama`, `qwen2`, `qwen3`, `qwen3moe`, `gemma2`, `gemma3`, `mistral3`, `qwen2moe`, `phi3`, `gpt-oss` (`MXFP4` + Harmony) et `deepseek2` (Absorbed & Legacy MLA), plus `compat-quant` et `inspect-compat`.
+- **8 formats `sudot4` Fast + HIP Graph** : Décodage réel de **`92,7–215,0 tok/s`** (`3,79×–7,80×` vs Compat) sur 12 modèles GGUF avec écart `0,0` en Graph.
+- **Cache KV 3 niveaux et Prefill rapide 4K–16K** : GPU + RAM protégée + NVMe `.okv` accélèrent le tour 2 de **`7,72×–24,14×`** après les tâches d'arrière-plan Open WebUI ; attention Wave32 sans barrière + Marlin/FP16 WMMA + MoE groupé accélèrent le Prefill 4K–16K de **`4,53×–11,05×`** (`GLM-4.7-Flash` 16K `-467,4 s`).
 
-![Qwen4 génère du Python à 334,2 tok/s. Sur 32K tokens, Qwen4 traite 3 334 ou 5 008 tok/s et Muse 790 ou 1 397 tok/s.](https://github.com/kanten2/OmegaHIP/raw/79a32553a127d8413480d002c3351b244be069c7/docs/images/v018-promo-02-speed-fr.png)
-
-## Qualité des réponses
-
-Qwen4-35B-A3B UD-IQ4_XS · E7 `78194915` · T = 0 · ctx 33792 · thinking / MTP / DFlash 2 OFF
-
-| Bonnes réponses | Précédent | Standard | Rapide |
-|---|---:|---:|---:|
-| HumanEval | 156/164 | 151/164 | 154/164 |
-| GSM8K | 481/500 | 479/500 | 481/500 |
-| JCommonsenseQA | 456/500 | 452/500 | 451/500 |
-| 32K Multi-Needle | 50/50 | 50/50 | 50/50 |
-
-Lors d’un autre test de Qwen4, les trois modes ont retrouvé trois codes dans l’ordre demandé pour 50/50 textes longs. Le code généré par chat a été évalué avec les tests officiels de HumanEval. Les réponses peuvent varier. Pour rétablir l’arrondi précédent, définissez `QWEN4_B32_EXACT=0` avant le démarrage et choisissez Standard.
-
-![Noyaux HIP internes et comparaison de 120 931 840 logits FP32 sans écart binaire](https://github.com/kanten2/OmegaHIP/raw/79a32553a127d8413480d002c3351b244be069c7/docs/images/v018-promo-03-engine-fr.png)
+![OmegaHIP v0.1.9 engine and verification](https://github.com/kanten2/OmegaHIP/raw/refs/tags/v0.1.9/docs/images/v019-promo-03-engine-fr.png)
 
 ## Installation ou mise à jour
 
-1. Téléchargez `omega-hip-v0.1.8-windows-x64.zip` et son fichier `.sha256`, puis vérifiez dans PowerShell (ne continuez que si `True` s’affiche) :
+1. Téléchargez `omega-hip-v0.1.9-windows-x64.zip` et son fichier `.sha256`, puis vérifiez dans PowerShell (ne continuez que si `True` s’affiche) :
 
 ~~~powershell
-$z='omega-hip-v0.1.8-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
+$z='omega-hip-v0.1.9-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
 ~~~
 
-2. Extrayez dans un nouveau dossier et conservez l’ancienne version jusqu’à validation.
-3. Conservez vos fichiers GGUF et DLL runtime compatibles (ou lancez `.\omega-hip.exe setup --dry-run` puis `.\omega-hip.exe setup --apply`).
-4. Placez les modèles dans `models/`, lancez `.\omega-hip.exe doctor --report` puis ouvrez `start-webui.bat` (port `19488`).
+2. Extrayez dans un nouveau dossier et gardez l’ancienne version jusqu’à vérification.
+3. Réutilisez vos GGUF et DLL existants (ou lancez `.\omega-hip.exe setup --dry-run` puis `.\omega-hip.exe setup --apply`).
+4. Placez les modèles dans `models/`, lancez `.\omega-hip.exe doctor --report` et ouvrez `start-webui.bat` (port `19488`).
 
-![Fonctionnalités et démarrage en quatre étapes](https://github.com/kanten2/OmegaHIP/raw/79a32553a127d8413480d002c3351b244be069c7/docs/images/v018-promo-04-start-fr.png)
+Testé matériellement uniquement sur RX 7900 XTX (24 Go). Les autres GPU RDNA3/RDNA4 sont expérimentaux (WMMA désactivé sur RDNA4).
+
+![OmegaHIP v0.1.9 quickstart](https://github.com/kanten2/OmegaHIP/raw/refs/tags/v0.1.9/docs/images/v019-promo-04-start-fr.png)

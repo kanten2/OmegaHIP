@@ -7,13 +7,15 @@
 
 GGUF モデルを自分の PC で動かせる、ネイティブ HIP 推論エンジンです。内蔵チャットは 10 言語に対応。配布版なら Python や ROCm SDK のインストールは不要です。
 
-> **32K の入力処理 · 標準 3334 token/s · 高速 5008 token/s**<br>
-> Qwen4-35B-A3B UD-IQ4_XS · RX 7900 XTX 24 GiB · T = 0 · E7 `78194915`
+> **16 アーキテクチャ・20 種類の GGML 形式 · RX 7900 XTX 24 GiB**<br>
+> 汎用 `StdTransformer` 高速＋Graph（`92.7〜215.0 tok/s`）、4K〜16K Prefill 最大 **11.05×**（`GLM-4.7-Flash` 16K `-467.4 秒`）、Turn 2 再利用 最大 **24.14×** · Qwen4 32K 標準 **3,334** / 高速 **5,008 tok/s**
 >
 > Qwen4 の再起動後、NVMe から 25,203 トークンを再利用した試験では、追加の質問から回答完了まで **0.416 秒**。
 
+対応可否はテンソルの型と形状によって変わります。読み込み前に各 GGUF を確認してください。高速な入力処理で生成文が変わる場合があります。 `omega-hip.exe inspect-compat <model.gguf>`
+
 <!-- github-banner -->
-![Windows の AMD Radeon 向けローカル推論エンジン OmegaHIP v0.1.8](https://github.com/kanten2/OmegaHIP/raw/79a32553a127d8413480d002c3351b244be069c7/docs/images/v018-promo-01-hero-ja.png)
+![Windows の AMD Radeon 向けローカル推論エンジン OmegaHIP v0.1.9](https://github.com/kanten2/OmegaHIP/raw/refs/tags/v0.1.9/docs/images/v019-promo-01-hero-ja.png)
 
 <details>
 <summary>内蔵チャットで画像を読み取る例</summary>
@@ -27,7 +29,7 @@ GGUF モデルを自分の PC で動かせる、ネイティブ HIP 推論エン
 </details>
 <!-- /github-banner -->
 
-**[Windows x64 版を入手](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.8)** · [v0.1.8 の変更点](release/v1/RELEASE_NOTES.ja.md) · [セットアップをエージェントに任せる](docs/AGENT_SETUP.md) · [バージョン別の歩み](#バージョン別の歩み)
+**[Windows x64 版を入手](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.9)** · [v0.1.9 の変更点](release/v1/RELEASE_NOTES.ja.md) · [セットアップをエージェントに任せる](docs/AGENT_SETUP.md) · [バージョン別の歩み](#バージョン別の歩み)
 
 | やりたいこと | OmegaHIP でできること |
 |---|---|
@@ -40,7 +42,7 @@ GGUF モデルを自分の PC で動かせる、ネイティブ HIP 推論エン
 
 Windows x64、対応する AMD ドライバー、Microsoft Visual C++ x64 ランタイムを用意してください。
 
-1. **配布版を展開**　上のリンクから `omega-hip-v0.1.8-windows-x64.zip` と `.zip.sha256` を取得し、下の手順で照合してから新しいフォルダーに展開します。
+1. **配布版を展開**　上のリンクから `omega-hip-v0.1.9-windows-x64.zip` と `.zip.sha256` を取得し、下の手順で照合してから新しいフォルダーに展開します。
 2. **ランタイムを準備**　展開先の PowerShell で `.\omega-hip.exe setup --dry-run` を実行し、内容を確認して `.\omega-hip.exe setup --apply` を実行します。
 3. **モデルを追加**　本体 GGUF を `models/` に置きます。Qwen4 は同じ量子化の 2 ファイルが必要です。画像・スキャン PDF には対応する `mmproj` も置きます。
 4. **チャットを開始**　`start-webui.bat` をダブルクリックし、[内蔵チャット](http://127.0.0.1:19488/) でモデルを選びます。まだモデルがなければ、画面の入手ガイドを利用できます。
@@ -50,10 +52,10 @@ Windows x64、対応する AMD ドライバー、Microsoft Visual C++ x64 ラン
 
 ## 1. 内蔵 Web UI で始める
 
-[公式リリース](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.8) から Windows ZIP と同名の .zip.sha256 を保存します。展開前に両方を置いたフォルダーで PowerShell を開き、次の 1 行を実行してください。ハッシュだけでは発行元を証明できません。入手元を信頼でき、**True** と表示された場合だけ進みます。
+[公式リリース](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.9) から Windows ZIP と同名の .zip.sha256 を保存します。展開前に両方を置いたフォルダーで PowerShell を開き、次の 1 行を実行してください。ハッシュだけでは発行元を証明できません。入手元を信頼でき、**True** と表示された場合だけ進みます。
 
 ~~~powershell
-$z='omega-hip-v0.1.8-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
+$z='omega-hip-v0.1.9-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
 ~~~
 
 実行ファイルは未署名です。SmartScreen が未認識のアプリと表示した場合はファイル名と入手元を再確認してから **詳細情報 → 実行** を選びます。エラー、管理ポリシーによる禁止、脅威の検出時は中止してください。保護機能は無効にしません。
@@ -64,7 +66,7 @@ $z='omega-hip-v0.1.8-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256
 <details>
 <summary>主な機能と 4 ステップの導入手順</summary>
 
-![主な機能と 4 ステップの導入手順](https://github.com/kanten2/OmegaHIP/raw/79a32553a127d8413480d002c3351b244be069c7/docs/images/v018-promo-04-start-ja.png)
+![主な機能と 4 ステップの導入手順](https://github.com/kanten2/OmegaHIP/raw/refs/tags/v0.1.9/docs/images/v019-promo-04-start-ja.png)
 
 </details>
 <!-- /github-banner -->
@@ -88,8 +90,12 @@ $z='omega-hip-v0.1.8-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256
 ## RX 7900 XTX での実測
 
 <!-- github-banner -->
-![Qwen4 の Python 生成は 334.2 tok/s。32K 入力の標準・高速は Qwen4 で 3,334・5,008 tok/s、Muse で 790・1,397 tok/s。](https://github.com/kanten2/OmegaHIP/raw/79a32553a127d8413480d002c3351b244be069c7/docs/images/v018-promo-02-speed-ja.png)
+![OmegaHIP v0.1.9 の RX 7900 XTX 実機ベンチマーク：汎用 12 モデル Decode、4K〜16K Prefill、マルチターン再利用](https://github.com/kanten2/OmegaHIP/raw/refs/tags/v0.1.9/docs/images/v019-promo-02-speed-ja.png)
 <!-- /github-banner -->
+
+**汎用 `StdTransformer`（新規 11 アーキテクチャ対応・16 系統 · 20 量子化）**
+
+v0.1.9 では既存 5 系統に加え、`llama` / `qwen2` / `qwen3` / `qwen3moe` / `gemma2` / `gemma3` / `mistral3` / `qwen2moe` / `phi3` / `gpt-oss`（`MXFP4`） / `deepseek2`（Absorbed & Legacy MLA）の 11 アーキテクチャをネイティブ HIP 統合。8 形式 `sudot4` 高速カーネル＋HIP Graph（**`92.7〜215.0 tok/s`**）、3 階層マルチスロット KV Prefix キャッシュ（Open WebUI 補助リクエスト割り込み後の Turn 2 **`7.72×〜24.14×`**）、4K〜16K 高速バッチ Prefill（**`4.53×〜11.05×`**、`Llama-3.2-3B` 16K `-150.3 秒`、`GLM-4.7-Flash` 30B-A3B 16K `-467.4 秒`・専用 VRAM `18.25 GiB`）を備え、`omega-hip.exe inspect-compat <model.gguf>` でロード前に全テンソル互換性を診断できます。[v0.1.9 実測一覧](release/v1/RELEASE_NOTES.ja.md)
 
 **32K の入力処理 · RX 7900 XTX 24 GiB · T = 0 · E7 `78194915`**
 
@@ -133,14 +139,15 @@ Qwen4 の標準モードでは、RX 7900 XTX で丸め順が変わりました�
 </details>
 
 <!-- github-banner -->
-![独自 HIP カーネルと Qwen4 の全語彙 FP32 検証。120,931,840 個の値がビット単位で一致。](https://github.com/kanten2/OmegaHIP/raw/79a32553a127d8413480d002c3351b244be069c7/docs/images/v018-promo-03-engine-ja.png)
+![OmegaHIP v0.1.9 の 2 段汎用エンジン・3 階層 KV キャッシュ・0 バリア Wave32 Prefill・5 ISA 715/715 検証](https://github.com/kanten2/OmegaHIP/raw/refs/tags/v0.1.9/docs/images/v019-promo-03-engine-ja.png)
 <!-- /github-banner -->
 
 ## バージョン別の歩み
 
 | バージョン | できるようになったこと |
 |---|---|
-| **[v0.1.8](release/v1/RELEASE_NOTES.ja.md)** | Qwen4 と Muse の長文入力を高速化。共通部分のキャッシュ再利用と Anthropic Messages API に対応 |
+| **[v0.1.9](release/v1/RELEASE_NOTES.ja.md)** | 16 アーキテクチャ · 20 GGML 量子化対応（`StdTransformer`・`MXFP4`・DeepSeek/GLM MLA）、`inspect-compat` 事前診断、3 階層 KV Prefix キャッシュと 4K〜16K 高速 Prefill |
+| [v0.1.8](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.8)<br>2027-01-01 | Qwen4 と Muse の長文入力を高速化。共通部分のキャッシュ再利用と Anthropic Messages API に対応 |
 | [v0.1.7](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.7) | Qwen4 の DFlash 2 生成を高速化。3 階層の KV キャッシュと Inkling の画像・ツール併用に対応 |
 | [v0.1.6](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.6) | 画像や書類への質問、NVMe からの会話キャッシュ復元、10 言語のチャット画面に対応 |
 | [v0.1.5](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.5)<br>2026-12-24 | Qwen4 で DFlash 2 と追加の 4 ビット量子化に対応。Open WebUI との連携を強化 |
@@ -424,7 +431,7 @@ Qwen と Inkling は [Unsloth](https://huggingface.co/unsloth) の量子化版�
 .\omega-hip.exe inspect-dflash .\models\Inkling-2-Mini-UD-Q4_K_M.gguf .\models\Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf
 ~~~
 
-ヘルプの先頭は `OmegaHIP v0.1.8`。検査成功時は終了コード0で `layers=`、`width=`、`block=`、`window=`、`mask=`、`tensors=`、`taps=` が表示されます。Qwen4・Qwen3.6 でこの検査は不要です。
+ヘルプの先頭は `OmegaHIP v0.1.9`。検査成功時は終了コード0で `layers=`、`width=`、`block=`、`window=`、`mask=`、`tensors=`、`taps=` が表示されます。Qwen4・Qwen3.6 でこの検査は不要です。
 
 **起動**　BAT 起動中なら次の2行は飛ばします。1行目はブラウザーを開かない自動ルーター、2行目は Qwen3.8 ペアの単体起動例です。どちらか1行だけ実行します。切り替えるときは自分で起動したサーバーを先に終了します。
 

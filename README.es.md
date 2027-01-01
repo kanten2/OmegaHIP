@@ -3,83 +3,73 @@
 
 # OmegaHIP
 
-**Usa tu AMD Radeon en Windows para conversar con una IA local sobre imágenes y documentos.**
+**IA local para AMD Radeon en Windows: 16 arquitecturas · 20 cuantizaciones, imágenes y documentos.**
 
-El motor HIP nativo incluye un chat en 10 idiomas. No necesitas instalar Python ni el SDK de ROCm.
+> **16 arquitecturas · 20 formatos GGML · RX 7900 XTX 24 GiB**<br>
+> `StdTransformer` Fast+Graph (`92.7–215.0 tok/s`) · 4K–16K Prefill up to **11.05×** (`-467.4 s`) · Turn-2 Prefix Reuse up to **24.14×**
 
-> **Procesamiento de entradas de 32K · Estándar 3334 token/s · Rápido 5008 token/s**<br>
-> Qwen4-35B-A3B UD-IQ4_XS · RX 7900 XTX 24 GiB · T = 0 · E7 `78194915`
+La compatibilidad depende del tipo y las dimensiones de los tensores. Comprueba cada GGUF antes de cargarlo. El procesamiento rápido puede cambiar el texto generado. `omega-hip.exe inspect-compat <model.gguf>`
 
-**[Descargar para Windows x64](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.8)** · [Notas de la versión · v0.1.8](release/v1/RELEASE_NOTES.es.md)
+**[Descargar para Windows x64](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.9)** · [Notas de v0.1.9](release/v1/RELEASE_NOTES.es.md)
 
 <!-- github-banner -->
-![OmegaHIP v0.1.8 para Windows y AMD Radeon](https://github.com/kanten2/OmegaHIP/raw/79a32553a127d8413480d002c3351b244be069c7/docs/images/v018-promo-01-hero-es.png)
+![OmegaHIP v0.1.9](https://github.com/kanten2/OmegaHIP/raw/refs/tags/v0.1.9/docs/images/v019-promo-01-hero-es.png)
 <!-- /github-banner -->
 
 ## Primeros pasos
 
-1. Instala un controlador AMD compatible y el entorno de ejecución de Microsoft Visual C++ x64. Descarga el ZIP y su archivo de verificación. Comprueba el SHA-256 antes de extraerlo.
-2. Abre PowerShell en la carpeta extraída. Revisa el plan y confirma la instalación de las bibliotecas.
-   - `.\omega-hip.exe setup --dry-run`
-   - `.\omega-hip.exe setup --apply`
-3. Coloca el GGUF en `models/`. Qwen4 requiere las dos partes. Para imágenes y PDF escaneados, añade el `mmproj` correspondiente.
-4. Haz doble clic en `start-webui.bat` y elige un modelo en el navegador. [http://127.0.0.1:19488/](http://127.0.0.1:19488/)
+1. Download `omega-hip-v0.1.9-windows-x64.zip` and `.zip.sha256`, verify the SHA-256 checksum, then extract to a new folder.
+2. Run `.\omega-hip.exe setup --dry-run` and `.\omega-hip.exe setup --apply` in PowerShell.
+3. Place GGUF files in `models/` (check with `.\omega-hip.exe inspect-compat models\<file>.gguf`).
+4. Double-click `start-webui.bat` and open [http://127.0.0.1:19488/](http://127.0.0.1:19488/).
 
 <!-- github-banner -->
 <details>
-<summary>Funciones y guía de inicio en cuatro pasos</summary>
+<summary>Primeros pasos (4 steps)</summary>
 
-![Funciones y guía de inicio en cuatro pasos](https://github.com/kanten2/OmegaHIP/raw/79a32553a127d8413480d002c3351b244be069c7/docs/images/v018-promo-04-start-es.png)
+![OmegaHIP v0.1.9 quickstart](https://github.com/kanten2/OmegaHIP/raw/refs/tags/v0.1.9/docs/images/v019-promo-04-start-es.png)
 
 </details>
 <!-- /github-banner -->
 
 ## Elegir modelo
 
-Empieza con Qwen3.5-9B si tienes poca VRAM. Para programar o mantener conversaciones largas, prueba Qwen4. Todos los modelos admiten imágenes.
+**5 Flagship Engines**: Qwen4-35B-A3B · Muse Glimmer 1.5 30B · Qwen3.8-27B · Qwen3.6-35B-A3B · Qwen3.5-9B / 27B · Inkling 2 Mini<br>
+**11 Universal `StdTransformer` Architectures (All 20 GGML Quantizations)**: `llama` · `qwen2` · `qwen3` · `qwen3moe` · `gemma2` · `gemma3` · `mistral3` · `qwen2moe` · `phi3` · `gpt-oss` (`MXFP4`) · `deepseek2` (Absorbed & Legacy MLA)
 
-Qwen3.5-9B · Qwen3.5-27B · Qwen3.6-35B-A3B · Qwen3.8-27B · Qwen4-35B-A3B · Muse Glimmer 1.5 30B · Inkling 2 Mini
-
-## Rendimiento medido · RX 7900 XTX 24 GiB
+## Mediciones · RX 7900 XTX 24 GiB
 
 <!-- github-banner -->
-![Qwen4 genera código Python a 334,2 tok/s. Con 32K, Qwen4 procesa 3 334 y 5 008 tok/s, y Muse 790 y 1 397 tok/s.](https://github.com/kanten2/OmegaHIP/raw/79a32553a127d8413480d002c3351b244be069c7/docs/images/v018-promo-02-speed-es.png)
+![OmegaHIP v0.1.9 benchmarks](https://github.com/kanten2/OmegaHIP/raw/refs/tags/v0.1.9/docs/images/v019-promo-02-speed-es.png)
 <!-- /github-banner -->
 
-**Procesamiento de entradas de 32K · RX 7900 XTX 24 GiB · T = 0 · E7 `78194915`**
+| Model | Decode Fast+Graph | 4K / 16K Prefill | Turn-2 Prefix Reuse |
+|---|---:|---:|---:|
+| Llama 3.2 3B Q4_K_M | **192.8 tok/s** (6.57×) | **2,474** / **845 tok/s** (9.59×) | **7.72×** |
+| gpt-oss 20B MXFP4 | **191.7 tok/s** (5.52×) | **918 tok/s** (4.53×) | **24.14×** |
+| Qwen3 4B Q4_K_M | **180.0 tok/s** (7.74×) | **1,614 tok/s** (8.06×) | — |
+| GLM-4.7-Flash 30B-A3B | **92.7 tok/s** (4.80×) | **743** / **319 tok/s** (11.05×) | **20.33×** |
+| Qwen4-35B-A3B UD-IQ4_XS | — | **3,334** Std / **5,008** Fast (32K) | 0.416 s (NVMe) |
 
-| Modelo | Estándar | Rápido |
-|---|---:|---:|
-| Qwen4-35B-A3B UD-IQ4_XS | 3334 | **5008** |
-| Muse Glimmer 1.5 30B INT4-Q4_K | 790 | **1397** |
-
-Velocidad de entrada en token/s, media de dos ejecuciones de la compilación E7 con 32 768 tokens, sin generación especulativa ni reutilización de KV.
-
-Empieza en modo Estándar. Para documentos largos, prueba el modo Rápido en la barra del chat. El redondeo cambia y puede afectar a la respuesta.
-
-Qwen4 y Muse reutilizan prefijos comunes si hay suficiente RAM asignada. Los clientes compatibles pueden usar `POST /v1/messages` para recibir JSON o eventos en directo.
-
-**Vision Bench 1 (v0.1.6)** · 7 × 250 · **1644 / 1750**<br>
-**Cambio de modelo** · v0.1.5 · mediana de 110 direcciones · **4,96 s**
-
-Solo se ha probado en una RX 7900 XTX física. El procesamiento de imágenes con FP16 WMMA puede alterar el OCR y las respuestas.
+Solo se ha probado en hardware RX 7900 XTX (24 GiB). Otras GPU RDNA3/RDNA4 son experimentales (WMMA desactivado en RDNA4).
 
 Guía completa · [English](README.md) · [日本語](README.ja.md)
 
 <!-- github-banner -->
-![Kernels HIP propios y 120 931 840 logits FP32 sin diferencias de bits](https://github.com/kanten2/OmegaHIP/raw/79a32553a127d8413480d002c3351b244be069c7/docs/images/v018-promo-03-engine-es.png)
+![OmegaHIP v0.1.9 engine](https://github.com/kanten2/OmegaHIP/raw/refs/tags/v0.1.9/docs/images/v019-promo-03-engine-es.png)
 <!-- /github-banner -->
 
 ## Historial de versiones
 
-| Versión | Novedades |
+| Version | Highlights |
 |---|---|
-| **[v0.1.8](release/v1/RELEASE_NOTES.es.md)** | Entradas largas más rápidas en Qwen4 y Muse, caché de prefijos compartidos y API Messages de Anthropic |
-| [v0.1.7](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.7) | Generación más rápida en Qwen4 con DFlash 2, caché KV de tres niveles y llamadas a herramientas con imágenes en Inkling |
-| [v0.1.6](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.6) | Imágenes y documentos, caché persistente en NVMe y chat en 10 idiomas |
-| [v0.1.5](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.5)<br>2026-12-24 | DFlash 2 y más formatos de 4 bits para Qwen4, mejoras en Open WebUI |
-| [v0.1.4](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.4)<br>2026-12-22 | Muse Glimmer 1.5 y modos de entrada estándar y rápido |
-| [v0.1.3](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.3)<br>2026-12-21 | MTP adaptativo y procesamiento más rápido de textos largos en Qwen4 |
-| [v0.1.2](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.2)<br>2026-12-18 | Comprobación de VRAM, guía de instalación y llamadas a funciones en cuatro modelos Qwen |
-| [v0.1.1](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.1)<br>2026-12-16 | Controles separados para detener la generación, descargar el modelo de memoria y apagar el servidor |
-| [v0.1.0](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.0)<br>2026-12-15 | Chat local con GGUF, enrutamiento automático y API compatible con OpenAI |
+| **[v0.1.9](release/v1/RELEASE_NOTES.es.md)** | 16 arquitecturas · 20 cuantizaciones GGML (`StdTransformer`, `MXFP4`, DeepSeek/GLM MLA), `inspect-compat`, caché KV 3 niveles y Prefill rápido 4K–16K |
+| [v0.1.8](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.8)<br>2027-01-01 | Entradas largas más rápidas en Qwen4 y Muse, caché de prefijos compartido y Anthropic Messages API |
+| [v0.1.7](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.7)<br>2026-12-27 | Faster Qwen4 DFlash 2 decode, 3-tier KV cache, Inkling vision + tools |
+| [v0.1.6](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.6)<br>2026-12-26 | Vision & scanned PDF OCR, persistent NVMe KV cache, 10-language UI |
+| [v0.1.5](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.5)<br>2026-12-24 | Qwen4 DFlash 2, 4-bit formats, Open WebUI integration |
+| [v0.1.4](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.4)<br>2026-12-22 | Muse Glimmer 1.5 and Standard / Fast prefill modes |
+| [v0.1.3](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.3)<br>2026-12-21 | Adaptive MTP and faster long prompts for Qwen4 |
+| [v0.1.2](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.2)<br>2026-12-18 | VRAM fitness checks, setup guide, tool calling |
+| [v0.1.1](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.1)<br>2026-12-16 | Separate stop, unload and shutdown controls |
+| [v0.1.0](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.0)<br>2026-12-15 | Local GGUF chat, auto router and OpenAI-compatible API |

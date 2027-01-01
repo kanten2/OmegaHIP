@@ -256,6 +256,32 @@ pub(crate) fn choose_inkling2_context(
     512
 }
 
+/// Compute exact FP16 KV cache bytes per token for `StdTransformer` architectures
+/// (including 1-head compressed Absorbed MLA and asymmetric Legacy MLA).
+fn std_kv_bytes_per_token(gguf: &GgufModel) -> usize {
+    let total_blocks = gguf.meta_u64("block_count").unwrap_or(32) as usize;
+    let nextn = gguf.meta_u64("nextn_predict_layers").unwrap_or(0) as usize;
+    let layers = total_blocks.saturating_sub(nextn).max(1);
+    if gguf.architecture() == "deepseek2" && gguf.tensors.contains_key("blk.0.attn_k_b.weight") {
+        let kv_lora = gguf.meta_u64("attention.kv_lora_rank").unwrap_or(512) as usize;
+        let rope_d = gguf.meta_u64("rope.dimension_count").unwrap_or(64) as usize;
+        (layers * (kv_lora + rope_d) * 2).max(1)
+    } else if gguf.architecture() == "deepseek2" {
+        let heads = gguf.meta_u64("attention.head_count").unwrap_or(16) as usize;
+        let k_d = gguf.meta_u64("attention.key_length").unwrap_or(192) as usize;
+        let v_d = gguf.meta_u64("attention.value_length").unwrap_or(128) as usize;
+        (layers * heads * (k_d + v_d) * 2).max(1)
+    } else {
+        let kv_heads = gguf
+            .meta_u64("attention.head_count_kv")
+            .or_else(|| gguf.meta_u64("attention.head_count"))
+            .unwrap_or(8) as usize;
+        let k_d = gguf.meta_u64("attention.key_length").unwrap_or(128) as usize;
+        let v_d = gguf.meta_u64("attention.value_length").unwrap_or(k_d as u64) as usize;
+        (layers * kv_heads * (k_d + v_d) * 2).max(1)
+    }
+}
+
 /// Choose a safe context length for standard and hybrid (Gated DeltaNet + GQA) Transformer GGUFs.
 pub(crate) fn choose_generic_context(
     vram_free_bytes: usize,
@@ -284,10 +310,14 @@ pub(crate) fn choose_generic_context(
     let ssm_h_v = gguf.meta_u64("ssm.time_step_rank").unwrap_or(0) as usize;
     let ssm_fixed_bytes = rec_layers * ssm_h_v * ssm_state * ssm_state * 4 + rec_layers * 96 * 1024;
 
-    let kv_heads = gguf.meta_u64("attention.head_count_kv").unwrap_or(8) as usize;
-    let head_dim = gguf.meta_u64("attention.key_length").unwrap_or(128) as usize;
-    // FP16 K + FP16 V = 4 bytes per element per full-attention layer.
-    let bytes_per_token = (gqa_layers * kv_heads * head_dim * 4).max(1);
+    let bytes_per_token = if crate::std_transformer::is_std_arch(gguf.architecture()) {
+        std_kv_bytes_per_token(gguf)
+    } else {
+        let kv_heads = gguf.meta_u64("attention.head_count_kv").unwrap_or(8) as usize;
+        let head_dim = gguf.meta_u64("attention.key_length").unwrap_or(128) as usize;
+        // FP16 K + FP16 V = 4 bytes per element per full-attention layer.
+        (gqa_layers * kv_heads * head_dim * 4).max(1)
+    };
     let usable = vram_free_bytes.saturating_sub(WDDM_SAFETY_MARGIN_BYTES);
     let fixed_overhead = weight_bytes
         .saturating_add(ssm_fixed_bytes)
@@ -839,6 +869,18 @@ fn weights(gguf:&GgufModel)->Result<usize>{
             "qwen4exp" => crate::qwen4::iq3::segments(gguf, active)?
                 .iter().try_fold(0usize, |n, s| n.checked_add(s.1)).ok_or("weight size overflow")?,
             "qwen35" | "qwen35moe" => gguf.trunk_region_source(active)?.2,
+            _ if crate::std_transformer::is_std_arch(gguf.architecture()) => {
+                if let Some(paths) = crate::compat::resolve_shard_paths_pub(gguf.path()) {
+                    if let Ok(sh) = crate::gguf::Shards::open(&paths) {
+                        let sum: u64 = sh.files.iter().map(GgufModel::total_tensor_bytes).sum();
+                        usize::try_from(sum)?
+                    } else {
+                        usize::try_from(gguf.total_tensor_bytes())?
+                    }
+                } else {
+                    usize::try_from(gguf.total_tensor_bytes())?
+                }
+            }
             _ if nextn > 0 && active > 0 => usize::try_from(gguf.trunk_tensor_bytes(active))?,
             _ => usize::try_from(gguf.total_tensor_bytes())?,
         };
@@ -872,7 +914,8 @@ pub fn estimate(m:&GgufModel,draft:Option<&Path>,gpu:&Value,sys:&Value,requested
     let default=match arch{
         "qwen4exp"|"inkling2_loop"|"muse-glimmer"=>4096,
         "qwen35"=>2048,
-        "qwen35moe"=>choose_generic_context(24<<30,weight,m),
+        "qwen35moe" => choose_generic_context(24<<30,weight,m),
+        _ if crate::std_transformer::is_std_arch(arch) => choose_generic_context(24<<30,weight,m),
         _=>return Err("Unsupported architecture".into()),
     };
     let mut optional=0;
@@ -897,8 +940,9 @@ pub fn estimate(m:&GgufModel,draft:Option<&Path>,gpu:&Value,sys:&Value,requested
     let budget_arch=if small {"qwen35-9b"} else if arch=="qwen35" && gemm_requested(gpu["verified_xtx"]==true) {
         "qwen35-gemm"
     } else {arch};
-    let mut plan=select_with_policy(budget_arch,weight,optional,cap,requested.unwrap_or(default),requested.is_some(),
-        arch=="qwen4exp" && q4_wide_auto(gpu["verified_xtx"]==true));
+    let std_bpt = crate::std_transformer::is_std_arch(arch).then(|| std_kv_bytes_per_token(m));
+    let mut plan=select_with_policy_ex(budget_arch,weight,optional,cap,requested.unwrap_or(default),requested.is_some(),
+        arch=="qwen4exp" && q4_wide_auto(gpu["verified_xtx"]==true), std_bpt);
     plan["ram_warning"]=json!(ram_warning(sys));
     plan["vram_bytes"]=json!(total);
     plan["architecture"]=json!(arch);
@@ -918,7 +962,12 @@ fn select(arch:&str, weight:usize, extra:usize, cap:usize, ctx:usize, fixed:bool
     select_with_policy(arch,weight,extra,cap,ctx,fixed,false)
 }
 
-fn select_with_policy(arch:&str, weight:usize, extra:usize, cap:usize, mut ctx:usize, fixed:bool,auto:bool)->Value{
+#[cfg(test)]
+fn select_with_policy(arch:&str, weight:usize, extra:usize, cap:usize, ctx:usize, fixed:bool,auto:bool)->Value{
+    select_with_policy_ex(arch, weight, extra, cap, ctx, fixed, auto, None)
+}
+
+fn select_with_policy_ex(arch:&str, weight:usize, extra:usize, cap:usize, mut ctx:usize, fixed:bool,auto:bool, std_kv_bpt:Option<usize>)->Value{
     let mut draft=extra>0;
     let mut compact=false;
     let mut wide_auto=auto;
@@ -933,7 +982,16 @@ fn select_with_policy(arch:&str, weight:usize, extra:usize, cap:usize, mut ctx:u
             _=>0,
         };
         let active=if compact && arch=="qwen35-gemm" {"qwen35"} else {arch};
-        let mut required=required_bytes(active,weight,ctx,false).saturating_add(scratch)
+        let base_req = if let Some(bpt) = std_kv_bpt {
+            let ws = if compact { 128 * MIB } else { 256 * MIB };
+            weight
+                .saturating_add(ws)
+                .saturating_add(ctx.saturating_mul(bpt))
+                .saturating_add(WDDM_SAFETY_MARGIN_BYTES)
+        } else {
+            required_bytes(active,weight,ctx,false)
+        };
+        let mut required=base_req.saturating_add(scratch)
             .saturating_add(if draft{extra}else{0});
         if arch=="qwen4exp" && wide_auto && !compact && q4_auto_1024_requested() {
             required=q4_upgrade_budget(required,512,cap).unwrap_or(required);

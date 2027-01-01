@@ -28,6 +28,7 @@ fn muse_label_and_runtime() {
     assert_eq!(quant(id), "Q4_K");
     assert_eq!(quant(&format!("{id}.gguf")), "Q4_K");
     assert_eq!(quant("Qwen3.8-27B-UD-Q4_K_M.gguf"), "Q4_K_M");
+    assert_eq!(quant("gpt-oss-20b-MXFP4.gguf"), "MXFP4");
     let model = json!({"family":family(id),"quant":quant(id),"draft":true,
                        "fitness":{"status":"recommended"}});
     let hip = json!({"amdhip64_7.dll":true,"amd_comgr.dll":true,"rocm_kpack.dll":true});
@@ -41,7 +42,7 @@ fn muse_label_and_runtime() {
 pub fn quant(name:&str)->&'static str{
     let upper=name.to_ascii_uppercase();
     if upper.trim_end_matches(".GGUF").ends_with("-INT4-Q4_K"){return "Q4_K"}
-    ["IQ3_XXS","IQ4_XS","IQ4_NL","Q4_K_XL","Q3_K_M","Q4_K_M","Q4_K_S","Q5_K_M","Q5_K_S","Q6_K","Q8_0","Q4_0","BF16","F16"]
+    ["MXFP4","IQ3_XXS","IQ4_XS","IQ4_NL","Q4_K_XL","Q4_K_P","Q3_K_M","Q3_K_L","Q3_K_S","Q4_K_M","Q4_K_S","Q5_K_M","Q5_K_S","Q5_K_L","Q6_K_L","Q6_K","Q8_0","Q5_1","Q5_0","Q4_1","Q4_0","Q2_K","IQ3_S","IQ3_M","IQ3_XS","IQ4_S","BF16","F16","F32"]
         .into_iter().find(|q|upper.contains(q)).unwrap_or("unknown")
 }
 #[cfg(windows)]
@@ -204,7 +205,30 @@ fn inventory(dir:PathBuf,gpu:&Value)->(Vec<Value>,usize){
     let sys=system();
     for m in models{
         let draft=matches!(m.management,Some(Management::LocalServer{ref args,..}) if args.iter().any(|s|s=="--draft"));
-        found.push(json!({"fitness":crate::catalog::fitness(&m,gpu,&sys),"family":family(&m.id),"quant":quant(&m.id),"draft":draft}));
+        let mut fam = family(&m.id);
+        let mut compat_val = Value::Null;
+        #[cfg(windows)]
+        if let Some(Management::LocalServer{ref args,..}) = m.management {
+            if let Some(file) = args.get(1) {
+                if let Ok(gguf) = crate::gguf::Model::open_any(Path::new(file)) {
+                    if fam == "Other GGUF" {
+                        if let Some(mf) = crate::compat::metadata_family(&gguf) {
+                            fam = mf;
+                        }
+                    }
+                    let rep = crate::compat::check_path(Path::new(file)).unwrap_or_else(|_| crate::compat::check_gguf(&gguf));
+                    compat_val = json!({
+                        "status": rep.status,
+                        "issue_count": rep.issues.len() + rep.dims_issues.len(),
+                    });
+                }
+            }
+        }
+        let mut entry = json!({"fitness":crate::catalog::fitness(&m,gpu,&sys),"family":fam,"quant":quant(&m.id),"draft":draft});
+        if !compat_val.is_null() {
+            entry["compat"] = compat_val;
+        }
+        found.push(entry);
     }
     (found,missing)
 }

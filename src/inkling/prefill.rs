@@ -506,6 +506,8 @@ impl Engine {
             None=>false,Some(v) if v=="0"=>false,Some(v) if v=="1"=>loop_handoff && gpu_snapshot && enable_handoff && enable_ffn_control && self.batch_down
                 && self.math.gpu.as_ref().is_some_and(|g|g.has_planar_loop() && g.has_ffn_handoff() && g.device_routing())
                 && (6..18).all(|l|self.m.tensors.get(&format!("blk.{l}.loop_msg_query.weight")).is_some_and(|t|t.format==0 && t.dims.iter().product::<usize>()==4*2304)
+                    && self.m.tensors.get(&format!("blk.{l}.ffn_gate_up_exps.weight")).is_some_and(|t|t.format==40)
+                    && self.m.tensors.get(&format!("blk.{l}.ffn_down_exps.weight")).is_some_and(|t|t.format==40)
                     && self.math.supports_prefill_down_batch(&format!("blk.{l}.ffn_down_exps.weight"))),
             _=>return Err("INKLING_LOOP_MESSAGES expects 0 or 1".into()),
         };

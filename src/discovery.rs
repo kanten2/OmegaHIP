@@ -149,7 +149,14 @@ fn scan(opts:Options,quiet:bool)->Result<Config>{
         } else if lower.starts_with("mmproj") {
             mmprojs.push((path, vision_family(&lower)));
         } else if !stem.is_empty() {
-            targets.push((path,stem,family(&lower),vision_family(&lower)));
+            let mut vkey = vision_family(&lower);
+            #[cfg(windows)]
+            if vkey.is_none() {
+                if let Ok(gguf) = crate::gguf::Model::open_any(path) {
+                    vkey = crate::compat::metadata_vision_family(&gguf);
+                }
+            }
+            targets.push((path,stem,family(&lower),vkey));
         }
     }
     let mut used=HashSet::new();

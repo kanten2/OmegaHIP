@@ -27,22 +27,80 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 /// GGML tensor quantization block geometry: `(elements_per_block, bytes_per_block)`.
 pub(crate) fn quant_block_layout(format: u32) -> Option<(usize, usize)> {
     match format {
-        0 => Some((1, 4)),     // F32
-        1 => Some((1, 2)),     // F16
-        2 => Some((32, 18)),   // Q4_0
-        8 => Some((32, 34)),   // Q8_0
+        0 => Some((1, 4)),      // F32
+        1 => Some((1, 2)),      // F16
+        2 => Some((32, 18)),    // Q4_0
+        3 => Some((32, 20)),    // Q4_1
+        6 => Some((32, 22)),    // Q5_0
+        7 => Some((32, 24)),    // Q5_1
+        8 => Some((32, 34)),    // Q8_0
+        9 => Some((32, 36)),    // Q8_1
+        10 => Some((256, 84)),  // Q2_K
+        11 => Some((256, 110)), // Q3_K
         12 => Some((256, 144)), // Q4_K
         13 => Some((256, 176)), // Q5_K
         14 => Some((256, 210)), // Q6_K
-        11 => Some((256, 110)), // Q3_K
-        18 => Some((256, 98)), // IQ3_XXS
-        20 => Some((32, 18)), // IQ4_NL
+        15 => Some((256, 292)), // Q8_K
+        16 => Some((256, 66)),  // IQ2_XXS
+        17 => Some((256, 74)),  // IQ2_XS
+        18 => Some((256, 98)),  // IQ3_XXS
+        19 => Some((256, 50)),  // IQ1_S
+        20 => Some((32, 18)),   // IQ4_NL
         21 => Some((256, 110)), // IQ3_S
+        22 => Some((256, 82)),  // IQ2_S
         23 => Some((256, 136)), // IQ4_XS
-        30 => Some((1, 2)),    // BF16
-        39 => Some((32, 17)),  // MXFP4
-        40 => Some((64, 36)),  // NVFP4
+        24 => Some((1, 1)),     // I8
+        25 => Some((1, 2)),     // I16
+        26 => Some((1, 4)),     // I32
+        27 => Some((1, 8)),     // I64
+        28 => Some((1, 8)),     // F64
+        29 => Some((256, 56)),  // IQ1_M
+        30 => Some((1, 2)),     // BF16
+        34 => Some((256, 54)),  // TQ1_0
+        35 => Some((256, 66)),  // TQ2_0
+        39 => Some((32, 17)),   // MXFP4
+        40 => Some((64, 36)),   // NVFP4
         _ => None,
+    }
+}
+
+/// Human-readable GGML quantization type name.
+pub(crate) fn quant_name(format: u32) -> &'static str {
+    match format {
+        0 => "F32",
+        1 => "F16",
+        2 => "Q4_0",
+        3 => "Q4_1",
+        6 => "Q5_0",
+        7 => "Q5_1",
+        8 => "Q8_0",
+        9 => "Q8_1",
+        10 => "Q2_K",
+        11 => "Q3_K",
+        12 => "Q4_K",
+        13 => "Q5_K",
+        14 => "Q6_K",
+        15 => "Q8_K",
+        16 => "IQ2_XXS",
+        17 => "IQ2_XS",
+        18 => "IQ3_XXS",
+        19 => "IQ1_S",
+        20 => "IQ4_NL",
+        21 => "IQ3_S",
+        22 => "IQ2_S",
+        23 => "IQ4_XS",
+        24 => "I8",
+        25 => "I16",
+        26 => "I32",
+        27 => "I64",
+        28 => "F64",
+        29 => "IQ1_M",
+        30 => "BF16",
+        34 => "TQ1_0",
+        35 => "TQ2_0",
+        39 => "MXFP4",
+        40 => "NVFP4",
+        _ => "UNKNOWN",
     }
 }
 
@@ -366,6 +424,16 @@ impl Model {
                     if endoftext_id.is_none() && tok == b"<|endoftext|>" {
                         endoftext_id = Some(i);
                     } else if matches!(tok, b"<|fim_pad|>" | b"<|repo_name|>" | b"<|file_sep|>")
+                        && !extra_eog_ids.contains(&i)
+                    {
+                        extra_eog_ids.push(i);
+                    } else if detected_arch
+                        .as_deref()
+                        .is_some_and(crate::std_transformer::config::is_std_arch)
+                        && (matches!(tok, b"<|eot_id|>" | b"<|end_of_text|>" | b"<|im_end|>" | b"<end_of_turn>")
+                            || (detected_arch.as_deref() == Some("phi3") && tok == b"<|end|>")
+                            || (detected_arch.as_deref() == Some("gpt-oss")
+                                && matches!(tok, b"<|return|>" | b"<|call|>")))
                         && !extra_eog_ids.contains(&i)
                     {
                         extra_eog_ids.push(i);

@@ -25,7 +25,7 @@ impl Text {
             || model.meta.get("tokenizer.ggml.model").and_then(|v| v.as_str()) != Some("gpt2")
             || model.chat_template()!=template || model.vocab_size()!=size
             || !template.is_some_and(|s| s.contains("Reasoning effort is set to ")
-                && s.contains("'<think>' + reasoning + '</think>' + content")
+                && s.contains("<think>") && s.contains("</think>")
                 && s.contains("enable_thinking")) {
             return Err("unsupported Qwen4 text template or vocabulary".into())
         }

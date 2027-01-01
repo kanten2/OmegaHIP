@@ -480,6 +480,26 @@ impl Engine {
         let scales = [self.expert_scales(&gu, scores.len())?, self.expert_scales(&down, scores.len())?];
         let replay = self.replay.get(self.position).filter(|_| i == 0);
         let gate_name = format!("{gu}.weight");
+        let down_name = format!("{down}.weight");
+        if self.trace.is_none()
+            && replay.is_none()
+            && projected.is_none()
+            && std::env::var("INKLING_COMPAT_GPU").as_deref() != Ok("0")
+        {
+            if let Some(out) = self.math.compat_moe_gpu(
+                &self.m,
+                &gate_name,
+                &down_name,
+                x,
+                &ids,
+                &scores,
+                sum,
+                &scales[0],
+                &scales[1],
+            )? {
+                return Ok(out);
+            }
+        }
         let fused = if self.trace.is_none() && replay.is_none() {
             self.math
                 .project_gate_and_situ(&self.m, &gate_name, &ids, x, &scales[0])?
@@ -1411,14 +1431,7 @@ impl Engine {
         }
         let mut counts = std::collections::BTreeMap::new();
         for tensor in model.tensors.values() {
-            let name = match tensor.format {
-                0 => "F32",
-                8 => "Q8_0",
-                13 => "Q5_K",
-                30 => "BF16",
-                40 => "NVFP4",
-                _ => unreachable!(),
-            };
+            let name = crate::gguf::quant_name(tensor.format);
             *counts.entry(name).or_insert(0) += 1;
         }
         eprintln!("GGUF: {} tensors {counts:?}", model.tensors.len());

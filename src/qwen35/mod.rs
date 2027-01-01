@@ -127,65 +127,27 @@ pub(crate) fn validate_small(m:&GgufModel)->Result<()>{
 }
 
 fn dense_embedding_types(layers: usize) -> &'static [u32] {
-    if layers == 64 { &[12, 11] } else { &[12] }
+    crate::compat::qwen35_dense_embedding_types(layers)
 }
 
 #[test]
 fn q3k_embedding_is_27b_only() {
-    assert_eq!(dense_embedding_types(64), &[12, 11]);
-    assert_eq!(dense_embedding_types(32), &[12]);
+    assert!(crate::compat::qwen35_dense_embedding_fast_types(64).contains(&11));
+    assert!(!crate::compat::qwen35_dense_embedding_fast_types(32).contains(&11));
+    assert!(dense_embedding_types(64).contains(&12));
+    assert!(dense_embedding_types(32).contains(&12));
+    assert!(dense_embedding_types(64).contains(&8));
+    assert!(dense_embedding_types(32).contains(&8));
 }
 
 pub(crate) fn validate_q3k(m: &GgufModel) -> Result<()> {
     validate_dense(m, &Dims::from_gguf(m)?)
 }
 
-fn validate_dense(m: &GgufModel, d: &Dims) -> Result<()> {
-    let check = |name: &str, shape: &[usize], types: &[u32]| -> Result<()> {
-        let t = m.info(name)?;
-        if t.dims != shape || !types.contains(&t.format) {
-            return Err(format!("unsupported {name}: {:?} type {}", t.dims, t.format).into());
-        }
-        Ok(())
-    };
-    let n = d.n_embd;
-    let matrix = &[8,11,12,13,14,20,21,23];
-    check("token_embd.weight",&[n,d.vocab],dense_embedding_types(d.n_layer))?;
-    check("output.weight",&[n,d.vocab],&[14])?;
-    check("output_norm.weight",&[n],&[0])?;
-    for i in 0..d.n_layer {
-        let layer = |suffix: &str, shape: &[usize], types: &[u32]| {
-            check(&format!("blk.{i}.{suffix}"),shape,types)
-        };
-        for key in ["attn_norm.weight","post_attention_norm.weight"] {
-            layer(key,&[n],&[0])?;
-        }
-        for key in ["ffn_gate.weight","ffn_up.weight"] {
-            layer(key,&[n,d.ffn],matrix)?;
-        }
-        layer("ffn_down.weight",&[d.ffn,n],matrix)?;
-        if d.is_recurrent(i) {
-            layer("attn_qkv.weight",&[n,d.conv_dim],matrix)?;
-            layer("attn_gate.weight",&[n,d.val_dim],matrix)?;
-            layer("ssm_out.weight",&[d.val_dim,n],matrix)?;
-            for key in ["ssm_alpha.weight","ssm_beta.weight"] {
-                layer(key,&[n,d.h_v],&[8])?;
-            }
-            for key in ["ssm_a","ssm_dt.bias"] {
-                layer(key,&[d.h_v],&[0])?;
-            }
-            layer("ssm_norm.weight",&[d.s],&[0])?;
-            layer("ssm_conv1d.weight",&[4,d.conv_dim],&[0])?;
-        } else {
-            layer("attn_q.weight",&[n,2*d.n_head*d.head_dim],matrix)?;
-            for key in ["attn_k.weight","attn_v.weight"] {
-                layer(key,&[n,d.n_head_kv*d.head_dim],matrix)?;
-            }
-            for key in ["attn_k_norm.weight","attn_q_norm.weight"] {
-                layer(key,&[d.head_dim],&[0])?;
-            }
-            layer("attn_output.weight",&[d.n_head*d.head_dim,n],matrix)?;
-        }
+fn validate_dense(m: &GgufModel, _d: &Dims) -> Result<()> {
+    let report = crate::compat::check_gguf(m);
+    if !report.is_supported() {
+        return Err(report.error_summary().into());
     }
     Ok(())
 }
@@ -214,8 +176,17 @@ enum Mixer {
     },
 }
 
+struct MoeCompatLayer {
+    mix_fmts: [i32; 5],
+    sh_fmts: [i32; 3],
+    gate_stride: i32,
+    up_stride: i32,
+    down_stride: i32,
+}
+
 struct Layer {
     dense_formats: Option<[i32; 5]>,
+    moe_compat: Option<MoeCompatLayer>,
     attn_norm: *mut c_void,
     post_norm: *mut c_void,
     mixer: Mixer,
@@ -388,6 +359,7 @@ pub(crate) struct Qwen35Engine {
     d: Dims,
     _weights: DeviceBuffer,
     token_embd: *mut c_void,
+    token_embd_fmt: i32,
     output_norm: *mut c_void,
     output: *mut c_void,
     output_fmt: i32,
@@ -404,6 +376,8 @@ pub(crate) struct Qwen35Engine {
     pos_3d_buf: Option<DeviceBuffer>,
     decode_fast: u8,
     decode_attn_v2: bool,
+    moe_compat: bool,
+    moe_compat_buf: Option<DeviceBuffer>,
     gemm: Option<DenseGemm>,
     prefill_width: usize,
     clock: u64,
@@ -902,16 +876,22 @@ impl Qwen35Engine {
 
         let mut layers = Vec::with_capacity(d.n_layer);
         let (mut rec_slot, mut attn_slot) = (0usize, 0usize);
+        let mut moe_any_compat = false;
+        let expert_stride = |name: &str| -> Result<i32> {
+            Ok(i32::try_from(m.info(name)?.byte_len()? / d.n_expert)?)
+        };
         for il in 0..d.n_layer {
             let p = |s: &str| format!("blk.{il}.{s}");
             let mixer = if d.is_recurrent(il) {
                 for n in ["attn_qkv.weight", "attn_gate.weight", "ssm_out.weight"] {
-                    check_fmt(&p(n), if dense { &[8,11,12,13,14,20,21,23] } else { &[8] })?;
+                    check_fmt(&p(n), if dense { crate::compat::QWEN35_DENSE_MATRIX_TYPES } else { crate::compat::QWEN35_MOE_DENSE_TYPES })?;
                 }
                 for n in ["ssm_conv1d.weight", "ssm_a", "ssm_dt.bias", "ssm_norm.weight"] {
                     check_fmt(&p(n), &[0])?;
                 }
-                for n in ["ssm_alpha.weight","ssm_beta.weight"] { check_fmt(&p(n), if dense { &[8] } else { &[0] })?; }
+                for n in ["ssm_alpha.weight","ssm_beta.weight"] {
+                    check_fmt(&p(n), if dense { crate::compat::QWEN35_DENSE_SSM_CTRL_TYPES } else { crate::compat::QWEN35_MOE_SSM_CTRL_TYPES })?;
+                }
                 let mx = Mixer::Delta {
                     qkv: dev(&p("attn_qkv.weight"))?,
                     gate: dev(&p("attn_gate.weight"))?,
@@ -928,7 +908,7 @@ impl Qwen35Engine {
                 mx
             } else {
                 for n in ["attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight"] {
-                    check_fmt(&p(n), if dense { &[8,11,12,13,14,20,21,23] } else { &[8] })?;
+                    check_fmt(&p(n), if dense { crate::compat::QWEN35_DENSE_MATRIX_TYPES } else { crate::compat::QWEN35_MOE_DENSE_TYPES })?;
                 }
                 let mx = Mixer::Attn {
                     q: dev(&p("attn_q.weight"))?,
@@ -944,16 +924,23 @@ impl Qwen35Engine {
             };
             if dense {
                 let formats = if d.is_recurrent(il) {
-                    [fmt(&p("attn_qkv.weight"))?,fmt(&p("attn_gate.weight"))?,8,8,fmt(&p("ssm_out.weight"))?]
+                    [
+                        fmt(&p("attn_qkv.weight"))?,
+                        fmt(&p("attn_gate.weight"))?,
+                        fmt(&p("ssm_alpha.weight"))?,
+                        fmt(&p("ssm_beta.weight"))?,
+                        fmt(&p("ssm_out.weight"))?,
+                    ]
                 } else {
                     [fmt(&p("attn_q.weight"))?,fmt(&p("attn_k.weight"))?,fmt(&p("attn_v.weight"))?,0,fmt(&p("attn_output.weight"))?]
                 };
                 for n in ["ffn_gate.weight","ffn_up.weight","ffn_down.weight"] {
-                    check_fmt(&p(n), &[8,11,12,13,14,20,21,23])?;
+                    check_fmt(&p(n), crate::compat::QWEN35_DENSE_MATRIX_TYPES)?;
                 }
                 let null = std::ptr::null_mut();
                 layers.push(Layer {
                     dense_formats: Some(formats),
+                    moe_compat: None,
                     attn_norm: dev(&p("attn_norm.weight"))?, post_norm: dev(&p("post_attention_norm.weight"))?,
                     mixer, router:null, sh_gate_inp:null, gate_sh:null, up_sh:null, down_sh:null,
                     gate_exps:dev(&p("ffn_gate.weight"))?, gate_fmt:fmt(&p("ffn_gate.weight"))?,
@@ -962,36 +949,94 @@ impl Qwen35Engine {
                 });
                 continue;
             }
-            check_fmt(&p("ffn_gate_exps.weight"), &[8, 12, 13, 14])?;
-            check_fmt(&p("ffn_up_exps.weight"), &[8, 12, 13, 14])?;
-            check_fmt(&p("ffn_down_exps.weight"), &[8, 12, 13, 14])?;
+            check_fmt(&p("ffn_gate_exps.weight"), crate::compat::QWEN35_MOE_EXPS_TYPES)?;
+            check_fmt(&p("ffn_up_exps.weight"), crate::compat::QWEN35_MOE_EXPS_TYPES)?;
+            check_fmt(&p("ffn_down_exps.weight"), crate::compat::QWEN35_MOE_EXPS_TYPES)?;
             for n in ["ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"] {
-                check_fmt(&p(n), &[8])?;
+                check_fmt(&p(n), crate::compat::QWEN35_MOE_DENSE_TYPES)?;
             }
             for n in ["attn_norm.weight", "post_attention_norm.weight", "ffn_gate_inp.weight", "ffn_gate_inp_shexp.weight"] {
                 check_fmt(&p(n), &[0])?;
             }
+            let mix_fmts = if d.is_recurrent(il) {
+                [
+                    fmt(&p("attn_qkv.weight"))?,
+                    fmt(&p("attn_gate.weight"))?,
+                    fmt(&p("ssm_alpha.weight"))?,
+                    fmt(&p("ssm_beta.weight"))?,
+                    fmt(&p("ssm_out.weight"))?,
+                ]
+            } else {
+                [
+                    fmt(&p("attn_q.weight"))?,
+                    fmt(&p("attn_k.weight"))?,
+                    fmt(&p("attn_v.weight"))?,
+                    0,
+                    fmt(&p("attn_output.weight"))?,
+                ]
+            };
+            let sh_fmts = [
+                fmt(&p("ffn_gate_shexp.weight"))?,
+                fmt(&p("ffn_up_shexp.weight"))?,
+                fmt(&p("ffn_down_shexp.weight"))?,
+            ];
+            let gate_fmt = fmt(&p("ffn_gate_exps.weight"))?;
+            let up_fmt = fmt(&p("ffn_up_exps.weight"))?;
+            let down_fmt = fmt(&p("ffn_down_exps.weight"))?;
+            let layer_non_fast = if d.is_recurrent(il) {
+                mix_fmts[0] != 8 || mix_fmts[1] != 8 || mix_fmts[2] != 0 || mix_fmts[3] != 0 || mix_fmts[4] != 8
+            } else {
+                mix_fmts[0] != 8 || mix_fmts[1] != 8 || mix_fmts[2] != 8 || mix_fmts[4] != 8
+            } || sh_fmts.iter().any(|&f| f != 8)
+                || !matches!(gate_fmt, 8 | 12 | 13 | 14)
+                || !matches!(up_fmt, 8 | 12 | 13 | 14)
+                || !matches!(down_fmt, 8 | 12 | 13 | 14);
+            if layer_non_fast {
+                moe_any_compat = true;
+            }
             layers.push(Layer {
                 dense_formats: None,
+                moe_compat: Some(MoeCompatLayer {
+                    mix_fmts,
+                    sh_fmts,
+                    gate_stride: expert_stride(&p("ffn_gate_exps.weight"))?,
+                    up_stride: expert_stride(&p("ffn_up_exps.weight"))?,
+                    down_stride: expert_stride(&p("ffn_down_exps.weight"))?,
+                }),
                 attn_norm: dev(&p("attn_norm.weight"))?,
                 post_norm: dev(&p("post_attention_norm.weight"))?,
                 mixer,
                 router: dev(&p("ffn_gate_inp.weight"))?,
                 sh_gate_inp: dev(&p("ffn_gate_inp_shexp.weight"))?,
                 gate_exps: dev(&p("ffn_gate_exps.weight"))?,
-                gate_fmt: fmt(&p("ffn_gate_exps.weight"))?,
+                gate_fmt,
                 up_exps: dev(&p("ffn_up_exps.weight"))?,
-                up_fmt: fmt(&p("ffn_up_exps.weight"))?,
+                up_fmt,
                 down_exps: dev(&p("ffn_down_exps.weight"))?,
-                down_fmt: fmt(&p("ffn_down_exps.weight"))?,
+                down_fmt,
                 gate_sh: dev(&p("ffn_gate_shexp.weight"))?,
                 up_sh: dev(&p("ffn_up_shexp.weight"))?,
                 down_sh: dev(&p("ffn_down_shexp.weight"))?,
             });
         }
-        check_fmt("token_embd.weight", if dense { dense_embedding_types(d.n_layer) } else { &[8] })?;
-        check_fmt("output.weight", &[8, 12, 13, 14])?;
+        check_fmt("token_embd.weight", if dense { dense_embedding_types(d.n_layer) } else { crate::compat::QWEN35_MOE_EMBED_TYPES })?;
+        check_fmt("output.weight", if dense { crate::compat::QWEN35_DENSE_OUTPUT_TYPES } else { crate::compat::QWEN35_MOE_OUTPUT_TYPES })?;
         check_fmt("output_norm.weight", &[0])?;
+        if !dense {
+            let te_fmt = fmt("token_embd.weight")?;
+            let out_fmt = fmt("output.weight")?;
+            if te_fmt != 8 || !matches!(out_fmt, 8 | 12 | 13 | 14) {
+                moe_any_compat = true;
+            }
+        }
+        let moe_compat = !dense && (moe_any_compat || std::env::var("QWEN35_FORCE_COMPAT").as_deref() == Ok("1"));
+        let moe_compat_buf = if moe_compat {
+            eprintln!("QWEN35MOE compat mode active (generic quant fallback via compat-quant)");
+            let _ = hip.compat_kernels()?;
+            Some(hip.alloc(((d.top_k + 1) * (2 * d.ffn + d.n_embd)) * 4)?)
+        } else {
+            None
+        };
 
         let compact=std::env::var("QWEN35_COMPACT").as_deref()==Ok("1");
         let cache_slots=if compact{1}else{cache_slots};
@@ -1016,11 +1061,12 @@ impl Qwen35Engine {
             && hip.kernels.gqa_batch.is_some() && is_gfx1100
             && std::env::var("QWEN35_GEMM_PREFILL").as_deref()==Ok("1") {
             Some(DenseGemm::new(&hip)?)
-        } else if !dense && !compact && is_gfx1100
+        } else if !dense && !moe_compat && !compact && is_gfx1100
             && std::env::var("QWEN35_MOE_GEMM").as_deref()==Ok("1") {
             Some(DenseGemm::new(&hip)?)
         } else { None };
-        let prefill_width = if compact { 32 }
+        let prefill_width = if moe_compat { 1 }
+            else if compact { 32 }
             else if gemm.is_some() { if dense { GEMM_ROWS } else { 256 } }
             else { MAX_BATCH };
         if dense && matches!(d.n_layer, 32 | 64) {
@@ -1062,6 +1108,7 @@ impl Qwen35Engine {
         );
         let engine = Self {
             token_embd: dev("token_embd.weight")?,
+            token_embd_fmt: fmt("token_embd.weight")?,
             output_norm: dev("output_norm.weight")?,
             output: dev("output.weight")?,
             output_fmt: fmt("output.weight")?,
@@ -1073,7 +1120,7 @@ impl Qwen35Engine {
             scratch,
             active: Some(active),
             parked: Vec::new(),
-            decode_fast, decode_attn_v2, gemm, prefill_width,
+            decode_fast, decode_attn_v2, moe_compat, moe_compat_buf, gemm, prefill_width,
             max_slots: budget.max_slots,
             ram_budget_bytes: budget.ram_budget_bytes,
             pinned_budget_bytes: budget.pinned_budget_bytes,
@@ -1319,6 +1366,11 @@ impl Qwen35Engine {
         }
         macro_rules! project {
             ($w:expr,$fmt:expr,$x:expr,$y:expr,$cols:expr,$rows:expr,$res:expr,$op:expr) => {{
+                if !crate::compat::QWEN35_DENSE_MATRIX_FAST_TYPES.contains(&($fmt as u32)) {
+                    let ck = hip.compat_kernels()?;
+                    launch!(hip, ck.proj_any, (($rows).div_ceil(4) as u32, mi, 1), (128, 1, 1), 0, stream;
+                        $w, $fmt, $x, $y, ($cols) as i32, ($rows) as i32, $res, $op as i32)?;
+                } else {
                 let batch = k.dense_batch.get($fmt as usize).copied().flatten()
                     .filter(|&(_, tile)| m > 8 && mi >= tile && ($cols)%256 == 0);
                 if let Some((func, tile)) = batch {
@@ -1363,15 +1415,22 @@ impl Qwen35Engine {
                     launch!(hip, func, (($rows).div_ceil(threads/lanes) as u32, grid_y, 1), (threads as u32,1,1), 0, stream;
                         $w, $fmt, $x, $y, ($cols) as i32, ($rows) as i32, $res, $op as i32)?;
                 }
+                }
             }};
         }
-        if let Some([embed,..]) = k.dense {
+        if self.moe_compat || !matches!(self.token_embd_fmt, 8 | 11 | 12) {
+            let ck = hip.compat_kernels()?;
+            launch!(hip, ck.embed_any, ((d.n_embd / 32) as u32, mi, 1), (32, 1, 1), 0, stream;
+                self.token_embd, self.token_embd_fmt, d_tokens, s.hidden.ptr(), ne, d.vocab as i32, 1i32)?;
+        } else if self.token_embd_fmt == 8 {
+            launch!(hip, k.embed_q8_0, ((d.n_embd / 32) as u32, mi, 1), (32, 1, 1), 0, stream;
+                self.token_embd, d_tokens, s.hidden.ptr(), ne, d.vocab as i32)?;
+        } else if let Some([embed,..]) = k.dense {
             launch!(hip, embed, (d.n_embd.div_ceil(256) as u32,mi,1), (256,1,1), 0, stream;
                 self.token_embd,d_tokens,s.hidden.ptr(),ne,d.vocab as i32)?;
         } else {
-        launch!(hip, k.embed_q8_0, ((d.n_embd / 32) as u32, mi, 1), (32, 1, 1), 0, stream;
-            self.token_embd, d_tokens, s.hidden.ptr(), ne, d.vocab as i32)?;
-
+            launch!(hip, k.embed_q8_0, ((d.n_embd / 32) as u32, mi, 1), (32, 1, 1), 0, stream;
+                self.token_embd, d_tokens, s.hidden.ptr(), ne, d.vocab as i32)?;
         }
         if let Some((overrides, _)) = vision_override {
             if !overrides.is_empty() {
@@ -1461,6 +1520,19 @@ impl Qwen35Engine {
                             launch!(hip,k.dense.unwrap()[2],(1,mi,1),(d.h_v as u32,1,1),0,stream;
                                 s.g.ptr(),*ssm_a,*dt_bias,d.h_v as i32)?;
                         }
+                    } else if self.moe_compat {
+                        let mc = layer.moe_compat.as_ref().ok_or("missing moe_compat metadata")?;
+                        let ck = hip.compat_kernels()?;
+                        launch!(hip, ck.proj_any, (d.conv_dim.div_ceil(4) as u32, mi, 1), (128, 1, 1), 0, stream;
+                            *qkv, mc.mix_fmts[0], s.xq8.ptr(), s.qkv.ptr(), ne, d.conv_dim as i32, null, 0i32)?;
+                        launch!(hip, ck.proj_any, (d.val_dim.div_ceil(4) as u32, mi, 1), (128, 1, 1), 0, stream;
+                            *gate, mc.mix_fmts[1], s.xq8.ptr(), s.z.ptr(), ne, d.val_dim as i32, null, 0i32)?;
+                        launch!(hip, ck.proj_any, (d.h_v.div_ceil(4) as u32, mi, 1), (128, 1, 1), 0, stream;
+                            *alpha, mc.mix_fmts[2], s.xq8.ptr(), s.g.ptr(), ne, d.h_v as i32, null, 0i32)?;
+                        launch!(hip, ck.proj_any, (d.h_v.div_ceil(4) as u32, mi, 1), (128, 1, 1), 0, stream;
+                            *beta, mc.mix_fmts[3], s.xq8.ptr(), s.beta.ptr(), ne, d.h_v as i32, null, 1i32)?;
+                        launch!(hip, ck.ssm_decay, (1, mi, 1), (64, 1, 1), 0, stream;
+                            s.g.ptr(), *ssm_a, *dt_bias, d.h_v as i32)?;
                     } else if let Some(g) = gemm.filter(|g| g.parts & DELTA_GEMM != 0 && d.n_embd % 256 == 0 && d.conv_dim % 128 == 0 && d.val_dim % 128 == 0) {
                         mark!("delta_norm");
                         g.project(hip, s, stream, m, *qkv, 8, s.xq8.ptr(), s.qkv.ptr(), d.n_embd, d.conv_dim, null, 0)?;
@@ -1550,6 +1622,11 @@ impl Qwen35Engine {
                     if let Some(f) = layer.dense_formats {
                         mark!("delta_pack");
                         mix_project!(*ssm_out,f[4],s.mix_q8.ptr(),s.hidden_attn.ptr(),d.val_dim,d.n_embd,s.hidden.ptr(),0);
+                    } else if self.moe_compat {
+                        let mc = layer.moe_compat.as_ref().ok_or("missing moe_compat metadata")?;
+                        let ck = hip.compat_kernels()?;
+                        launch!(hip, ck.proj_any, (d.n_embd.div_ceil(4) as u32, mi, 1), (128, 1, 1), 0, stream;
+                            *ssm_out, mc.mix_fmts[4], s.mix_q8.ptr(), s.hidden_attn.ptr(), d.val_dim as i32, ne, s.hidden.ptr(), 0i32)?;
                     } else if let Some(g) = gemm.filter(|g| g.parts & DELTA_GEMM != 0 && d.val_dim % 256 == 0 && d.n_embd % 128 == 0) {
                         g.project(hip, s, stream, m, *ssm_out, 8, s.mix_q8.ptr(), s.hidden_attn.ptr(), d.val_dim, d.n_embd, s.hidden.ptr(), 0)?;
                     } else if let Some(mf) = k.moe_fast.as_ref().filter(|_| m == 1) {
@@ -1588,6 +1665,15 @@ impl Qwen35Engine {
                             mix_project!(*wv,f[2],s.xq8.ptr(),s.v.ptr(),d.n_embd,kvd,null,0);
                             mark!("full_v");
                         }
+                    } else if self.moe_compat {
+                        let mc = layer.moe_compat.as_ref().ok_or("missing moe_compat metadata")?;
+                        let ck = hip.compat_kernels()?;
+                        launch!(hip, ck.proj_any, (qgd.div_ceil(4) as u32, mi, 1), (128, 1, 1), 0, stream;
+                            *q, mc.mix_fmts[0], s.xq8.ptr(), s.qg.ptr(), ne, qgd as i32, null, 0i32)?;
+                        launch!(hip, ck.proj_any, (kvd.div_ceil(4) as u32, mi, 1), (128, 1, 1), 0, stream;
+                            *wk, mc.mix_fmts[1], s.xq8.ptr(), s.k.ptr(), ne, kvd as i32, null, 0i32)?;
+                        launch!(hip, ck.proj_any, (kvd.div_ceil(4) as u32, mi, 1), (128, 1, 1), 0, stream;
+                            *wv, mc.mix_fmts[2], s.xq8.ptr(), s.v.ptr(), ne, kvd as i32, null, 0i32)?;
                     } else if let Some(g) = gemm.filter(|g| g.parts & FULL_GEMM != 0 && d.n_embd % 256 == 0 && qgd % 128 == 0 && kvd % 128 == 0) {
                         g.project(hip, s, stream, m, *q, 8, s.xq8.ptr(), s.qg.ptr(), d.n_embd, qgd, null, 0)?;
                         g.project(hip, s, stream, m, *wk, 8, s.xq8.ptr(), s.k.ptr(), d.n_embd, kvd, null, 0)?;
@@ -1706,6 +1792,11 @@ impl Qwen35Engine {
                     }
                     if let Some(f) = layer.dense_formats {
                         mix_project!(*out,f[4],s.mix_q8.ptr(),s.hidden_attn.ptr(),in_dim,d.n_embd,s.hidden.ptr(),0);
+                    } else if self.moe_compat {
+                        let mc = layer.moe_compat.as_ref().ok_or("missing moe_compat metadata")?;
+                        let ck = hip.compat_kernels()?;
+                        launch!(hip, ck.proj_any, (d.n_embd.div_ceil(4) as u32, mi, 1), (128, 1, 1), 0, stream;
+                            *out, mc.mix_fmts[4], s.mix_q8.ptr(), s.hidden_attn.ptr(), in_dim as i32, ne, s.hidden.ptr(), 0i32)?;
                     } else if let Some(g) = gemm.filter(|g| g.parts & FULL_GEMM != 0 && in_dim % 256 == 0 && d.n_embd % 128 == 0) {
                         g.project(hip, s, stream, m, *out, 8, s.mix_q8.ptr(), s.hidden_attn.ptr(), in_dim, d.n_embd, s.hidden.ptr(), 0)?;
                     } else if let Some(mf) = k.moe_fast.as_ref().filter(|_| m == 1) {
@@ -1835,7 +1926,7 @@ impl Qwen35Engine {
                 dump(index,"l_out",&s.hidden,d.n_embd)?;
                 continue;
             }
-            if let Some(mf) = k.moe_fast.as_ref().filter(|_| m == 1) {
+            if let Some(mf) = k.moe_fast.as_ref().filter(|_| m == 1 && !self.moe_compat) {
                 launch!(hip, mf.moe_router_scores_w1, ((d.n_expert + 1) as u32, 1, 1), (32, 1, 1), 0, stream;
                     layer.router, layer.sh_gate_inp, s.xnorm.ptr(), s.scores_moe.ptr(), ne, d.n_expert as i32)?;
                 launch!(hip, mf.moe_top8_select_w1, (1, 1, 1), (256, 1, 1), 0, stream;
@@ -1853,7 +1944,42 @@ impl Qwen35Engine {
             dump(index, "ffn_moe_logits", &s.scores_moe, d.n_expert)?;
             dump(index, "ffn_moe_topk", &s.top_ids, d.top_k)?;
             mark!("router");
-            if let Some([gate, down]) = probe {
+            if self.moe_compat {
+                let mc = layer.moe_compat.as_ref().ok_or("missing moe_compat metadata")?;
+                let cbuf = self.moe_compat_buf.as_ref().ok_or("missing moe_compat_buf")?;
+                let ck = hip.compat_kernels()?;
+                let gate_bytes = slots * d.ffn * 4;
+                let up_off = gate_bytes;
+                let down_off = 2 * gate_bytes;
+                let gate_ptr = cbuf.ptr();
+                let up_ptr = cbuf.offset(up_off);
+                let down_ptr = cbuf.offset(down_off);
+                let sh_ff_off = d.top_k * d.ffn * 4;
+                let sh_d_off = d.top_k * d.n_embd * 4;
+                // Routed Gate / Up (slots 0..top_k)
+                launch!(hip, ck.moe_any, (d.ffn.div_ceil(4) as u32, 1, d.top_k as u32), (128, 1, 1), 0, stream;
+                    layer.gate_exps, layer.gate_fmt, s.xq8.ptr(), gate_ptr, ne, d.ffn as i32, s.top_ids.ptr(), 0i32, mc.gate_stride)?;
+                launch!(hip, ck.moe_any, (d.ffn.div_ceil(4) as u32, 1, d.top_k as u32), (128, 1, 1), 0, stream;
+                    layer.up_exps, layer.up_fmt, s.xq8.ptr(), up_ptr, ne, d.ffn as i32, s.top_ids.ptr(), 0i32, mc.up_stride)?;
+                // Shared Gate / Up (slot top_k)
+                launch!(hip, ck.proj_any, (d.ffn.div_ceil(4) as u32, 1, 1), (128, 1, 1), 0, stream;
+                    layer.gate_sh, mc.sh_fmts[0], s.xq8.ptr(), cbuf.offset(sh_ff_off), ne, d.ffn as i32, null, 0i32)?;
+                launch!(hip, ck.proj_any, (d.ffn.div_ceil(4) as u32, 1, 1), (128, 1, 1), 0, stream;
+                    layer.up_sh, mc.sh_fmts[1], s.xq8.ptr(), cbuf.offset(up_off + sh_ff_off), ne, d.ffn as i32, null, 0i32)?;
+                // SwiGLU + CompatQ8Act pack for all top_k + 1 slots -> s.inter_q8
+                launch!(hip, ck.moe_swiglu_pack, ((d.ffn / 32).div_ceil(8) as u32, slots as u32, 1), (256, 1, 1), 0, stream;
+                    gate_ptr, up_ptr, s.inter_q8.ptr(), d.ffn as i32)?;
+                mark!("gate_up");
+                // Routed Down (slots 0..top_k) + Shared Down (slot top_k)
+                launch!(hip, ck.moe_any, (d.n_embd.div_ceil(4) as u32, 1, d.top_k as u32), (128, 1, 1), 0, stream;
+                    layer.down_exps, layer.down_fmt, s.inter_q8.ptr(), down_ptr, d.ffn as i32, ne, s.top_ids.ptr(), 1i32, mc.down_stride)?;
+                let sh_inter = s.inter_q8.offset(d.top_k * (d.ffn / 32) * Q8_BLOCK_BYTES);
+                launch!(hip, ck.proj_any, (d.n_embd.div_ceil(4) as u32, 1, 1), (128, 1, 1), 0, stream;
+                    layer.down_sh, mc.sh_fmts[2], sh_inter, cbuf.offset(down_off + sh_d_off), d.ffn as i32, ne, null, 0i32)?;
+                // Weighted merge + residual add -> s.hidden
+                launch!(hip, ck.moe_merge_add, (d.n_embd.div_ceil(256) as u32, 1, 1), (256, 1, 1), 0, stream;
+                    s.hidden.ptr(), s.hidden_attn.ptr(), down_ptr, s.top_w.ptr(), ne, slots as i32)?;
+            } else if let Some([gate, down]) = probe {
                 dump(index, "gate_input", &s.xq8, d.n_embd / 32 * 10)?;
                 launch!(hip, gate, ((d.ffn / 32) as u32, (d.top_k + 1) as u32, mi), (256, 1, 1), lds_embd, stream;
                     layer.gate_exps, layer.gate_fmt, layer.up_exps, layer.up_fmt, layer.gate_sh, layer.up_sh,
@@ -1931,7 +2057,12 @@ impl Qwen35Engine {
             }
             let groups = d.vocab.div_ceil(16) as u32;
             mark!("head_norm");
-            if let Some(mf) = k.moe_fast.as_ref() {
+            if self.moe_compat || !matches!(self.output_fmt, 8 | 12 | 13 | 14) {
+                let ck = hip.compat_kernels()?;
+                launch!(hip, ck.vocab_any, (groups, 1, 1), (128, 1, 1), 0, stream;
+                    self.output, self.output_fmt, s.final_q8.ptr(), s.logits.ptr(), s.groups.ptr(),
+                    d.vocab as i32, ne)?;
+            } else if let Some(mf) = k.moe_fast.as_ref() {
                 launch!(hip, mf.vocab_proj_w1, (groups, 1, 1), (128, 1, 1), lds_embd, stream;
                     self.output, self.output_fmt, s.final_q8.ptr(), s.logits.ptr(), s.groups.ptr(),
                     d.vocab as i32, ne)?;

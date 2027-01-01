@@ -2,9 +2,11 @@
 
 Given a repository URL, aim for one working local conversation. Use the [English guide](../README.md) or [日本語](../README.ja.md) for the exact filenames and PowerShell tests. Keep a record of what you started and verified.
 
-## v0.1.8
+## v0.1.9
 
-Qwen4 and Muse can reuse shared prompt prefixes in RAM. Start with Standard. Fast can shorten input processing and may change answers. Qwen4 Standard on RX 7900 XTX uses Block-32 rounding. To compare against the previous order, set `QWEN4_B32_EXACT=0` before starting in Standard. Anthropic Messages clients can use `POST /v1/messages` for JSON or streaming.
+OmegaHIP v0.1.9 expands support to **16 architectures and 20 GGML tensor formats** (`F32` through `MXFP4`). Compatibility depends on tensor types and dimensions. Alongside the five flagship engines (`qwen35`, `qwen35moe`, `qwen4exp`, `muse-glimmer`, `inkling2_loop`), the new universal `StdTransformer` backend runs `llama`, `qwen2`, `qwen3`, `qwen3moe`, `gemma2`, `gemma3`, `mistral3`, `qwen2moe`, `phi3`, `gpt-oss`, and `deepseek2` (both Absorbed MLA and Legacy Unabsorbed MLA) with 8-format `sudot4` Fast kernels + HIP Graph, 3-tier multi-slot KV Prefix Cache (GPU Live + Host RAM + NVMe `.okv`), and 4K–16K batched prefill. Run `omega-hip.exe inspect-compat <model.gguf>` (add `--json`) before loading to verify every tensor's quantization and `Fast`/`Compat`/`Unsupported` status without touching the GPU.
+
+Qwen4 and Muse continue to reuse shared prompt prefixes in RAM. Start with Standard. Fast can shorten input processing and may change answers. Qwen4 Standard on RX 7900 XTX uses Block-32 rounding (`QWEN4_B32_EXACT=0` to revert). Anthropic Messages clients can use `POST /v1/messages` for JSON or streaming.
 
 Images require a matching projector (`mmproj`). FP16 WMMA on RDNA3 can change OCR and answers. Set `OMEGA_VISION_WMMA=0` before starting to revert the vision path. Text hash comparisons do not cover images.
 
@@ -17,10 +19,10 @@ Embedding checks cover BGE-small-en-v1.5 F16 in English. Other models and langua
 
 The built-in UI defaults to Japanese for Japanese browser locales and English otherwise. A manual selection at the top right overrides this for the same origin when storage is available. Look for “GPU load complete” or “GPU へのロード完了”. Changing the interface language does not set the response language.
 
-Download the Windows ZIP and its .zip.sha256 from the [official release](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.8). Before extraction, run this line in PowerShell in the download folder. Continue only if it prints **True** and you trust the source. A checksum alone cannot identify the publisher.
+Download the Windows ZIP and its .zip.sha256 from the [official release](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.9). Before extraction, run this line in PowerShell in the download folder. Continue only if it prints **True** and you trust the source. A checksum alone cannot identify the publisher.
 
 ~~~powershell
-$z='omega-hip-v0.1.8-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
+$z='omega-hip-v0.1.9-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
 ~~~
 
 The executable is unsigned. If SmartScreen warns about an unrecognized app, check the filename and source before choosing **More info → Run anyway**. Stop on errors, a policy block or a malware alert. Keep protection enabled.
@@ -76,7 +78,7 @@ On the RX 7900 XTX, 16/16 two-turn checks reused the prefix across four Qwen mod
 
 ## Before downloading
 
-1. Confirm the repository, tag and destination. Prefer its Windows x64 release over a source build. For v0.1.8 look for `omega-hip-v0.1.8-windows-x64.zip` and `omega-hip-v0.1.8-windows-x64.zip.sha256`. Compare the ZIP hash with the first field of the sidecar. Stop on mismatch. If assets are missing, check for a user-provided local copy and report what is missing. Do not substitute an unrelated binary.
+1. Confirm the repository, tag and destination. Prefer its Windows x64 release over a source build. For v0.1.9 look for `omega-hip-v0.1.9-windows-x64.zip` and `omega-hip-v0.1.9-windows-x64.zip.sha256`. Compare the ZIP hash with the first field of the sidecar. Stop on mismatch. If assets are missing, check for a user-provided local copy and report what is missing. Do not substitute an unrelated binary.
 2. Check the Radeon model, dedicated VRAM, RAM, Windows driver and free space. First locate the user's existing weights. Before large downloads confirm model, quantization, source, license, destination and total size including all shards, optional drafts and temporary copies. Do not silently download every model or overwrite existing files.
 3. Inspect and extract the archive into a new directory. Look for trusted HIP installations via HIP_PATH, AMD ROCm version folders under Program Files and PATH. Setup checks these sources and ROCM_PATH. Serving uses the runtime search order in the README. Use a matched set from the README. The file-drop launcher requires runtime/bin next to the executable.
 4. Never stop another inference process, reclaim a busy GPU, change firewall rules or enable Docker features without authorization. Follow applicable GPU coordination rules. If GPU availability cannot be verified, perform only offline checks and report what remains. If 19488 is occupied, use a verified free loopback port with `--listen`. Do not mistake another listener for your server.

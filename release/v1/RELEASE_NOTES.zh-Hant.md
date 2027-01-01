@@ -1,56 +1,49 @@
-# OmegaHIP v0.1.8 for Windows x64
+# OmegaHIP v0.1.9 for Windows x64
 
-**加快 Qwen4 和 Muse 的長文輸入，支援共用前綴快取與 Anthropic Messages API**
+**16 種架構 · 20 種 GGML 量化、通用 StdTransformer 高速引擎、三層 KV 前綴快取與 4K–16K 批次 Prefill**
 
-建議先使用標準模式。閱讀長篇文件時，可在聊天輸入列選擇高速模式。高速模式會改變捨入方式，答案也可能改變。
+原有五個系列的專用 HIP 核心未變更。 相容性取決於張量類型與形狀。載入前請檢查每個 GGUF。快速預填可能改變生成內容。 `omega-hip.exe inspect-compat <model.gguf>`
 
-![適用於 Windows 與 AMD Radeon 的 OmegaHIP v0.1.8](https://github.com/kanten2/OmegaHIP/raw/79a32553a127d8413480d002c3351b244be069c7/docs/images/v018-promo-01-hero-zh-Hant.png)
+![OmegaHIP v0.1.9](https://github.com/kanten2/OmegaHIP/raw/refs/tags/v0.1.9/docs/images/v019-promo-01-hero-zh-Hant.png)
 
-## 32K 輸入處理
+## RX 7900 XTX 實測亮點（StdTransformer 高速 + Graph）
 
-RX 7900 XTX 24 GiB · T = 0 · E7 `78194915` · llama-benchy · ctx 33792 · Qwen4 thinking off / Muse low
+RX 7900 XTX 24 GiB · T = 0 · ABBA · Phase 6-B / 7-A / 7-B / 8-A / 8-B
 
-| 模型 | 標準 | 高速 |
-|---|---:|---:|
-| Qwen4-35B-A3B UD-IQ4_XS | 3334 | **5008** |
-| Muse Glimmer 1.5 30B INT4-Q4_K | 790 | **1397** |
+| 模型（架構） | 生成速度 Fast+Graph | 相較相容模式 | 4K / 16K 預填 | 第二輪前綴重用 |
+|---|---:|---:|---:|---:|
+| `Gemma-2-2B-it` (`gemma2`) | **215.0 tok/s** | 5.90× | — | — |
+| `Ministral-3-3B` (`mistral3`) | **200.7 tok/s** | 7.12× | — | — |
+| `Llama-3.2-3B` (`llama`) | **192.8 tok/s** | 6.57× | **2,474** (4K, 7.18×) / **845 tok/s** (16K, 9.59×, `-150.3 s`) | **7.72×** (`705 → 91 ms`) |
+| `gpt-oss-20b-MXFP4` (`gpt-oss`) | **191.7 tok/s** | 5.52× | **918 tok/s** (4K, 4.53×, `-13.2 s`) | **24.14×** (`2,240 → 93 ms`) |
+| `Qwen3-4B` (`qwen3`) | **180.0 tok/s** | 7.74× | **1,614 tok/s** (4K, 8.06×, `-14.9 s`) | — |
+| `Phi-4-mini` (`phi3`) | **170.3 tok/s** | 6.93× | — | — |
+| `DeepSeek-Coder-V2-Lite` (`deepseek2` Legacy MLA) | **147.0 tok/s** | 3.79× | — | — |
+| `Qwen3-30B-A3B` (`qwen3moe` `IQ4_XS`) | **130.2 tok/s** | 4.25× | — | — |
+| `GLM-4.7-Flash` 30B-A3B (`deepseek2` Absorbed MLA) | **92.7 tok/s** | 4.80× | **743** (4K, 9.94×) / **319 tok/s** (16K, 11.05×, `-467.4 s`) | **20.33×** (`2,790 → 137 ms`) |
 
-E7 測試版執行兩次的平均輸入速度，單位為 token/s。每次輸入 32,768 個詞元，關閉推測解碼和 KV 重用。
-
-[32K 輸入處理 · RX 7900 XTX](../../docs/images/v018-prefill-en.png)
+![OmegaHIP v0.1.9 RX 7900 XTX 實測圖](../../docs/images/v019-compat-en.png)
 
 ## 主要更新
 
-- 在 RX 7900 XTX 上，Qwen4 標準模式採用 Block-32。使用五層 Q4_K_M 草稿模型時，DFlash 2 在驗證多個候選詞元時共用權重。Muse Glimmer 加快了高速模式的長文輸入，並修正標準模式搭配 DFlash 2 處理 32K 輸入時的穩定性問題。
-- 記憶體預算允許時，Qwen4 和 Muse 可重用多個請求的共同前綴。相容的用戶端可透過 `POST /v1/messages` 取得 JSON 或串流回應。
+- **16 種架構 · 20 種 GGML 量化（`F32` 至 `MXFP4`）**：新增通用 `StdTransformer` 引擎支援 `llama`/`qwen2`/`qwen3`/`qwen3moe`/`gemma2`/`gemma3`/`mistral3`/`qwen2moe`/`phi3`/`gpt-oss`（`MXFP4` + Harmony）/`deepseek2`（Absorbed & Legacy MLA），並為 5 款既有引擎啟用 20 量化 `compat-quant` 回退與 `inspect-compat` 預檢指令。
+- **8 種 `sudot4` 高速核 + Dense/MoE/MLA HIP Graph**：12 款真實 GGUF 解碼達 **`92.7–215.0 tok/s`**（相對 Compat **`3.79×–7.74×`**），Graph 開關誤差 `0.0`。
+- **三層多槽 KV 前綴快取與 4K–16K 高速 Prefill**：GPU + 優先保護 RAM + NVMe `.okv` 使 Open WebUI 背景任務插隊後的第 2 輪 Prefill 提速 **`7.72×–24.14×`**；無屏障 Wave32 注意力 + Marlin/FP16 WMMA + 分組 MoE 使 4K–16K Prefill 提速 **`4.53×–11.05×`**（`GLM-4.7-Flash` 16K 節省 `467.4 秒`）。
 
-![Qwen4 生成 Python 程式碼的速度為 334.2 tok/s。32K 輸入標準及高速模式下，Qwen4 為 3,334 和 5,008 tok/s，Muse 為 790 和 1,397 tok/s。](https://github.com/kanten2/OmegaHIP/raw/79a32553a127d8413480d002c3351b244be069c7/docs/images/v018-promo-02-speed-zh-Hant.png)
+![OmegaHIP v0.1.9 engine and verification](https://github.com/kanten2/OmegaHIP/raw/refs/tags/v0.1.9/docs/images/v019-promo-03-engine-zh-Hant.png)
 
-## 回答品質檢測
+## 安裝或升級
 
-Qwen4-35B-A3B UD-IQ4_XS · E7 `78194915` · T = 0 · ctx 33792 · thinking / MTP / DFlash 2 OFF
-
-| 答對題數 | 原有方式 | 標準 | 高速 |
-|---|---:|---:|---:|
-| HumanEval | 156/164 | 151/164 | 154/164 |
-| GSM8K | 481/500 | 479/500 | 481/500 |
-| JCommonsenseQA | 456/500 | 452/500 | 451/500 |
-| 32K Multi-Needle | 50/50 | 50/50 | 50/50 |
-
-另一次 Qwen4 測試比較了原有捨入順序、標準和高速模式。按指定順序找出長文中三組編號的任務，三種方式均答對 50/50 題。程式碼以聊天形式產生，採用 HumanEval 官方測試評分。各方式的答案可能不同。若要使用原有捨入順序，請在啟動前設定 `QWEN4_B32_EXACT=0` 並選擇標準模式。
-
-![自行開發的 HIP 核心與 120,931,840 個 FP32 logits 的位元一致性驗證](https://github.com/kanten2/OmegaHIP/raw/79a32553a127d8413480d002c3351b244be069c7/docs/images/v018-promo-03-engine-zh-Hant.png)
-
-## 安裝與升級
-
-1. 從同一發布頁下載 `omega-hip-v0.1.8-windows-x64.zip` 及其 `.sha256` 檔案，於保存目錄執行以下 PowerShell 指令，僅於回傳 `True` 時繼續：
+1. 從同一發布頁下載 `omega-hip-v0.1.9-windows-x64.zip` 及其 `.sha256` 檔案，於保存目錄執行以下 PowerShell 指令，僅於回傳 `True` 時繼續：
 
 ~~~powershell
-$z='omega-hip-v0.1.8-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
+$z='omega-hip-v0.1.9-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
 ~~~
 
-2. 解壓至新資料夾並保留舊版直至確認可用。執行檔未簽署；若出現 SmartScreen 提示，請確認來源與檔名後選擇 **其他資訊 → 仍要執行**。
-3. 請保留既有 GGUF 模型與相容執行時期 DLL（缺少時可先執行 `.\omega-hip.exe setup --dry-run` 再執行 `.\omega-hip.exe setup --apply`）。
-4. 將模型放入 `models/`，執行 `.\omega-hip.exe doctor --report`，然後啟動 `start-webui.bat`（預設埠 `19488`）。
+2. 解壓縮至新資料夾，確認正常運作前保留舊版。
+3. 沿用既有 GGUF 與執行期 DLL（或執行 `.\omega-hip.exe setup --dry-run` 後執行 `.\omega-hip.exe setup --apply`）。
+4. 將模型放入 `models/`，執行 `.\omega-hip.exe doctor --report`，雙擊 `start-webui.bat`（連接埠 `19488`）。
 
-![功能與四步驟安裝指南](https://github.com/kanten2/OmegaHIP/raw/79a32553a127d8413480d002c3351b244be069c7/docs/images/v018-promo-04-start-zh-Hant.png)
+目前僅於 RX 7900 XTX（24 GiB）完成實機驗證，其他 RDNA3/RDNA4 顯示卡為實驗支援（RDNA4 停用 WMMA）。
+
+![OmegaHIP v0.1.9 quickstart](https://github.com/kanten2/OmegaHIP/raw/refs/tags/v0.1.9/docs/images/v019-promo-04-start-zh-Hant.png)

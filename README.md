@@ -7,13 +7,15 @@
 
 OmegaHIP runs GGUF models on your GPU using native HIP. The built-in chat supports 10 languages. The Windows package needs no Python or ROCm SDK installation.
 
-> **32K prompt processing · Standard 3334 token/s · Fast 5008 token/s**<br>
-> Qwen4-35B-A3B UD-IQ4_XS · RX 7900 XTX 24 GiB · T = 0 · E7 `78194915`
+> **16 architectures · 20 GGML formats · RX 7900 XTX 24 GiB**<br>
+> Universal `StdTransformer` Fast+Graph (`92.7–215.0 tok/s`), 4K–16K Prefill up to **11.05×** (`GLM-4.7-Flash` 16K `-467.4 s`), Turn-2 Prefix Reuse up to **24.14×** · Qwen4 32K Standard **3,334** / Fast **5,008 tok/s**
 >
 > In a Qwen4 restart test, restoring 25,203 tokens from NVMe let OmegaHIP finish a follow-up answer in **0.416 seconds**.
 
+Compatibility depends on tensor types and shapes. Check each GGUF before loading. Fast prefill can change the generated text. `omega-hip.exe inspect-compat <model.gguf>`
+
 <!-- github-banner -->
-![OmegaHIP v0.1.8 for Windows and AMD Radeon](https://github.com/kanten2/OmegaHIP/raw/79a32553a127d8413480d002c3351b244be069c7/docs/images/v018-promo-01-hero-en.png)
+![OmegaHIP v0.1.9 for Windows and AMD Radeon](https://github.com/kanten2/OmegaHIP/raw/refs/tags/v0.1.9/docs/images/v019-promo-01-hero-en.png)
 
 <details>
 <summary>See an image recognition example in the built-in chat</summary>
@@ -27,7 +29,7 @@ Actual chat with **Qwen4-35B-A3B UD-IQ3_XXS**. The chat speed indicator measures
 </details>
 <!-- /github-banner -->
 
-**[Download for Windows x64](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.8)** · [What's new in v0.1.8](release/v1/RELEASE_NOTES.md) · [Agent setup guide](docs/AGENT_SETUP.md) · [Release history](#release-history)
+**[Download for Windows x64](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.9)** · [What's new in v0.1.9](release/v1/RELEASE_NOTES.md) · [Agent setup guide](docs/AGENT_SETUP.md) · [Release history](#release-history)
 
 | I want to… | What OmegaHIP offers |
 |---|---|
@@ -40,7 +42,7 @@ Actual chat with **Qwen4-35B-A3B UD-IQ3_XXS**. The chat speed indicator measures
 
 You'll need Windows x64, a compatible AMD driver and the Microsoft Visual C++ x64 runtime.
 
-1. **Extract the Windows build.** Download `omega-hip-v0.1.8-windows-x64.zip` and its `.zip.sha256` file above. Verify the checksum below, then extract the ZIP into a new folder.
+1. **Extract the Windows build.** Download `omega-hip-v0.1.9-windows-x64.zip` and its `.zip.sha256` file above. Verify the checksum below, then extract the ZIP into a new folder.
 2. **Set up the runtime.** In PowerShell in the extracted folder, run `.\omega-hip.exe setup --dry-run`. Review the plan, then run `.\omega-hip.exe setup --apply`.
 3. **Add a model.** Put the base GGUF in `models/`. Qwen4 needs both shards of the same quantization. Add the matching `mmproj` for images and scanned PDFs.
 4. **Open chat.** Double-click `start-webui.bat` and select a model in [local chat](http://127.0.0.1:19488/). If you have no models yet, the page shows where to get one.
@@ -50,10 +52,10 @@ You'll need Windows x64, a compatible AMD driver and the Microsoft Visual C++ x6
 
 ## Quick Start (Built-in Web UI)
 
-Download the Windows ZIP and its .zip.sha256 from the [official release](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.8). Before extraction, run this line in PowerShell in the download folder. Continue only if it prints **True** and you trust the source. A checksum alone cannot identify the publisher.
+Download the Windows ZIP and its .zip.sha256 from the [official release](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.9). Before extraction, run this line in PowerShell in the download folder. Continue only if it prints **True** and you trust the source. A checksum alone cannot identify the publisher.
 
 ~~~powershell
-$z='omega-hip-v0.1.8-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
+$z='omega-hip-v0.1.9-windows-x64.zip'; (Get-Content -Raw -LiteralPath "$z.sha256" -ErrorAction Stop).Trim() -eq ((Get-FileHash -LiteralPath $z -Algorithm SHA256 -ErrorAction Stop).Hash + '  ' + $z)
 ~~~
 
 The executable is unsigned. If SmartScreen warns about an unrecognized app, check the filename and source before choosing **More info → Run anyway**. Stop on errors, a policy block or a malware alert. Keep protection enabled.
@@ -64,7 +66,7 @@ The executable is unsigned. If SmartScreen warns about an unrecognized app, chec
 <details>
 <summary>Features and setup in four steps</summary>
 
-![Features and setup in four steps](https://github.com/kanten2/OmegaHIP/raw/79a32553a127d8413480d002c3351b244be069c7/docs/images/v018-promo-04-start-en.png)
+![Features and setup in four steps](https://github.com/kanten2/OmegaHIP/raw/refs/tags/v0.1.9/docs/images/v019-promo-04-start-en.png)
 
 </details>
 <!-- /github-banner -->
@@ -88,8 +90,12 @@ These are **observed VRAM peaks**, not minimum requirements. Vision Bench used a
 ## Performance on RX 7900 XTX
 
 <!-- github-banner -->
-![Qwen4 generates Python at 334.2 tok/s. At 32K, Standard and Fast process 3,334 and 5,008 tok/s on Qwen4, 790 and 1,397 tok/s on Muse.](https://github.com/kanten2/OmegaHIP/raw/79a32553a127d8413480d002c3351b244be069c7/docs/images/v018-promo-02-speed-en.png)
+![OmegaHIP v0.1.9 RX 7900 XTX benchmarks across 12 universal GGUF models, 4K–16K prefill, and multi-turn prefix reuse](https://github.com/kanten2/OmegaHIP/raw/refs/tags/v0.1.9/docs/images/v019-promo-02-speed-en.png)
 <!-- /github-banner -->
+
+**Universal `StdTransformer` (11 newly supported architectures · 16 total · 20 GGML quant formats)**
+
+OmegaHIP v0.1.9 adds native HIP support for `llama`, `qwen2`, `qwen3`, `qwen3moe`, `gemma2`, `gemma3`, `mistral3`, `qwen2moe`, `phi3`, `gpt-oss` (`MXFP4`), and `deepseek2` (Absorbed & Legacy MLA) alongside all five core engines — with 8-format `sudot4` Fast kernels + HIP Graph (**92.7–215.0 tok/s**), 3-tier multi-slot KV Prefix Cache (**7.72×–24.14×** Turn-2 speedup after Open WebUI background tasks), and 4K–16K fast batched prefill (**4.53×–11.05×**; `Llama-3.2-3B` 16K `-150.3 s`, `GLM-4.7-Flash` 30B-A3B 16K `-467.4 s` at `18.25 GiB` VRAM). Run `omega-hip.exe inspect-compat <model.gguf>` before loading to verify every tensor's quantization and Fast/Compat status. [Full v0.1.9 tables](release/v1/RELEASE_NOTES.md)
 
 **32K prompt processing · RX 7900 XTX 24 GiB · T = 0 · E7 `78194915`**
 
@@ -133,14 +139,15 @@ Each destination was loaded once from each of the other ten configurations. Line
 </details>
 
 <!-- github-banner -->
-![Custom HIP kernels and 120,931,840 bit-identical FP32 logits in the Qwen4 verification run](https://github.com/kanten2/OmegaHIP/raw/79a32553a127d8413480d002c3351b244be069c7/docs/images/v018-promo-03-engine-en.png)
+![OmegaHIP v0.1.9 two-tier universal engine, 3-tier KV prefix cache, 0-barrier Wave32 prefill, and 715/715 5-ISA verification](https://github.com/kanten2/OmegaHIP/raw/refs/tags/v0.1.9/docs/images/v019-promo-03-engine-en.png)
 <!-- /github-banner -->
 
 ## Release history
 
 | Version | What changed |
 |---|---|
-| **[v0.1.8](release/v1/RELEASE_NOTES.md)** | Faster long prompts for Qwen4 and Muse, shared prefix caching and the Anthropic Messages API |
+| **[v0.1.9](release/v1/RELEASE_NOTES.md)** | 16 architectures · 20 GGML quantizations (`StdTransformer` + `MXFP4` + DeepSeek/GLM MLA), `inspect-compat` CLI, 3-tier multi-slot KV Prefix Cache and 4K–16K fast prefill |
+| [v0.1.8](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.8)<br>2027-01-01 | Faster long prompts for Qwen4 and Muse, shared prefix caching and the Anthropic Messages API |
 | [v0.1.7](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.7) | Faster Qwen4 DFlash 2 decode, three-tier KV cache and Inkling tool calls with images |
 | [v0.1.6](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.6) | Image and document input, persistent NVMe cache and a 10-language chat UI |
 | [v0.1.5](https://github.com/kanten2/OmegaHIP/releases/tag/v0.1.5)<br>2026-12-24 | Qwen4 DFlash 2, more 4-bit formats and Open WebUI integration |
@@ -279,7 +286,7 @@ Choose one launch method at a time. The router waits for active generation, rele
 
 Run `omega-hip.exe doctor` before startup. The default model directory is models beside the executable. For a custom layout add `--models-dir <folder> --runtime-bin <folder>`. DLL resolution follows the server order below. OK checks prerequisites including filenames and HIP. Load a model to verify actual weights and fit. WARN flags experimental devices, memory pressure, missing shards or occupied ports. Check missing files and driver compatibility for FAIL.
 
-Use `omega-hip.exe doctor --report` for Markdown or `--json` for automation. Open **Generation settings → Diagnostics & benchmark** to view or copy reports. Reports use standard family labels and omit custom filenames and paths. Review the hardware details before sharing.
+Use `omega-hip.exe doctor --report` for Markdown or `--json` for automation. To inspect a single GGUF file before loading (architecture, dimensions, all tensor quantization formats, and Fast/Compat/Unsupported status without touching the GPU), run `omega-hip.exe inspect-compat <model.gguf>` (add `--json` for machine-readable output). Models that use non-native quantizations across all five core architectures (`qwen35`, `qwen35moe`, `qwen4exp`, `muse-glimmer`, `inkling2_loop`) as well as eleven standard/MLA Transformer GGUF architectures (`llama`, `qwen2`, `qwen3`, `qwen3moe`, `gemma2`, `gemma3`, `mistral3`, `qwen2moe`, `phi3`, `gpt-oss`, `deepseek2` — 16 architectures total · 20 GGML quant formats, powered by `std-transformer` with 8-format RDNA3/RDNA4 `sudot4` Fast kernels including `MXFP4` + Dense/MoE/MLA HIP Graph, Absorbed & Legacy Unabsorbed MLA, DeepSeek Sigmoid/Softmax MoE, SWA/Softcap/GEGLU/Post-Norm/`hd=64,128,256`/YaRN/LongRoPE/Attn-Temp/Attention Sinks/OAI-MoE/Harmony support, 3-tier multi-slot KV Prefix Cache [GPU Live + priority-evicted Host RAM + NVMe `.okv` with `/api/status` `prefix_cache` telemetry], and 4K–32K batched prefill with 0-barrier Wave32 tiled attention, `gfx11xx` Marlin/FP16 WMMA for `M>=64`, and zero-sync Expert-Grouped Tile-4 MoE, falling back seamlessly to `compat-quant`) automatically run without adding VRAM or overhead to existing `Fast` models (tuning/rollback flags: `STD_FAST_KERNELS=0`, `STD_HIP_GRAPH=0`, `STD_PREFIX_CACHE=0`, `STD_PREFIX_SLOTS`, `STD_PREFIX_RAM_MIB`, `STD_PREFILL_WMMA=0`, `STD_PREFILL_FAST_ATTN=0`, `STD_PREFILL_CHUNK`, `QWEN35_FORCE_COMPAT=1`, `MUSE_FORCE_COMPAT=1`, `INKLING_COMPAT_GPU=0`). To scan a whole model directory or run the RX 7900 XTX compatibility regression, FP64 self-test, and ABBA suites, use `tools/check_compat_matrix.py`, `tools/run_compat_regression.ps1`, `tools/run_phase5_compat_regression.ps1`, `tools/run_phase6_std_selftest.ps1`, `tools/run_phase6b_abba.ps1`, `tools/run_phase7a_real_gguf.ps1`, `tools/run_phase7b_real_gguf.ps1`, `tools/run_phase8a_real_gguf.ps1`, and `tools/run_phase8b_verify.ps1` (rebuild `compat-quant` / `std-transformer` with `tools/build_hip_targets.py --only compat-quant std-transformer` → `--verify` → `cargo build --release --locked`). Open **Generation settings → Diagnostics & benchmark** to view or copy reports. Reports use standard family labels and omit custom filenames and paths. Review the hardware details before sharing.
 
 Only the RX 7900 XTX (24 GiB) has had full hardware testing. Reports from RX 7600, 7800 XT, 9070 XT and other cards are welcome in [GitHub Issues](https://github.com/kanten2/OmegaHIP/issues). Review and paste the output of `omega-hip.exe doctor --report` with the model, symptoms and steps to reproduce. Local paths, user and host names are omitted automatically.
 
@@ -426,7 +433,7 @@ Use PowerShell in the extracted directory. Run only the commands for the files y
 .\omega-hip.exe inspect-dflash .\models\Inkling-2-Mini-UD-Q4_K_M.gguf .\models\Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf
 ~~~
 
-Help prints `OmegaHIP v0.1.8`. Each matching base/draft pair should exit with code 0 and print `layers=`, `width=`, `block=`, `window=`, `mask=`, `tensors=` and `taps=`. Skip draft inspection for Qwen4 and Qwen3.6.
+Help prints `OmegaHIP v0.1.9`. Each matching base/draft pair should exit with code 0 and print `layers=`, `width=`, `block=`, `window=`, `mask=`, `tensors=` and `taps=`. Skip draft inspection for Qwen4 and Qwen3.6.
 
 **Start one server** if the BAT is not running. The first command mirrors folder mode without opening a browser. The second is a direct example for the Qwen3.8 pair. Stop the first before running the second.
 
@@ -680,6 +687,8 @@ Phase 26-D (`QWEN4_PHASE26D=1`, default ON on verified RX 7900 XTX, `0.0 MiB` ex
 On the RX 7900 XTX, Track E7 is automatic for standard Block-32 verification with Qwen4-35B-A3B UD-IQ4_XS and the five-layer Q4_K_M DFlash 2 draft. It shares weights across verification tokens and adapts the number of draft candidates. Normal generation and long prompt processing keep their existing paths. Set `QWEN4_E7=0` before startup to revert to E6 while keeping Block-32. To isolate changes, set individual `QWEN4_E7_` switches (`HC`, `H8`, `UP`, `Q8`, `Q8_WIDE`, `PROPOSE`) to `0`. Rebuild `qwen4-mtp` with `tools/build_hip_targets.py --only qwen4-mtp` and the SDK paths above, run the same script with `--verify` in place of `--only qwen4-mtp`, then run `cargo build --release --locked`.
 
 Optional Windows WDDM low-latency wait (`OMEGA_HIP_WAIT_MODE=driver|spin|adaptive`, default `driver`; `adaptive` recommended opt-in) copies small u32 readbacks directly into mapped pinned host memory on the compute queue (`omega_copy_u32_and_signal` in `decode-gpu-sample`, `0 B` extra VRAM, automatic fallback to `hipStreamSynchronize` on timeout or unsupported devices), improving all 5 Qwen4 DFlash 2 tasks in both ABBA orders (`+0.11%–+0.51%`, `-19–59 µs/rd`, 40/40 runs M1 token-ID exact). Rebuild with `--only decode-gpu-sample` → `--verify` → `cargo build --release --locked`.
+
+Universal standard Transformer backend (`StdTransformer`, `std-transformer` + `compat-quant` 5-ISA modules; rollback switches `STD_FAST_KERNELS=0|1` and `STD_HIP_GRAPH=0|1`, both default `1`) covers 11 additional GGUF architectures (`llama`, `qwen2`, `qwen3`, `qwen3moe`, `gemma2`, `gemma3`, `mistral3`, `qwen2moe`, `phi3`, `gpt-oss`, and `deepseek2` with both Absorbed MLA and Legacy Unabsorbed MLA + DeepSeek MoE, bringing total support to **16 architectures · 20 quantization formats** including `MXFP4` and 8 `sudot4` fast formats). Rebuild with `--only compat-quant std-transformer` → `--verify` → `cargo build --release --locked`.
 
 **Developer regression test** (PowerShell 7, MSVC, ROCm, Python 3.10+ with NumPy). Set the SDK root, ggml header directory, HIP bin directory, first shards for both quantizations and Q8_0 draft below. Use a fresh output path. The isolated gfx1100 test build compares committed FP32 logits against greedy M1. The regular release checks IDs and stop reasons with defaults and rollback.
 

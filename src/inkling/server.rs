@@ -1482,6 +1482,18 @@ async fn serve_with_options(
                         );
                     }
                 }
+                other if crate::std_transformer::is_std_arch(other) => {
+                    if !hip {
+                        return Err(format!("{architecture} requires a HIP GPU (--cpu is not supported)").into());
+                    }
+                    qwen_context = profile.context_length;
+                    if let Some(dev) = device.as_ref() {
+                        eprintln!(
+                            "AUTOCONFIG arch={architecture} gpu=\"{}\" (gfx{}.{}) ctx={}",
+                            dev.name, dev.major, dev.minor, qwen_context
+                        );
+                    }
+                }
                 other => {
                     return Err(format!(
                         "Architecture '{}' is parsed by GGUF loader (vocab={}), but execution kernels are not implemented yet",
@@ -1534,6 +1546,26 @@ async fn serve_with_options(
         let state = ServerState { dense: false, queue: sender, model_id };
         let result = listen(listener, state, open).await;
         if managed_worker() { worker.join().map_err(|_| "Muse Glimmer worker panic")?; }
+        return result;
+    }
+    if crate::std_transformer::is_std_arch(architecture.as_str()) {
+        if !hip {
+            return Err(format!("{architecture} requires HIP (--cpu is not supported)").into());
+        }
+        if !(2..=131072).contains(&qwen_context) {
+            return Err(format!("{architecture} currently supports --ctx 2..131072").into());
+        }
+        let worker = std::thread::Builder::new()
+            .name("std-transformer-inference".into())
+            .spawn(move || {
+                run_std_transformer_worker(bin, model, qwen_context, vocab_size, architecture, chat_template, receiver, ready)
+            })?;
+        loaded
+            .await?
+            .map_err(|message: String| std::io::Error::other(message))?;
+        let state = ServerState { dense: false, queue: sender, model_id };
+        let result = listen(listener, state, open).await;
+        if managed_worker() { worker.join().map_err(|_| "StdTransformer worker panic")?; }
         return result;
     }
     if matches!(architecture.as_str(), "qwen35moe" | "qwen35" | "qwen4exp") {
@@ -1758,6 +1790,7 @@ async fn listen(listener: tokio::net::TcpListener, state: ServerState, open: boo
 enum QwenWorker<'a,'b,'c> {
     Q35(&'a mut crate::qwen35::Qwen35Engine),
     Q4(&'a mut crate::qwen4::forward::Generate<'b>, Option<&'a mut crate::qwen4::forward::EncodeImage<'c>>, usize),
+    Std(&'a mut crate::std_transformer::StdEngine),
 }
 
 fn infer_qwen(
@@ -1770,6 +1803,7 @@ fn infer_qwen(
     let (context, q4) = match &engine {
         QwenWorker::Q35(e) => (e.context, false),
         QwenWorker::Q4(_, _, limit) => (*limit, true),
+        QwenWorker::Std(e) => (e.max_pos, false),
     };
     if q4 && job.request.chat_template_kwargs.as_ref().is_some_and(|v| {
         !v.is_object() || v.get("enable_thinking").is_some_and(|x| !x.is_boolean() && !x.is_null())
@@ -1879,6 +1913,10 @@ fn infer_qwen(
                 }
                 QwenWorker::Q4(_, None, _) => {
                     let _ = job.ready.send(Err("Image input requires a paired mmproj GGUF placed beside the Qwen4 model".into()));
+                    return Ok(());
+                }
+                QwenWorker::Std(_) => {
+                    let _ = job.ready.send(Err("Image input is not yet supported for standard Transformer models".into()));
                     return Ok(());
                 }
             };
@@ -2066,14 +2104,86 @@ fn infer_qwen(
         prompt: Duration::ZERO,
         predicted: Duration::ZERO,
     };
+    let is_gpt_oss = matches!(&engine, QwenWorker::Std(e) if e.cfg.arch == "gpt-oss");
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum HarmonyChan {
+        Header,
+        Analysis,
+        Final,
+    }
+    let mut harmony_state = HarmonyChan::Header;
+    let mut harmony_buf = String::new();
     let mut trace=std::env::var("QWEN_SAMPLE_TRACE").ok().filter(|v|v=="1").map(|_| Vec::new());
     let mut emit_id = |id: usize| -> Result<bool> {
             count += 1;
             if let Some(ids)=&mut trace { ids.push(id); }
             if !end_tokens.contains(&id) {
-                vocab.piece_bytes(id, &mut pending, active)?;
+                vocab.piece_bytes(id, &mut pending, active || is_gpt_oss)?;
             }
             let text = take_text(&mut pending, false);
+            if is_gpt_oss {
+                if !text.is_empty() {
+                    harmony_buf.push_str(&text);
+                }
+                loop {
+                    match harmony_state {
+                        HarmonyChan::Header => {
+                            if let Some(idx) = harmony_buf.find("<|message|>") {
+                                let header = &harmony_buf[..idx];
+                                harmony_state = if header.contains("final") {
+                                    HarmonyChan::Final
+                                } else {
+                                    HarmonyChan::Analysis
+                                };
+                                harmony_buf.drain(..idx + "<|message|>".len());
+                            } else {
+                                break;
+                            }
+                        }
+                        HarmonyChan::Analysis | HarmonyChan::Final => {
+                            let is_final = harmony_state == HarmonyChan::Final;
+                            if let Some(idx) = harmony_buf.find("<|end|>") {
+                                let body: String = harmony_buf.drain(..idx).collect();
+                                harmony_buf.drain(.."<|end|>".len());
+                                harmony_state = HarmonyChan::Header;
+                                if !body.is_empty() {
+                                    if is_final {
+                                        let (safe, stop) = filter_stop(&mut withheld, &job.stops, body, false);
+                                        matched = stop;
+                                        if (!safe.is_empty() && !emit(Part::Text(safe))) || stop {
+                                            return Ok(false);
+                                        }
+                                    } else if !emit(Part::Reasoning(body)) {
+                                        return Ok(false);
+                                    }
+                                }
+                            } else {
+                                // Keep a short tail in case `<|end|>` is split across tokens.
+                                let keep = if harmony_buf.contains('<') {
+                                    harmony_buf.len() - harmony_buf.rfind('<').unwrap_or(0)
+                                } else {
+                                    0
+                                };
+                                let flush_len = harmony_buf.len().saturating_sub(keep.min(16));
+                                if flush_len > 0 && harmony_buf.is_char_boundary(flush_len) {
+                                    let chunk: String = harmony_buf.drain(..flush_len).collect();
+                                    if is_final {
+                                        let (safe, stop) = filter_stop(&mut withheld, &job.stops, chunk, false);
+                                        matched = stop;
+                                        if (!safe.is_empty() && !emit(Part::Text(safe))) || stop {
+                                            return Ok(false);
+                                        }
+                                    } else if !emit(Part::Reasoning(chunk)) {
+                                        return Ok(false);
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+                return Ok(true);
+            }
             let (safe, stop) = filter_stop(&mut withheld, &job.stops, text, false);
             matched = stop;
             Ok((safe.is_empty() || emit(Part::Text(safe))) && !stop)
@@ -2126,6 +2236,24 @@ fn infer_qwen(
             stats.predicted = result.decode;
             (result.finish != "cancelled").then_some(result.finish)
         }
+        QwenWorker::Std(e) => {
+            let (generated, s) = e.generate(
+                &prompt,
+                max,
+                end_tokens,
+                &mut sampler,
+                || job.parts.is_closed(),
+                emit_id,
+            )?;
+            stats = s;
+            if job.parts.is_closed() {
+                None
+            } else if generated.len() < max && !matched {
+                Some("eog")
+            } else {
+                Some("length")
+            }
+        }
     };
     if let Some(ids)=trace {
         eprintln!("QWEN_SAMPLE_IDS {ids:?}");
@@ -2141,7 +2269,29 @@ fn infer_qwen(
         predicted: stats.predicted,
     };
     if finish.is_some() || matched {
-        let (text, last_stop) = if matched {
+        if is_gpt_oss && !matched {
+            let tail = take_text(&mut pending, true);
+            if !tail.is_empty() {
+                harmony_buf.push_str(&tail);
+            }
+            if !harmony_buf.is_empty() {
+                match harmony_state {
+                    HarmonyChan::Final => {
+                        let (safe, _) = filter_stop(&mut withheld, &job.stops, std::mem::take(&mut harmony_buf), true);
+                        if !safe.is_empty() && !emit(Part::Text(safe)) {
+                            return Ok(());
+                        }
+                    }
+                    HarmonyChan::Analysis => {
+                        if !emit(Part::Reasoning(std::mem::take(&mut harmony_buf))) {
+                            return Ok(());
+                        }
+                    }
+                    HarmonyChan::Header => {}
+                }
+            }
+        }
+        let (text, last_stop) = if matched || is_gpt_oss {
             (String::new(), false)
         } else {
             filter_stop(&mut withheld, &job.stops, take_text(&mut pending, true), true)
@@ -2158,6 +2308,81 @@ fn infer_qwen(
         }
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_std_transformer_worker(
+    bin: PathBuf,
+    model: PathBuf,
+    context: usize,
+    vocab_size: usize,
+    architecture: String,
+    chat_template: Option<String>,
+    mut receiver: mpsc::Receiver<Job>,
+    ready: oneshot::Sender<std::result::Result<(), String>>,
+) {
+    let startup = || -> Result<_> {
+        let t0 = std::time::Instant::now();
+        let v_bin = bin.clone();
+        let v_model = model.clone();
+        let arch_bg = architecture.clone();
+        let vocab_bg = std::thread::spawn(move || {
+            timed("vocab_ms", || {
+                Vocabulary::load(&v_bin, &v_model, context, vocab_size, arch_bg, chat_template)
+            })
+            .map_err(|e| e.to_string())
+        });
+        let engine = crate::std_transformer::StdEngine::load(&bin, &model, context)?;
+        let end_tokens = timed("gguf_open_ms", || GgufModel::open_any(&model))?.end_tokens()?;
+        let wait = std::time::Instant::now();
+        let vocab = vocab_bg
+            .join()
+            .map_err(|_| "vocabulary loader thread panicked")?
+            .map_err(std::io::Error::other)?;
+        startup::add("vocab_wait_ms", wait.elapsed());
+        eprintln!(
+            "STARTUP_STD_TRANSFORMER arch={} engine_ms={:.1} total_ms={:.1}",
+            architecture,
+            engine.load_ms,
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+        Ok((engine, end_tokens, vocab))
+    };
+    let (mut engine, end_tokens, vocab) = match startup() {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = ready.send(Err(e.to_string()));
+            return;
+        }
+    };
+    let shard_paths = crate::compat::resolve_shard_paths_pub(&model)
+        .unwrap_or_else(|| vec![model.clone()]);
+    let std_fp = crate::kv_disk_cache::compute_fingerprint(
+        &architecture,
+        &shard_paths,
+        None,
+        &format!("std-v1-ctx{context}"),
+    );
+    engine.set_disk_cache(crate::kv_disk_cache::KvDiskCache::from_env(std_fp));
+    if ready.send(Ok(())).is_err() {
+        return;
+    }
+    let mut piece_table = None;
+    while let Some(job) = receiver.blocking_recv() {
+        if job.parts.is_closed() {
+            continue;
+        }
+        let parts = job.parts.clone();
+        match infer_qwen(QwenWorker::Std(&mut engine), &vocab, &end_tokens, &mut piece_table, job) {
+            Ok(()) => engine.maybe_persist_active(),
+            Err(e) => {
+                engine.invalidate_active_cache();
+                eprintln!("StdTransformer inference failed: {e}");
+                let _ = parts.blocking_send(Part::Error(e.to_string()));
+            }
+        }
+    }
+    engine.maybe_persist_active();
 }
 
 /// Inference worker loop for Qwen Dense and MoE GGUFs (native HIP engine + llama.dll vocabulary).
