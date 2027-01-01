@@ -7,9 +7,9 @@
 [![Release](https://img.shields.io/badge/release-v0.1.9-ff754e)](https://github.com/kanten2/OmegaHIP/releases/latest)
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-38bdf8)](LICENSE-MIT)
 [![Platform](https://img.shields.io/badge/Windows%20x64-Native%20HIP%20(RDNA3%2FRDNA4)-0ea5e9)](#gpu-and-memory-requirements)
-[![Engine](https://img.shields.io/badge/Pure%20Rust%20%2B%20Hand--Tuned%20HIP-16%20Architectures-34d399)](docs/BENCHMARKS.md)
+[![Engine](https://img.shields.io/badge/Rust%20%2B%20Custom%20Native%20HIP-16%20Architectures-34d399)](docs/BENCHMARKS.md)
 
-> **Pure Rust + hand-tuned native HIP LLM inference engine for AMD Radeon on Windows** — up to **1.70× faster than `llama.cpp`** (`250.6 vs 147.1 tok/s` on Qwen4-35B + DFlash 2, **20/20** 0-bit exact; **+8.1%** ahead of latest `Strata v0.2.49`) and **5,006 tok/s** 32K prefill (**1.38×** vs `llama.cpp` / **1.45×** vs `Strata`), with **no Python or ROCm SDK install**.
+> **Rust + custom native HIP LLM inference engine for AMD Radeon on Windows** — up to **1.70× faster than `llama.cpp`** (`250.6 vs 147.1 tok/s` on Qwen4-35B + DFlash 2, **20/20** 0-bit exact; **+8.1%** ahead of latest `Strata v0.2.49`) and **5,006 tok/s** 32K prefill (**1.38×** vs `llama.cpp` / **1.45×** vs `Strata`), with **no Python or ROCm SDK install**.
 <!-- /github-banner -->
 
 **Chat with local AI models, images and documents on AMD Radeon for Windows.**

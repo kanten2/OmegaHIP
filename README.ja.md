@@ -7,9 +7,9 @@
 [![Release](https://img.shields.io/badge/release-v0.1.9-ff754e)](https://github.com/kanten2/OmegaHIP/releases/latest)
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-38bdf8)](LICENSE-MIT)
 [![Platform](https://img.shields.io/badge/Windows%20x64-Native%20HIP%20(RDNA3%2FRDNA4)-0ea5e9)](#動作環境)
-[![Engine](https://img.shields.io/badge/Pure%20Rust%20%2B%20Hand--Tuned%20HIP-16%20Architectures-34d399)](docs/BENCHMARKS.md)
+[![Engine](https://img.shields.io/badge/Rust%20%2B%20Custom%20Native%20HIP-16%20Architectures-34d399)](docs/BENCHMARKS.md)
 
-> **Windows の AMD Radeon 向け・純 Rust ＋手書きネイティブ HIP 推論エンジン** — RX 7900 XTX で **`llama.cpp` 比 最大 1.70×**（Qwen4-35B＋DFlash 2 で **250.6 vs 147.1 tok/s**・**20/20** 完全一致、最新 `Strata v0.2.49` 比 **+8.1%**）、32K 入力 **5,006 tok/s**（対 `llama.cpp` **1.38×**／対 `Strata` **1.45×**）。**Python も ROCm SDK の事前導入も不要**。
+> **Windows の AMD Radeon 向け・Rust ＋独自ネイティブ HIP 推論エンジン** — RX 7900 XTX で **`llama.cpp` 比 最大 1.70×**（Qwen4-35B＋DFlash 2 で **250.6 vs 147.1 tok/s**・**20/20** 完全一致、最新 `Strata v0.2.49` 比 **+8.1%**）、32K 入力 **5,006 tok/s**（対 `llama.cpp` **1.38×**／対 `Strata` **1.45×**）。**Python も ROCm SDK の事前導入も不要**。
 <!-- /github-banner -->
 
 **Windows の Radeon で、画像も書類も読めるローカル AI チャット。**
