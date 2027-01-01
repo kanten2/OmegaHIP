@@ -33,7 +33,7 @@ GGUF モデルを自分の PC で動かせる、ネイティブ HIP 推論エン
 | Qwen4-35B-A3B 32K 入力処理（高速モード） | **5,006 tok/s** | 3,464 tok/s* | 3,629 tok/s | 対 `llama.cpp` **1.38×**・対 `Strata` **1.45×** |
 | Muse 30B ＋ DFlash 2（実用 6 課題 ／ 32K 生成） | **143.7 ／ 140.5 tok/s** | 100.9 ／ 34.4 tok/s | 78.7 ／ 39.8 tok/s | 対 `llama.cpp` **1.83× ／ 3.53×**・**20/20** 一致（Strata 6/20） |
 
-*汎用 `StdTransformer` により 8〜24 GiB 帯の主要 GGUF モデルにもネイティブ対応：**Llama 3.2**、**Qwen2.5 / Qwen3 / Qwen3-MoE**、**Gemma 2 / 3**、**Mistral 3**、**Phi-4**、**gpt-oss（`MXFP4`）**、**DeepSeek-V2**、**GLM-4.7-Flash（MLA）** — [詳細比較・公平性注記・再現手順（英語）](docs/BENCHMARKS.md)。*
+*作者の Windows 11＋RX 7900 XTX PC 条件（`--kv fp16`・固定プロンプト）での実測値です。プロンプト種別・OS・KV 精度の条件差により、他エンジンの Linux／量子化 KV 公称値とは 2 箇所で差分があります（Qwen4 DFlash 2/Prefill、および Muse の合成 16K/32K）。汎用 `StdTransformer` により 8〜24 GiB 帯の主要 GGUF モデルにもネイティブ対応：**Llama 3.2**、**Qwen2.5 / Qwen3 / Qwen3-MoE**、**Gemma 2 / 3**、**Mistral 3**、**Phi-4**、**gpt-oss（`MXFP4`）**、**DeepSeek-V2**、**GLM-4.7-Flash（MLA）** — [詳細・条件差の注記・再現手順（英語）](docs/BENCHMARKS.md)。*
 
 <details>
 <summary>v0.1.9 概要カードと内蔵チャットの画像認識例を見る</summary>

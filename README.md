@@ -33,7 +33,7 @@ Compatibility depends on tensor types and shapes. Check each GGUF before loading
 | Qwen4-35B-A3B 32K Prompt Prefill (Fast mode) | **5,006 tok/s** | 3,464 tok/s* | 3,629 tok/s | **1.38×** vs `llama.cpp` · **1.45×** vs `Strata` |
 | Muse 30B + DFlash 2 (6-task / 32K decode) | **143.7 / 140.5 tok/s** | 100.9 / 34.4 tok/s | 78.7 / 39.8 tok/s | **1.83× / 3.53×** vs `llama.cpp` · **20/20** exact (Strata 6/20) |
 
-*Also runs popular 8–24 GiB GGUF models natively via `StdTransformer`: **Llama 3.2**, **Qwen2.5 / Qwen3 / Qwen3-MoE**, **Gemma 2 / 3**, **Mistral 3**, **Phi-4**, **gpt-oss (`MXFP4`)**, **DeepSeek-V2**, and **GLM-4.7-Flash (MLA)** — [Full methodology, disclosures & tables](docs/BENCHMARKS.md).*
+*Measured under the author's own Windows 11 + RX 7900 XTX PC conditions (`--kv fp16`, fixed prompts). Prompt type, OS, and KV precision cause 2 notable differences vs upstream Linux/quantized-KV reports (Qwen4 DFlash 2/prefill & Muse synthetic 16K/32K). Also runs popular 8–24 GiB GGUF models natively via `StdTransformer`: **Llama 3.2**, **Qwen2.5 / Qwen3 / Qwen3-MoE**, **Gemma 2 / 3**, **Mistral 3**, **Phi-4**, **gpt-oss (`MXFP4`)**, **DeepSeek-V2**, and **GLM-4.7-Flash (MLA)** — [Full methodology, disclosures & tables](docs/BENCHMARKS.md).*
 
 <details>
 <summary>See v0.1.9 overview card and built-in chat vision example</summary>
