@@ -9,7 +9,7 @@
 [![Platform](https://img.shields.io/badge/Windows%20x64-Native%20HIP%20(RDNA3%2FRDNA4)-0ea5e9)](#動作環境)
 [![Engine](https://img.shields.io/badge/Pure%20Rust%20%2B%20Hand--Tuned%20HIP-16%20Architectures-34d399)](docs/BENCHMARKS.md)
 
-> **Windows の AMD Radeon 向け・純 Rust ＋手書きネイティブ HIP 推論エンジン** — RX 7900 XTX で **`llama.cpp` 比 最大 1.70×**（Qwen4-35B＋DFlash 2 で **250.7 vs 147.1 tok/s**・0-bit 一致）、32K 入力 **5,008 tok/s**（対 `llama.cpp` **1.38×**）。**Python も ROCm SDK の事前導入も不要**。
+> **Windows の AMD Radeon 向け・純 Rust ＋手書きネイティブ HIP 推論エンジン** — RX 7900 XTX で **`llama.cpp` 比 最大 1.70×**（Qwen4-35B＋DFlash 2 で **250.6 vs 147.1 tok/s**・**20/20** 完全一致、最新 `Strata v0.2.49` 比 **+8.1%**）、32K 入力 **5,006 tok/s**（対 `llama.cpp` **1.38×**／対 `Strata` **1.45×**）。**Python も ROCm SDK の事前導入も不要**。
 <!-- /github-banner -->
 
 **Windows の Radeon で、画像も書類も読めるローカル AI チャット。**
@@ -24,16 +24,16 @@ GGUF モデルを自分の PC で動かせる、ネイティブ HIP 推論エン
 対応可否はテンソルの型と形状によって変わります。読み込み前に各 GGUF を確認してください。高速な入力処理で生成文が変わる場合があります。 `omega-hip.exe inspect-compat <model.gguf>`
 
 <!-- github-banner -->
-![OmegaHIP vs llama.cpp・Strata 実機比較（RX 7900 XTX）](docs/images/v019-bench-vs-llamacpp-ja.png)
+![OmegaHIP v0.1.9 vs Strata 0.1.101・llama.cpp 実機比較（RX 7900 XTX）](docs/images/v019-bench-vs-llamacpp-ja.png)
 
-| 実測比較（RX 7900 XTX・Windows x64・`T = 0`・`ctx = 33,792`） | **OmegaHIP** | `Strata` | `llama.cpp` ROCm 10 | 対 `llama.cpp` |
-|---|---:|---:|---:|---:|
-| Qwen4-35B-A3B ＋ DFlash 2（実用 6 課題・0-bit 一致） | **250.7 tok/s** | 202.2 tok/s | 147.1 tok/s | **1.70×** |
-| Qwen4-35B-A3B 通常生成（ドラフトなし・実用 6 課題） | **138.8 tok/s** | 135.1 tok/s | 103.7 tok/s | **1.34×** |
-| Qwen4-35B-A3B 32K 入力処理（高速モード） | **5,008 tok/s** | 3,388 tok/s | 3,629 tok/s | **1.38×** |
-| Muse 30B ＋ DFlash 2（実用 6 課題 ／ 32K 長文生成） | **143.0 ／ 141.2 tok/s** | 86.5 ／ 21.6 tok/s | 78.7 ／ 39.8 tok/s | **1.82× ／ 3.55×** |
+| 実測比較（RX 7900 XTX・Windows x64・`T = 0`・`ctx = 33,792`） | **OmegaHIP v0.1.9** | `Strata 0.1.101` (`v0.2.49`) | `llama.cpp b13797` | 備考 |
+|---|---:|---:|---:|---|
+| Qwen4-35B-A3B ＋ DFlash 2（実用 6 課題） | **250.6 tok/s** | 231.7 tok/s* | 147.1 tok/s | 対 `llama.cpp` **1.70×**・**20/20** 完全一致（Strata 2/20） |
+| Qwen4-35B-A3B 通常生成（ドラフトなし・実用 6 課題） | 138.8 tok/s | **146.0 tok/s*** | 103.7 tok/s | 対 `llama.cpp` **1.34×**・HTTP `12.21 s` vs `12.28 s` |
+| Qwen4-35B-A3B 32K 入力処理（高速モード） | **5,006 tok/s** | 3,464 tok/s* | 3,629 tok/s | 対 `llama.cpp` **1.38×**・対 `Strata` **1.45×** |
+| Muse 30B ＋ DFlash 2（実用 6 課題 ／ 32K 生成） | **143.7 ／ 140.5 tok/s** | 100.9 ／ 34.4 tok/s | 78.7 ／ 39.8 tok/s | 対 `llama.cpp` **1.83× ／ 3.53×**・**20/20** 一致（Strata 6/20） |
 
-*汎用 `StdTransformer` により 8〜24 GiB 帯の主要 GGUF モデルにもネイティブ対応：**Llama 3.2**、**Qwen2.5 / Qwen3 / Qwen3-MoE**、**Gemma 2 / 3**、**Mistral 3**、**Phi-4**、**gpt-oss（`MXFP4`）**、**DeepSeek-V2**、**GLM-4.7-Flash（MLA）** — [320 走の詳細比較・再現手順（英語）](docs/BENCHMARKS.md)。*
+*汎用 `StdTransformer` により 8〜24 GiB 帯の主要 GGUF モデルにもネイティブ対応：**Llama 3.2**、**Qwen2.5 / Qwen3 / Qwen3-MoE**、**Gemma 2 / 3**、**Mistral 3**、**Phi-4**、**gpt-oss（`MXFP4`）**、**DeepSeek-V2**、**GLM-4.7-Flash（MLA）** — [詳細比較・公平性注記・再現手順（英語）](docs/BENCHMARKS.md)。*
 
 <details>
 <summary>v0.1.9 概要カードと内蔵チャットの画像認識例を見る</summary>

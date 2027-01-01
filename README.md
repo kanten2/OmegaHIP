@@ -9,7 +9,7 @@
 [![Platform](https://img.shields.io/badge/Windows%20x64-Native%20HIP%20(RDNA3%2FRDNA4)-0ea5e9)](#gpu-and-memory-requirements)
 [![Engine](https://img.shields.io/badge/Pure%20Rust%20%2B%20Hand--Tuned%20HIP-16%20Architectures-34d399)](docs/BENCHMARKS.md)
 
-> **Pure Rust + hand-tuned native HIP LLM inference engine for AMD Radeon on Windows** — up to **1.70× faster than `llama.cpp`** (`250.7 vs 147.1 tok/s` on Qwen4-35B + DFlash 2, 0-bit exact) and **5,008 tok/s** 32K prefill (**1.38×** vs `llama.cpp`), with **no Python or ROCm SDK install**.
+> **Pure Rust + hand-tuned native HIP LLM inference engine for AMD Radeon on Windows** — up to **1.70× faster than `llama.cpp`** (`250.6 vs 147.1 tok/s` on Qwen4-35B + DFlash 2, **20/20** 0-bit exact; **+8.1%** ahead of latest `Strata v0.2.49`) and **5,006 tok/s** 32K prefill (**1.38×** vs `llama.cpp` / **1.45×** vs `Strata`), with **no Python or ROCm SDK install**.
 <!-- /github-banner -->
 
 **Chat with local AI models, images and documents on AMD Radeon for Windows.**
@@ -24,16 +24,16 @@ OmegaHIP runs GGUF models on your GPU using native HIP. The built-in chat suppor
 Compatibility depends on tensor types and shapes. Check each GGUF before loading. Fast prefill can change the generated text. `omega-hip.exe inspect-compat <model.gguf>`
 
 <!-- github-banner -->
-![OmegaHIP vs llama.cpp and Strata on RX 7900 XTX](docs/images/v019-bench-vs-llamacpp-en.png)
+![OmegaHIP v0.1.9 vs Strata 0.1.101 and llama.cpp on RX 7900 XTX](docs/images/v019-bench-vs-llamacpp-en.png)
 
-| Benchmark (RX 7900 XTX · Windows x64 · `T = 0` · `ctx = 33,792`) | **OmegaHIP** | `Strata` | `llama.cpp` ROCm 10 | vs `llama.cpp` |
-|---|---:|---:|---:|---:|
-| Qwen4-35B-A3B + DFlash 2 (6-task practical, 0-bit exact) | **250.7 tok/s** | 202.2 tok/s | 147.1 tok/s | **1.70×** |
-| Qwen4-35B-A3B Standard (no draft, 6-task practical) | **138.8 tok/s** | 135.1 tok/s | 103.7 tok/s | **1.34×** |
-| Qwen4-35B-A3B 32K Prompt Prefill (Fast mode) | **5,008 tok/s** | 3,388 tok/s | 3,629 tok/s | **1.38×** |
-| Muse 30B + DFlash 2 (6-task / 32K context decode) | **143.0 / 141.2 tok/s** | 86.5 / 21.6 tok/s | 78.7 / 39.8 tok/s | **1.82× / 3.55×** |
+| Benchmark (RX 7900 XTX · Windows x64 · `T = 0` · `ctx = 33,792`) | **OmegaHIP v0.1.9** | `Strata 0.1.101` (`v0.2.49`) | `llama.cpp b13797` | Notes |
+|---|---:|---:|---:|---|
+| Qwen4-35B-A3B + DFlash 2 (6-task practical) | **250.6 tok/s** | 231.7 tok/s* | 147.1 tok/s | **1.70×** vs `llama.cpp` · **20/20** exact (Strata 2/20) |
+| Qwen4-35B-A3B Standard (no draft, 6-task) | 138.8 tok/s | **146.0 tok/s*** | 103.7 tok/s | **1.34×** vs `llama.cpp` · HTTP `12.21 s` vs `12.28 s` |
+| Qwen4-35B-A3B 32K Prompt Prefill (Fast mode) | **5,006 tok/s** | 3,464 tok/s* | 3,629 tok/s | **1.38×** vs `llama.cpp` · **1.45×** vs `Strata` |
+| Muse 30B + DFlash 2 (6-task / 32K decode) | **143.7 / 140.5 tok/s** | 100.9 / 34.4 tok/s | 78.7 / 39.8 tok/s | **1.83× / 3.53×** vs `llama.cpp` · **20/20** exact (Strata 6/20) |
 
-*Also runs popular 8–24 GiB GGUF models natively via `StdTransformer`: **Llama 3.2**, **Qwen2.5 / Qwen3 / Qwen3-MoE**, **Gemma 2 / 3**, **Mistral 3**, **Phi-4**, **gpt-oss (`MXFP4`)**, **DeepSeek-V2**, and **GLM-4.7-Flash (MLA)** — [Full 320-run methodology & tables](docs/BENCHMARKS.md).*
+*Also runs popular 8–24 GiB GGUF models natively via `StdTransformer`: **Llama 3.2**, **Qwen2.5 / Qwen3 / Qwen3-MoE**, **Gemma 2 / 3**, **Mistral 3**, **Phi-4**, **gpt-oss (`MXFP4`)**, **DeepSeek-V2**, and **GLM-4.7-Flash (MLA)** — [Full methodology, disclosures & tables](docs/BENCHMARKS.md).*
 
 <details>
 <summary>See v0.1.9 overview card and built-in chat vision example</summary>
