@@ -1,0 +1,62 @@
+name: GPU Compatibility & Benchmark Report
+description: Report how OmegaHIP runs on your AMD Radeon GPU (RX 7600 / 7800 XT / 7900 XT / 9070 XT, etc.)
+title: "[GPU Report] <GPU Model> - <Result>"
+labels: ["gpu-report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for testing OmegaHIP on your Radeon GPU!
+        Only the RX 7900 XTX (24 GiB) has been tested on hardware so far — reports from 8–16 GiB RDNA3 cards and RDNA4 (RX 9070 / 9070 XT) are especially valuable.
+
+        Tip: `omega-hip.exe doctor --report` automatically omits local paths, usernames, and hostnames.
+
+  - type: input
+    id: gpu
+    attributes:
+      label: AMD Radeon GPU & VRAM
+      placeholder: e.g. RX 7800 XT (16 GiB, gfx1101) / RX 9070 XT (16 GiB, gfx1201)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: status
+    attributes:
+      label: Overall Result
+      options:
+        - Works (Normal & Fast)
+        - Works (Standard mode only)
+        - Loads but slow / unexpected output
+        - Failed to load / crashed
+    validations:
+      required: true
+
+  - type: input
+    id: model
+    attributes:
+      label: Model(s) & Quantization Tested
+      placeholder: e.g. Qwen3-4B-Q4_K_M, Llama-3.2-3B-Q4_K_M, gpt-oss-20b-MXFP4
+    validations:
+      required: true
+
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `omega-hip.exe doctor --report`
+      description: Paste the Markdown report after reviewing hardware info.
+      render: markdown
+    validations:
+      required: true
+
+  - type: textarea
+    id: bench
+    attributes:
+      label: Benchmark Output (optional)
+      description: Output of `omega-hip.exe bench --url http://127.0.0.1:19488 --model "<id>" --tokens 64 --markdown` or observed tok/s.
+      render: markdown
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: Additional Notes / Driver Version
+      placeholder: Adrenalin driver version, system RAM, any error messages or env vars used.

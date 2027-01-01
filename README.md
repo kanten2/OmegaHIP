@@ -3,6 +3,15 @@
 
 # OmegaHIP
 
+<!-- github-banner -->
+[![Release](https://img.shields.io/badge/release-v0.1.9-ff754e)](https://github.com/kanten2/OmegaHIP/releases/latest)
+[![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-38bdf8)](LICENSE-MIT)
+[![Platform](https://img.shields.io/badge/Windows%20x64-Native%20HIP%20(RDNA3%2FRDNA4)-0ea5e9)](#gpu-and-memory-requirements)
+[![Engine](https://img.shields.io/badge/Pure%20Rust%20%2B%20Hand--Tuned%20HIP-16%20Architectures-34d399)](docs/BENCHMARKS.md)
+
+> **Pure Rust + hand-tuned native HIP LLM inference engine for AMD Radeon on Windows** — up to **1.70× faster than `llama.cpp`** (`250.7 vs 147.1 tok/s` on Qwen4-35B + DFlash 2, 0-bit exact) and **5,008 tok/s** 32K prefill (**1.38×** vs `llama.cpp`), with **no Python or ROCm SDK install**.
+<!-- /github-banner -->
+
 **Chat with local AI models, images and documents on AMD Radeon for Windows.**
 
 OmegaHIP runs GGUF models on your GPU using native HIP. The built-in chat supports 10 languages. The Windows package needs no Python or ROCm SDK installation.
@@ -15,10 +24,21 @@ OmegaHIP runs GGUF models on your GPU using native HIP. The built-in chat suppor
 Compatibility depends on tensor types and shapes. Check each GGUF before loading. Fast prefill can change the generated text. `omega-hip.exe inspect-compat <model.gguf>`
 
 <!-- github-banner -->
-![OmegaHIP v0.1.9 for Windows and AMD Radeon](https://github.com/kanten2/OmegaHIP/raw/refs/tags/v0.1.9/docs/images/v019-promo-01-hero-en.png)
+![OmegaHIP vs llama.cpp and Strata on RX 7900 XTX](docs/images/v019-bench-vs-llamacpp-en.png)
+
+| Benchmark (RX 7900 XTX · Windows x64 · `T = 0` · `ctx = 33,792`) | **OmegaHIP** | `Strata` | `llama.cpp` ROCm 10 | vs `llama.cpp` |
+|---|---:|---:|---:|---:|
+| Qwen4-35B-A3B + DFlash 2 (6-task practical, 0-bit exact) | **250.7 tok/s** | 202.2 tok/s | 147.1 tok/s | **1.70×** |
+| Qwen4-35B-A3B Standard (no draft, 6-task practical) | **138.8 tok/s** | 135.1 tok/s | 103.7 tok/s | **1.34×** |
+| Qwen4-35B-A3B 32K Prompt Prefill (Fast mode) | **5,008 tok/s** | 3,388 tok/s | 3,629 tok/s | **1.38×** |
+| Muse 30B + DFlash 2 (6-task / 32K context decode) | **143.0 / 141.2 tok/s** | 86.5 / 21.6 tok/s | 78.7 / 39.8 tok/s | **1.82× / 3.55×** |
+
+*Also runs popular 8–24 GiB GGUF models natively via `StdTransformer`: **Llama 3.2**, **Qwen2.5 / Qwen3 / Qwen3-MoE**, **Gemma 2 / 3**, **Mistral 3**, **Phi-4**, **gpt-oss (`MXFP4`)**, **DeepSeek-V2**, and **GLM-4.7-Flash (MLA)** — [Full 320-run methodology & tables](docs/BENCHMARKS.md).*
 
 <details>
-<summary>See an image recognition example in the built-in chat</summary>
+<summary>See v0.1.9 overview card and built-in chat vision example</summary>
+
+![OmegaHIP v0.1.9 for Windows and AMD Radeon](https://github.com/kanten2/OmegaHIP/raw/refs/tags/v0.1.9/docs/images/v019-promo-01-hero-en.png)
 <!-- /github-banner -->
 
 ![Qwen4 reads an uploaded bar chart and identifies the fastest and slowest tasks with their values.](docs/images/v016-chat-en.png)
@@ -140,6 +160,22 @@ Each destination was loaded once from each of the other ten configurations. Line
 
 <!-- github-banner -->
 ![OmegaHIP v0.1.9 two-tier universal engine, 3-tier KV prefix cache, 0-barrier Wave32 prefill, and 715/715 5-ISA verification](https://github.com/kanten2/OmegaHIP/raw/refs/tags/v0.1.9/docs/images/v019-promo-03-engine-en.png)
+
+## Community GPU Testing & Roadmap
+
+Only the **RX 7900 XTX (24 GiB)** has been tested on physical hardware so far. **Reports from other Radeon GPUs are hugely appreciated** — run `.\omega-hip.exe doctor --report` and paste it into the [**GPU Compatibility & Benchmark Report**](https://github.com/kanten2/OmegaHIP/issues/new?template=gpu_report.yml) form (local paths and usernames are stripped automatically).
+
+| Radeon GPU | Target ISA | Status | Recommended Starter Model |
+|---|---|---|---|
+| RX 7900 XTX (24 GiB) | `gfx1100` | Verified & benchmarked | Any (Qwen4-35B, Muse 30B, GLM-4.7-Flash, `gpt-oss-20b`) |
+| RX 7900 XT / 7900 GRE / 7800 XT (16–20 GiB) | `gfx1100` / `gfx1101` | Testers wanted | `Qwen3-30B-A3B` / `gpt-oss-20b` / `Qwen3.5-9B` |
+| RX 7700 XT / 7600 / 7600 XT (8–16 GiB) | `gfx1101` / `gfx1102` | Testers wanted | `Llama-3.2-3B` / `Qwen3-4B` / `Gemma-3-4B` / `Phi-4-mini` |
+| RX 9070 / 9070 XT (RDNA4, 16 GiB) | `gfx1200` / `gfx1201` | Experimental (WMMA off) — Testers wanted | `Qwen3-4B` / `Llama-3.2-3B` / `Qwen3.5-9B` |
+
+**Planned priorities:**
+- **Linux ROCm support** alongside Windows x64
+- **Expanded `llama.cpp` benchmarks** across mainstream `StdTransformer` models (`Llama 3`, `Qwen3`, `Gemma 3`, `gpt-oss-20b`, `GLM-4.7-Flash`)
+- **RDNA4 WMMA enablement & 8–16 GiB tuning** driven by community GPU reports
 <!-- /github-banner -->
 
 ## Release history

@@ -1,0 +1,42 @@
+name: Bug Report
+description: Report a crash, incorrect output, or GGUF compatibility issue
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: OmegaHIP Version
+      placeholder: e.g. v0.1.9 (output of omega-hip.exe --version)
+    validations:
+      required: true
+
+  - type: input
+    id: model
+    attributes:
+      label: Model & Quantization
+      placeholder: e.g. Qwen3-30B-A3B-IQ4_XS.gguf
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: Exact CLI command or Web UI steps.
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Output of `omega-hip.exe doctor --report` & `inspect-compat`
+      description: Local paths and usernames are stripped automatically by `doctor --report`.
+      render: markdown
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error Message or Crash Log
+      description: Attach relevant stderr output or `logs/crash-*.log` (remove any sensitive prompts).
+      render: text

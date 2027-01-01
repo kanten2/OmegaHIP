@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Release Notes & Downloads
+    url: https://github.com/kanten2/OmegaHIP/releases/latest
+    about: Download the latest portable Windows x64 build and SHA-256 checksum.
+  - name: Benchmarks & Methodology
+    url: https://github.com/kanten2/OmegaHIP/blob/main/docs/BENCHMARKS.md
+    about: Full RX 7900 XTX measurements vs llama.cpp and Strata.

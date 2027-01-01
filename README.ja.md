@@ -3,6 +3,15 @@
 
 # OmegaHIP
 
+<!-- github-banner -->
+[![Release](https://img.shields.io/badge/release-v0.1.9-ff754e)](https://github.com/kanten2/OmegaHIP/releases/latest)
+[![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-38bdf8)](LICENSE-MIT)
+[![Platform](https://img.shields.io/badge/Windows%20x64-Native%20HIP%20(RDNA3%2FRDNA4)-0ea5e9)](#動作環境)
+[![Engine](https://img.shields.io/badge/Pure%20Rust%20%2B%20Hand--Tuned%20HIP-16%20Architectures-34d399)](docs/BENCHMARKS.md)
+
+> **Windows の AMD Radeon 向け・純 Rust ＋手書きネイティブ HIP 推論エンジン** — RX 7900 XTX で **`llama.cpp` 比 最大 1.70×**（Qwen4-35B＋DFlash 2 で **250.7 vs 147.1 tok/s**・0-bit 一致）、32K 入力 **5,008 tok/s**（対 `llama.cpp` **1.38×**）。**Python も ROCm SDK の事前導入も不要**。
+<!-- /github-banner -->
+
 **Windows の Radeon で、画像も書類も読めるローカル AI チャット。**
 
 GGUF モデルを自分の PC で動かせる、ネイティブ HIP 推論エンジンです。内蔵チャットは 10 言語に対応。配布版なら Python や ROCm SDK のインストールは不要です。
@@ -15,10 +24,21 @@ GGUF モデルを自分の PC で動かせる、ネイティブ HIP 推論エン
 対応可否はテンソルの型と形状によって変わります。読み込み前に各 GGUF を確認してください。高速な入力処理で生成文が変わる場合があります。 `omega-hip.exe inspect-compat <model.gguf>`
 
 <!-- github-banner -->
-![Windows の AMD Radeon 向けローカル推論エンジン OmegaHIP v0.1.9](https://github.com/kanten2/OmegaHIP/raw/refs/tags/v0.1.9/docs/images/v019-promo-01-hero-ja.png)
+![OmegaHIP vs llama.cpp・Strata 実機比較（RX 7900 XTX）](docs/images/v019-bench-vs-llamacpp-ja.png)
+
+| 実測比較（RX 7900 XTX・Windows x64・`T = 0`・`ctx = 33,792`） | **OmegaHIP** | `Strata` | `llama.cpp` ROCm 10 | 対 `llama.cpp` |
+|---|---:|---:|---:|---:|
+| Qwen4-35B-A3B ＋ DFlash 2（実用 6 課題・0-bit 一致） | **250.7 tok/s** | 202.2 tok/s | 147.1 tok/s | **1.70×** |
+| Qwen4-35B-A3B 通常生成（ドラフトなし・実用 6 課題） | **138.8 tok/s** | 135.1 tok/s | 103.7 tok/s | **1.34×** |
+| Qwen4-35B-A3B 32K 入力処理（高速モード） | **5,008 tok/s** | 3,388 tok/s | 3,629 tok/s | **1.38×** |
+| Muse 30B ＋ DFlash 2（実用 6 課題 ／ 32K 長文生成） | **143.0 ／ 141.2 tok/s** | 86.5 ／ 21.6 tok/s | 78.7 ／ 39.8 tok/s | **1.82× ／ 3.55×** |
+
+*汎用 `StdTransformer` により 8〜24 GiB 帯の主要 GGUF モデルにもネイティブ対応：**Llama 3.2**、**Qwen2.5 / Qwen3 / Qwen3-MoE**、**Gemma 2 / 3**、**Mistral 3**、**Phi-4**、**gpt-oss（`MXFP4`）**、**DeepSeek-V2**、**GLM-4.7-Flash（MLA）** — [320 走の詳細比較・再現手順（英語）](docs/BENCHMARKS.md)。*
 
 <details>
-<summary>内蔵チャットで画像を読み取る例</summary>
+<summary>v0.1.9 概要カードと内蔵チャットの画像認識例を見る</summary>
+
+![Windows の AMD Radeon 向けローカル推論エンジン OmegaHIP v0.1.9](https://github.com/kanten2/OmegaHIP/raw/refs/tags/v0.1.9/docs/images/v019-promo-01-hero-ja.png)
 <!-- /github-banner -->
 
 ![Qwen4 が添付した棒グラフを読み取り、数列が最速、一般文章が最も遅いと数値付きで回答した画面](docs/images/v016-chat-ja.png)
@@ -140,6 +160,22 @@ Qwen4 の標準モードでは、RX 7900 XTX で丸め順が変わりました�
 
 <!-- github-banner -->
 ![OmegaHIP v0.1.9 の 2 段汎用エンジン・3 階層 KV キャッシュ・0 バリア Wave32 Prefill・5 ISA 715/715 検証](https://github.com/kanten2/OmegaHIP/raw/refs/tags/v0.1.9/docs/images/v019-promo-03-engine-ja.png)
+
+## コミュニティ GPU 動作確認・ロードマップ
+
+実機検証済みは現在 **RX 7900 XTX（24 GiB）** のみです。**他の Radeon GPU での動作報告を募集しています** — `.\omega-hip.exe doctor --report` の出力を [**GPU Compatibility & Benchmark Report**](https://github.com/kanten2/OmegaHIP/issues/new?template=gpu_report.yml) に貼るだけで報告できます（ローカルパスやユーザー名は自動で除去されます）。
+
+| Radeon GPU | ISA | 状況 | 最初に試しやすいモデル |
+|---|---|---|---|
+| RX 7900 XTX（24 GiB） | `gfx1100` | 実機検証・計測済み | 全対応モデル（Qwen4-35B・Muse 30B・GLM-4.7-Flash・`gpt-oss-20b`） |
+| RX 7900 XT / 7900 GRE / 7800 XT（16–20 GiB） | `gfx1100` / `gfx1101` | テスター募集中 | `Qwen3-30B-A3B`・`gpt-oss-20b`・`Qwen3.5-9B` |
+| RX 7700 XT / 7600 / 7600 XT（8–16 GiB） | `gfx1101` / `gfx1102` | テスター募集中 | `Llama-3.2-3B`・`Qwen3-4B`・`Gemma-3-4B`・`Phi-4-mini` |
+| RX 9070 / 9070 XT（RDNA4・16 GiB） | `gfx1200` / `gfx1201` | 実験的（WMMA 無効）・募集中 | `Qwen3-4B`・`Llama-3.2-3B`・`Qwen3.5-9B` |
+
+**今後の優先ロードマップ：**
+- **Linux ROCm 対応**（Windows x64 に続く展開）
+- **主要モデルの対 `llama.cpp` 比較拡充**（`Llama 3` / `Qwen3` / `Gemma 3` / `gpt-oss-20b` / `GLM-4.7-Flash`）
+- **コミュニティ実機報告に基づく RDNA4 WMMA 有効化・8〜16 GiB 向け調整**
 <!-- /github-banner -->
 
 ## バージョン別の歩み
